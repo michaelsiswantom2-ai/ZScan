@@ -106,14 +106,23 @@ def test_split_rar_members_are_noted(engine, tmp_path):
 
 
 def test_rar_listing_never_starts_a_program_or_writes_a_file(engine, monkeypatch):
-    # rarfile would run unrar on a temporary file to read old archives' compressed comments.
-    def refuse(*_args, **_kw):
-        raise AssertionError("must not happen")
-    monkeypatch.setattr(subprocess, "Popen", refuse)
-    monkeypatch.setattr(tempfile, "mkstemp", refuse)
+    # rarfile would run unrar on a temporary file to read the compressed comment of
+    # rar3-comment-plain.rar. It imports Popen and mkstemp by name, so they are replaced there
+    # too, and calls are recorded rather than raised, since ZScan notes errors and moves on.
+    import rarfile
+    calls = []
+
+    def refuse(*args, **_kw):
+        calls.append(args)
+        raise OSError("refused by this test")
+    for module in (subprocess, tempfile, rarfile):
+        for name in ("Popen", "mkstemp"):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, refuse)
     for path in sorted(RAR_FILES.glob("*.rar")):
         rep = scan_sample(engine, path.name)
         assert rep.error is None and rep.skipped is None, (path.name, rep.error, rep.skipped)
+    assert calls == []
 
 
 def test_without_libarchive_rar_names_are_still_checked(engine, tmp_path, monkeypatch):
