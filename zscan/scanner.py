@@ -8,7 +8,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis
+from . import analysis, signature
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members
 from .config import cache_dir
@@ -133,7 +133,8 @@ class Scanner:
 
     def __init__(self, yara_engine: YaraEngine | None = None, max_bytes: int = MAX_BYTES_DEFAULT,
                  unpack: bool = True, limits: Limits | None = None,
-                 hash_list=None, online=None, ml: MlScorer | None = None, own_hashes=None):
+                 hash_list=None, online=None, ml: MlScorer | None = None, own_hashes=None,
+                 signatures: bool = True):
         self.yara = yara_engine or YaraEngine()
         self.max_bytes = max_bytes
         self.unpack = unpack
@@ -142,6 +143,7 @@ class Scanner:
         self.online = online         # intel.OnlineIntel or None
         self.ml = ml                 # ml.model.MlScorer or None (opt-in --ml)
         self.own_hashes = own_file_hashes(self.yara) if own_hashes is None else frozenset(own_hashes)
+        self.signatures = signatures   # check Windows signatures of programs on disk
 
     # ------------------------------------------------------------ phase 1: analyse
 
@@ -160,7 +162,45 @@ class Scanner:
         except OSError as e:
             rep.error = f"cannot read: {e.strerror or e}"
             return rep
-        return self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
+            self._signature_check(rep, path)
+        return rep
+
+    def _signature_check(self, rep: FileReport, path: Path) -> None:
+        """Windows signatures (see signature.py). Every program is checked, so that one changed
+        after it was signed (patched, cracked or infected) is caught even when nothing else about
+        it stands out. On one PC that took 26 ms of CPU time per program on average, about 3%
+        more time for a whole-drive scan. Other files are checked when flagged: installer
+        packages, and the driver files, manifests and firmware that Windows signs through its
+        catalogs. On a validly signed file ZScan's own general warning signs are listed but not
+        counted: they describe what plenty of legitimate software does. Malware rules, hash lists
+        and the ML check still count in full."""
+        flagged = any(f.severity >= 2 for f in rep.findings)
+        if not flagged and rep.file_type != "pe":
+            return
+        warnings = [f for f in rep.findings if f.heuristic and f.severity >= 2]
+        sig = signature.check(path)
+        if sig is None:
+            return
+        rep.signature = sig.as_dict()
+        signer = sig.signer or "an unnamed signer"
+        if sig.status == signature.MISMATCH:
+            rep.findings.append(Finding("signature", "Changed after it was signed", 3,
+                                        f"the file no longer matches the signature of {signer}: "
+                                        "patched, cracked or infected?"))
+        elif sig.status == signature.DISTRUSTED:
+            rep.findings.append(Finding("signature", "Signed with a certificate Windows distrusts", 4, signer))
+        elif not flagged:
+            return      # nothing to weigh up; the result is kept in rep.signature
+        elif sig.status == signature.VALID:
+            for f in warnings:
+                f.not_counted = f"validly signed by {signer}"
+            rep.findings.append(Finding("signature", f"Validly signed by {signer}", 1, f"{sig.kind} signature"))
+        elif sig.status == signature.UNTRUSTED:
+            rep.findings.append(Finding("signature", "Signature not valid", 1, f"{sig.reason} ({signer})"))
+        else:
+            rep.findings.append(Finding("signature", "Not signed", 1))
 
     def analyze_bytes(self, data: bytes, display: str, budget: Budget, depth: int) -> FileReport:
         rep = FileReport(path=display, size=len(data))
@@ -180,9 +220,10 @@ class Scanner:
         # are scanned on their own once unpacked.
         skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (self.unpack and rep.file_type in CONTAINER_TYPES)
         strings = [] if skip_strings else analysis.string_findings(data)
-        if rep.file_type in BINARY_TYPES:
-            # Compiled programs embed lots of harmless text (help strings, docs,
-            # e.g. Go tools mention Invoke-Expression), so string hits count less.
+        if rep.file_type in BINARY_TYPES or rep.file_type == "data":
+            # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
+            # mention Invoke-Expression), and so do binary data files such as databases and
+            # caches (Windows' WMI repository names the Run key), so string hits count less.
             for s in strings:
                 s.severity = max(1, s.severity - 1)
         f += strings
@@ -337,7 +378,7 @@ class Scanner:
         config = {"rule_paths": getattr(self.yara, "rule_paths", None),
                   "community": getattr(self.yara, "use_community", True),
                   "max_bytes": self.max_bytes, "unpack": self.unpack, "limits": self.limits,
-                  "own_hashes": self.own_hashes,
+                  "own_hashes": self.own_hashes, "signatures": self.signatures,
                   "ml": ({"threshold": self.ml.threshold, "directory": str(self.ml.directory)}
                          if self.ml is not None else None)}
         pool = _new_pool(jobs, config)
@@ -483,7 +524,7 @@ def _worker_init(config: dict) -> None:
     scorer = MlScorer(ml["threshold"], Path(ml["directory"])) if ml else None
     _WORKER = Scanner(YaraEngine(config["rule_paths"], community=config["community"]),
                       max_bytes=config["max_bytes"], unpack=config["unpack"], limits=config["limits"],
-                      ml=scorer, own_hashes=config["own_hashes"])
+                      ml=scorer, own_hashes=config["own_hashes"], signatures=config["signatures"])
 
 
 def _worker_probe() -> bool:

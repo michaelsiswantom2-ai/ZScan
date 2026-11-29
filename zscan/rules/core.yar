@@ -20,6 +20,7 @@ rule UPX_Packed
         description = "Executable packed with UPX (Windows or Linux)"
         severity = 2
         group = "packing"    // one trait with zscan's own packer checks; counted once
+        heuristic = true     // a general warning sign: not counted on validly signed programs
     strings:
         $upx0 = "UPX0"
         $upx1 = "UPX1"
@@ -48,15 +49,22 @@ rule Ransomware_Commands
 rule Process_Injection_API_Strings
 {
     meta:
-        description = "Classic remote-thread injection API names present together"
+        description = "Classic remote-thread injection API names together, in a program or in a script that calls Windows directly"
         severity = 3
         group = "injection"  // the same trait as zscan's import-table check; counted once
+        heuristic = true     // a general warning sign: not counted on validly signed programs
     strings:
         $a = "VirtualAllocEx"
         $b = "WriteProcessMemory"
         $c = "CreateRemoteThread"
+        // How scripts reach these APIs: P/Invoke (PowerShell, C#) and Python's ctypes.
+        // Headers, type stubs and documentation that merely list them have none of these.
+        $pinvoke = "DllImport" nocase
+        $addtype = "Add-Type" nocase
+        $ctypes = "windll" nocase
     condition:
-        all of them
+        $a and $b and $c
+        and (uint16(0) == 0x5A4D or uint32(0) == 0x464C457F or any of ($pinvoke, $addtype, $ctypes))
 }
 
 rule Office_Macro_AutoExec
