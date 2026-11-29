@@ -5,8 +5,10 @@ Nothing here executes the scanned file. Files are only read as bytes.
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import re
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -291,6 +293,58 @@ def certificate_table(data: bytes) -> tuple[int, int] | None:
     return offset, size
 
 
+# What programs carry after their last section: self-extracting archives, whose members ZScan
+# unpacks, and installers in formats it can't unpack yet.
+APPENDED_ARCHIVES = [(b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"), (b"PK\x03\x04", "zip")]
+APPENDED_INSTALLERS = [(b"\xef\xbe\xad\xdeNullsoftInst", "NSIS installer"),
+                       (b"Inno Setup Setup Data (", "Inno Setup installer")]
+_APPENDED_LOOK = 1 << 20        # how far into the appended data to look for one of them
+PACKED_APPENDED_BYTES = 1 << 20  # unrecognised appended data this big and this dense is noted
+PACKED_ENTROPY = 7.9
+
+
+@dataclass
+class Appended:
+    """Data appended to a program after its last section, leaving out its signature."""
+    start: int                 # where the archive or installer data starts, or the appended data
+    end: int
+    kind: str = ""             # "7z", "rar", "zip", an installer's name, "packed" or "" (nothing to say)
+    signed: bool = False       # it comes before the signature, so the signature covers it
+
+
+def appended_data(data: bytes) -> Appended | None:
+    """The archive or installer appended to a program, or other densely packed appended data."""
+    if pefile is None or data[:2] != b"MZ":
+        return None
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+        start = pe.get_overlay_data_start_offset()
+        pe.close()
+    except Exception:  # noqa: BLE001 - hostile headers: the full PE check reports them
+        return None
+    if start is None:
+        return None
+    cert = certificate_table(data)
+    if cert and cert[0] >= start:
+        # Before the signature, then anything added after signing (which it doesn't cover).
+        regions = [(start, cert[0], True), (cert[0] + cert[1], len(data), False)]
+    else:
+        regions = [(start, len(data), False)]
+    for a, b, signed in regions:
+        if b - a < 64:
+            continue
+        head = data[a:min(b, a + _APPENDED_LOOK)]
+        hits = [(head.find(sig), kind) for sig, kind in APPENDED_ARCHIVES + APPENDED_INSTALLERS]
+        hits = sorted((at, kind) for at, kind in hits if at >= 0)
+        for at, kind in hits:
+            if kind == "zip" and not zipfile.is_zipfile(io.BytesIO(data[a + at:b])):
+                continue        # those four bytes by chance, or a zip that isn't one
+            return Appended(a + at, b, kind, signed)
+        if b - a >= PACKED_APPENDED_BYTES and shannon_entropy(data[a:a + (256 << 10)]) > PACKED_ENTROPY:
+            return Appended(a, b, "packed", signed)
+    return None
+
+
 def pe_findings(data: bytes) -> list[Finding]:
     if pefile is None:
         return [Finding("pe", "pefile not installed; PE checks skipped", 1)]
@@ -323,7 +377,13 @@ def _pe_findings(data: bytes) -> list[Finding]:
             out.append(Finding("pe", f"High-entropy code section '{name}'", 3,
                                f"entropy {ent:.2f} (packed or encrypted code?)", group=PACKING))
         if writable and executable:
-            out.append(Finding("pe", f"Section '{name}' is writable and executable", 3, group=PACKING))
+            if name == "INIT" and chars & 0x02000000 and pe.OPTIONAL_HEADER.Subsystem == 1:
+                # Drivers built with older tools mark the section of their start-up code (which
+                # Windows discards once the driver has started) writable too: not a packing sign.
+                out.append(Finding("pe", "Driver's start-up section is writable and executable", 1,
+                                   "the INIT section, as drivers built with older tools have it"))
+            else:
+                out.append(Finding("pe", f"Section '{name}' is writable and executable", 3, group=PACKING))
         if s.SizeOfRawData == 0 and s.Misc_VirtualSize > 0x10000 and executable:
             out.append(Finding("pe", f"Empty-on-disk executable section '{name}'", 2,
                                "typical of unpack-at-runtime stubs", group=PACKING))
