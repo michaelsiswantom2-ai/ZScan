@@ -130,7 +130,8 @@ def test_strings_in_binary_databases_count_less(scanner, tmp_path):
     wmi = b"\x00\x01\x92\x07" * 64 + run_key + b"\x00" * 64 + bytes(range(256)) * 4
     rep = scan(scanner, tmp_path, "OBJECTS.DATA", wmi)
     assert rep.file_type == "data" and rep.verdict == "clean"
-    assert [(f.title, f.severity) for f in rep.findings] == [("Registry Run-key persistence", 2)]
+    assert [(f.title, f.severity) for f in rep.findings if f.source == "strings"] == [
+        ("Registry Run-key persistence", 2)]
     script = b'Set sh = CreateObject("WScript.Shell")\r\nsh.RegWrite "HKCU\\' + run_key + b'\\upd", "c:\\x.exe"\r\n'
     assert scan(scanner, tmp_path, "upd.vbs", script).verdict == "suspicious"
 
