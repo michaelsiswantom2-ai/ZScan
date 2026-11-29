@@ -164,10 +164,10 @@ class Scanner:
             return rep
         rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
         if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
-            self._signature_check(rep, path)
+            self._signature_check(rep, path, data)
         return rep
 
-    def _signature_check(self, rep: FileReport, path: Path) -> None:
+    def _signature_check(self, rep: FileReport, path: Path, data: bytes = b"") -> None:
         """Windows signatures (see signature.py). Every program is checked, so that one changed
         after it was signed (patched, cracked or infected) is caught even when nothing else about
         it stands out. On one PC that took 26 ms of CPU time per program on average, about 3%
@@ -175,11 +175,18 @@ class Scanner:
         packages, and the driver files, manifests and firmware that Windows signs through its
         catalogs. On a validly signed file ZScan's own general warning signs are listed but not
         counted: they describe what plenty of legitimate software does. Malware rules, hash lists
-        and the ML check still count in full."""
-        flagged = any(f.severity >= 2 for f in rep.findings)
+        and the ML check still count in full. The members of a self-extracting archive count as
+        part of the program when the archive comes before the signature, which then covers it;
+        an archive added after signing does not."""
+        nodes = [rep]
+        if rep.children:
+            extra = analysis.appended_data(data)
+            if extra is not None and extra.signed:
+                nodes = list(rep.iter_tree())
+        flagged = any(f.severity >= 2 for n in nodes for f in n.findings)
         if not flagged and rep.file_type != "pe":
             return
-        warnings = [f for f in rep.findings if f.heuristic and f.severity >= 2]
+        warnings = [f for n in nodes for f in n.findings if f.heuristic and f.severity >= 2]
         sig = signature.check(path)
         if sig is None:
             return
@@ -215,11 +222,13 @@ class Scanner:
         found, notes = self.yara.scan(data)
         f += found
         rep.unscanned += notes
+        extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
+        sfx = extra is not None and extra.kind in ARCHIVE_TYPES
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
-        # are scanned on their own once unpacked.
+        # are scanned on their own once unpacked (for a self-extracting archive, that part).
         skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (self.unpack and rep.file_type in CONTAINER_TYPES)
-        strings = [] if skip_strings else analysis.string_findings(data)
+        strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
         if rep.file_type in BINARY_TYPES or rep.file_type == "data":
             # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
             # mention Invoke-Expression), and so do binary data files such as databases and
@@ -246,7 +255,26 @@ class Scanner:
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
+            elif extra is not None:
+                self._appended(rep, data, extra, budget, depth)
         return rep
+
+    def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
+                  depth: int) -> None:
+        """What a program carries after its last section. A self-extracting archive's members are
+        scanned like any archive's; installers ZScan can't unpack yet are said to be unscanned."""
+        n = extra.end - extra.start
+        size = f"{n / 2**20:.1f} MiB" if n >= 2**20 else f"{-(-n // 1024)} KiB"
+        if extra.kind in ARCHIVE_TYPES:
+            label = {"7z": "7-Zip", "rar": "RAR"}.get(extra.kind, extra.kind)
+            rep.findings.append(Finding("pe", f"Self-extracting {label} archive", 1,
+                                        f"{size} appended to the program"))
+            self._unpack(rep, data[extra.start:extra.end], budget, depth, kind=extra.kind)
+        elif extra.kind == "packed":
+            rep.unscanned.append(f"{size} of compressed or encrypted data after the program "
+                                 "(an installer's files?): not unpacked")
+        else:
+            rep.unscanned.append(f"{extra.kind}: the {size} of files it carries are not unpacked")
 
     def _ml_check(self, rep: FileReport, data: bytes) -> None:
         """Score ELF, PDF and APK files with the EMBER2024 model for that type."""
@@ -270,14 +298,14 @@ class Scanner:
         title = "ML model: resembles known malware" if sev > 1 else f"ML model score {result.score:.3f}"
         rep.findings.append(Finding("ml", title, sev, f"score {result.score:.3f}, EMBER2024 {label} model"))
 
-    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "") -> None:
         if depth >= self.limits.max_depth:
             rep.findings.append(Finding("archive", "Archive nested too deep, not unpacked", 2,
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
         encrypted, skipped, names = [], [], []
-        for m in iter_members(data, rep.file_type, budget):
+        for m in iter_members(data, kind or rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
             if m.name:
                 names.append(m.name)

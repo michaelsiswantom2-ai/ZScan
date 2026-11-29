@@ -16,7 +16,7 @@ EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$"
 
 
 def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, overlay=b"",
-             certificate=None):
+             certificate=None, subsystem=2):
     """Build a tiny, non-runnable PE32 image for parser tests.
 
     sections:    list of (name: bytes, data: bytes, characteristics: int)
@@ -24,6 +24,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     overlay:     bytes appended after the last section
     certificate: bytes for a certificate table (where an Authenticode signature lives) at the
                  very end; only its place in the file is real, not the signature
+    subsystem:   2 for a Windows program, 1 (native) for a driver
     """
     file_align, sect_align = 0x200, 0x1000
     import_dir = (0, 0)
@@ -56,7 +57,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     opt = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
                       0x10B, 14, 0, 0, 0, 0, entry_rva, 0x1000, 0, 0x400000,
                       sect_align, file_align, 6, 0, 0, 0, 6, 0, 0,
-                      size_of_image, headers_size, 0, 2, 0,
+                      size_of_image, headers_size, 0, subsystem, 0,
                       0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     dirs = bytearray(16 * 8)
     struct.pack_into("<II", dirs, 8, *import_dir)     # data directory 1: the import table

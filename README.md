@@ -11,13 +11,13 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip and RAR, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip and RAR, and inside self-extracting 7-Zip, RAR and zip programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
 | Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
-| PE heuristics (Windows) | Packer section names, writable+executable sections, entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
+| PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
 | Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
@@ -75,7 +75,7 @@ Scanned 3 file(s) in 0:00:00: 0 clean, 2 suspicious, 1 malicious, 0 skipped, 0 e
 A "clean" verdict only covers what zscan could look at. When it could not check something, it
 says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and keeps the verdict
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
-them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, and YARA rules that timed out.
+them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
 ### Parallel scanning (`-j`)
@@ -175,6 +175,26 @@ compressed comments of old archives; ZScan turns that off).
   scanned, and the member names are still checked.
 - Without libarchive these files are reported as not fully scanned, and RAR member names are still
   checked.
+
+### Self-extracting archives and installers
+
+Many programs carry data after their last section. ZScan looks at the first MiB of it:
+
+- **Self-extracting 7-Zip, RAR and zip archives** (7-Zip's and WinRAR's SFX modules, zip
+  self-extractors, Python's script launchers) are unpacked like any archive of that kind, and the
+  program gets an INFO finding saying so. Members show as `setup.exe!bin/tool.dll`. Suspicious text
+  in the archive counts once, for the member, not again for the program.
+- **Signed self-extractors.** When the archive comes before the program's signature, the signature
+  covers it, so its members count as part of the program: on a validly signed one, ZScan's general
+  warning signs in the members are listed but not counted, as for the program itself. An archive
+  added after signing is not covered and counts in full.
+- **Installers ZScan can't unpack yet**, NSIS and Inno Setup, are reported as not fully scanned, and
+  so is any other appended data of 1 MiB or more that is densely packed (compressed or encrypted),
+  since what a program unpacks from it was not checked.
+
+Old drivers mark the section of their start-up code (`INIT`, which Windows discards once the driver
+has started) writable as well as executable. In a driver that is listed as INFO rather than as a
+sign of packing.
 
 ### Tricks in member names
 
@@ -313,20 +333,22 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Compressed files | 1,658 `.gz`, `.xz`, `.bz2` and `.zst` files, 0 flagged |
 | ELF reader against `readelf` | Sections, segment flags and imports agree on 1,500 real binaries |
 
-On that machine 36 files were reported as not fully scanned: 13 zstd files (not supported), a few
-archives over the member limit, a handful of deliberately corrupt archives in compression-library
-test data, and members over 64 MiB.
+With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
+corrupt archives in Go and compression-library test data, archives over the member limit, members
+over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 
 ## Limits (it's a prototype)
 
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
-  be opened. No Mach-O structure checks; files over 64 MiB are skipped.
+  be opened. NSIS and Inno Setup installers, and other installers that pack their files, are not
+  unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
   its accuracy through zscan is not yet measured, see "ML check".
 - Heuristics are tuned on one Linux machine and one Windows PC. Expect some noise on other kinds of
   files. Windows support is new; the tests run on Windows in CI.
-- Signatures are checked on Windows only, for programs and flagged files, and not inside archives.
+- Signatures are checked on Windows only, for programs and flagged files, and not inside archives
+  (but the members of a signed self-extracting archive count as part of the signed program).
   Revocation is not checked (that would need the network), so a signature made with a stolen
   certificate counts as valid until Windows distrusts that certificate.
 - YARA with the community rules is the slow part: roughly 15 files a second per core on system
