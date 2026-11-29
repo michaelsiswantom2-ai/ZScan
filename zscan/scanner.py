@@ -10,7 +10,7 @@ from typing import Iterable, Iterator
 
 from . import analysis, signature
 from .analysis import PACKING, FileReport, Finding
-from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members
+from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
 from .elf import elf_findings
 from .ml.model import MODEL_LABELS, MlScorer
@@ -21,7 +21,7 @@ BINARY_TYPES = {"pe", "dos", "elf", "macho", "macho-fat"}
 # File types worth spending a slow VirusTotal lookup on even when they look clean.
 VT_TYPES = BINARY_TYPES | {"script", "ole", "pdf"} | ARCHIVE_TYPES | set(UNSUPPORTED_ARCHIVES)
 ARCHIVE_SEP = "!"   # shown as outer.zip!inner/file.exe
-CONTAINER_TYPES = {"zip", "gzip", "bzip2", "xz", "tar"}   # members get their own scan once unpacked
+CONTAINER_TYPES = ARCHIVE_TYPES     # members get their own scan once unpacked
 
 # Windows marks files whose contents live elsewhere, such as OneDrive "online-only" files.
 # Reading one makes Windows download it, so a whole-drive scan could pull an entire cloud
@@ -276,25 +276,33 @@ class Scanner:
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, skipped = [], []
+        encrypted, skipped, names = [], [], []
         for m in iter_members(data, rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
+            if m.name:
+                names.append(m.name)
             if m.encrypted:
                 encrypted.append(m.name)
             elif m.bomb:
                 rep.findings.append(Finding("archive", "Possible zip bomb", m.bomb, label, group=ZIP_BOMB))
                 skipped.append(label)
             elif m.data is None:
-                skipped.append(label)
+                if m.note:          # no note: only the name is known, and an earlier note says why
+                    skipped.append(label)
             else:
                 rep.children.append(
                     self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth + 1))
         if encrypted:
             # Password-protected archives are a classic way to slip malware past
             # mail gateways, since nobody can look inside without the password.
+            named = [n for n in encrypted if n]
             rep.findings.append(Finding("archive", "Password-protected archive members", 3,
-                                        f"{len(encrypted)} encrypted, e.g. {encrypted[0]}"))
-            rep.unscanned.append(f"{len(encrypted)} password-protected member(s) could not be opened")
+                                        f"{len(named)} encrypted, e.g. {named[0]}" if named
+                                        else "even the member names are encrypted"))
+            rep.unscanned.append(f"{len(named)} password-protected member(s) could not be opened" if named
+                                 else "password-protected: not even the member names could be read")
+        for severity, title, detail in name_tricks(names):
+            rep.findings.append(Finding("archive", title, severity, detail))
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:
             rep.unscanned.append(f"... and {len(skipped) - 10} more archive members not scanned")

@@ -8,6 +8,7 @@ import os
 import struct
 import tarfile
 import zipfile
+import zlib
 
 # EICAR assembled from two halves so this source file is not itself flagged.
 EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$"
@@ -208,3 +209,42 @@ def make_tar(files):
             info.size = len(data)
             t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def _vint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _rar5_block(kind: int, fields: bytes, data: bytes = b"", flags: int = 0) -> bytes:
+    if data:
+        flags |= 0x0002                                     # a data area follows the header
+    body = _vint(kind) + _vint(flags) + (_vint(len(data)) if data else b"") + fields
+    head = _vint(len(body)) + body
+    return struct.pack("<I", zlib.crc32(head)) + head + data
+
+
+def build_rar5(files, solid=False, split_after=()):
+    """A RAR 5 archive with stored (uncompressed) members, built by hand from RARLAB's format
+    description. Names are taken as given, so traversal tricks can be built too."""
+    out = b"Rar!\x1a\x07\x01\x00" + _rar5_block(1, _vint(0x0004 if solid else 0))
+    for name, data in files.items():
+        raw = name.encode("utf-8")
+        fields = (_vint(0x0004) + _vint(len(data)) + _vint(0x20) + struct.pack("<I", zlib.crc32(data))
+                  + _vint(0) + _vint(0) + _vint(len(raw)) + raw)   # stored; Windows host
+        out += _rar5_block(2, fields, data, flags=0x0010 if name in split_after else 0)
+    return out + _rar5_block(5, _vint(0))
+
+
+def zstd_frame(data: bytes) -> bytes:
+    """A Zstandard frame of raw (uncompressed) blocks, built by hand from RFC 8878."""
+    out = b"\x28\xb5\x2f\xfd" + b"\xe0" + struct.pack("<Q", len(data))   # single segment, 8-byte size
+    chunks = [data[i:i + 128 * 1024] for i in range(0, len(data), 128 * 1024)] or [b""]
+    for n, chunk in enumerate(chunks):
+        header = (len(chunk) << 3) | (1 if n == len(chunks) - 1 else 0)  # block type 0: raw
+        out += header.to_bytes(3, "little") + chunk
+    return out
