@@ -123,6 +123,18 @@ def test_injection_api_names_in_headers_and_stubs_are_not_flagged(scanner, tmp_p
 
 # ------------------------------------------------------------ ZScan's own files
 
+def test_strings_in_binary_databases_count_less(scanner, tmp_path):
+    # Windows' WMI repository (System32\wbem\Repository\OBJECTS.DATA) names the Run key among
+    # its class definitions. In a script the same string is how malware makes itself start.
+    run_key = b"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+    wmi = b"\x00\x01\x92\x07" * 64 + run_key + b"\x00" * 64 + bytes(range(256)) * 4
+    rep = scan(scanner, tmp_path, "OBJECTS.DATA", wmi)
+    assert rep.file_type == "data" and rep.verdict == "clean"
+    assert [(f.title, f.severity) for f in rep.findings] == [("Registry Run-key persistence", 2)]
+    script = b'Set sh = CreateObject("WScript.Shell")\r\nsh.RegWrite "HKCU\\' + run_key + b'\\upd", "c:\\x.exe"\r\n'
+    assert scan(scanner, tmp_path, "upd.vbs", script).verdict == "suspicious"
+
+
 def test_zscans_own_files_are_recognised(scanner, tmp_path):
     assert scanner.scan_file(CORE_RULES).skipped == OWN_FILE
     rep = scanner.scan_file(Path(zscan.analysis.__file__))       # lists the API names it looks for

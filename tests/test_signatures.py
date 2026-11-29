@@ -121,15 +121,32 @@ def test_an_invalid_signature_is_noted_but_lowers_nothing(scanner, tmp_path, sig
 
 # ------------------------------------------------------------ when the check runs
 
-def test_only_flagged_files_are_checked(scanner, tmp_path, signed_as):
-    # Checking every signed file on a drive would slow a scan down a lot, and change nothing.
+PLAIN_PE = build_pe([(b".text", b"\x90" * 300 + b"\xc3", CODE_RX)], imports={"KERNEL32.dll": ["ExitProcess"]},
+                    certificate=b"\x30\x82fake-pkcs7")
+
+
+def test_every_program_is_checked_other_files_only_when_flagged(scanner, tmp_path, signed_as):
     asked = signed_as(Signature(signature.VALID, signature.EMBEDDED, "Contoso Ltd"))
-    plain = build_pe([(b".text", b"\x90" * 300 + b"\xc3", CODE_RX)], imports={"KERNEL32.dll": ["ExitProcess"]},
-                     certificate=b"\x30\x82fake-pkcs7")
-    rep = scan(scanner, tmp_path, "plain.exe", plain)                 # signed, but nothing to flag
-    assert asked == [] and not [f for f in rep.findings if f.severity >= 2]
+    rep = scan(scanner, tmp_path, "plain.exe", PLAIN_PE)              # signed, and nothing to flag
+    assert asked == ["plain.exe"] and rep.signature["status"] == "valid"
+    assert rep.verdict == "clean" and rep.findings == []             # nothing to weigh up, so no notes
+    scan(scanner, tmp_path, "notes.txt", b"shopping list\n")
+    assert asked == ["plain.exe"]                                     # unflagged files that aren't programs
     rep = scan(scanner, tmp_path, "wiper.exe", vendor_pe(data=b"\x90" * 64 + RANSOM, certificate=None))
-    assert asked == ["wiper.exe"] and "Validly signed by Contoso Ltd" in titles(rep)   # shown for triage
+    assert asked[-1] == "wiper.exe" and "Validly signed by Contoso Ltd" in titles(rep)   # shown for triage
+
+
+def test_a_program_changed_after_signing_is_flagged_even_with_nothing_else_wrong(scanner, tmp_path, signed_as):
+    # Seen on a PC: a bundled Qt5Core.dll no longer matched its signature, and nothing else about it
+    # stood out. Patched, cracked and infected programs look like that.
+    signed_as(Signature(signature.MISMATCH, signature.EMBEDDED, "The Qt Company Oy",
+                        "the file was changed after it was signed"))
+    rep = scan(scanner, tmp_path, "Qt5Core.dll", PLAIN_PE)
+    assert titles(rep) == ["Changed after it was signed"] and rep.verdict == "suspicious"
+    signed_as(Signature(signature.UNTRUSTED, signature.EMBEDDED, "Chengdu Yiwo Tech",
+                        "the certificate has expired and the signature has no timestamp"))
+    rep = scan(scanner, tmp_path, "EPMUI.dll", PLAIN_PE)
+    assert rep.findings == [] and rep.signature["status"] == "untrusted" and rep.verdict == "clean"
 
 
 def test_signed_windows_files_that_are_not_programs(scanner, tmp_path, signed_as):

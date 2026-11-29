@@ -16,11 +16,11 @@ opened in memory, never extracted to disk.
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
-| Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
+| Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
 | PE heuristics (Windows) | Packer section names, writable+executable sections, entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
-| Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries. Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
+| Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
 
 Each finding has a severity (INFO, LOW, MED, HIGH, CRIT). Findings add up to a 0 to 100 score:
 any CRIT or a score of 70+ is **malicious**, 15+ is **suspicious**, the rest **clean**. Weak hints
@@ -129,7 +129,7 @@ starting with `#` are ignored). On a whole drive zscan also:
 
 ### Windows signatures
 
-On Windows, ZScan asks Windows itself (WinVerifyTrust) whether a flagged file is validly signed,
+On Windows, ZScan asks Windows itself (WinVerifyTrust) whether a program or a flagged file is validly signed,
 by a signature in the file (programs, installer packages, scripts) or by one of Windows' catalogs,
 which sign most of Windows' own files, including driver `.inf` files, setup manifests and
 firmware. The check stays offline: no revocation lookups and no downloads of certificates, so nothing
@@ -149,9 +149,11 @@ list of known stolen certificates) still fail.
 - **Signature not valid** for another reason (expired without a timestamp, unknown root): noted,
   and the file counts like an unsigned one.
 
-Only files with something to flag are checked, so a whole-drive scan stays fast. A signed program
-that was changed but shows no other warning sign therefore goes unnoticed. Archives and their
-members are not checked. Use `--no-signatures` to count signed files like unsigned ones. JSON reports carry the result as
+Every program is checked, so that one changed after it was signed is caught even when nothing
+else about it stands out. On one PC, checking all 22,519 installed programs took 26 ms of CPU time
+per program on average (Office's biggest files took a few seconds), which adds about 3% to a
+whole-drive scan, and found 4 changed after they were signed. Other files are checked only when
+something else flags them. Archives and their members are not checked. Use `--no-signatures` to count signed files like unsigned ones. JSON reports carry the result as
 `signature` (`status`, `kind`, `signer`, `reason`) for every checked file.
 
 ### Community rules (`--update`)
@@ -285,7 +287,7 @@ test data, and members over 64 MiB.
   its accuracy through zscan is not yet measured, see "ML check".
 - Heuristics are tuned on one Linux machine and one Windows PC. Expect some noise on other kinds of
   files. Windows support is new; the tests run on Windows in CI.
-- Signatures are checked on Windows only, only for flagged files, and not inside archives.
+- Signatures are checked on Windows only, for programs and flagged files, and not inside archives.
   Revocation is not checked (that would need the network), so a signature made with a stolen
   certificate counts as valid until Windows distrusts that certificate.
 - YARA with the community rules is the slow part: roughly 15 files a second per core on system

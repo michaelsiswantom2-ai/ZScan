@@ -168,13 +168,16 @@ class Scanner:
         return rep
 
     def _signature_check(self, rep: FileReport, path: Path) -> None:
-        """Windows signatures (see signature.py), for any flagged file: programs, but also the
-        installer packages, driver files, manifests and firmware that Windows signs through its
+        """Windows signatures (see signature.py). Every program is checked, so that one changed
+        after it was signed (patched, cracked or infected) is caught even when nothing else about
+        it stands out. On one PC that took 26 ms of CPU time per program on average, about 3%
+        more time for a whole-drive scan. Other files are checked when flagged: installer
+        packages, and the driver files, manifests and firmware that Windows signs through its
         catalogs. On a validly signed file ZScan's own general warning signs are listed but not
         counted: they describe what plenty of legitimate software does. Malware rules, hash lists
-        and the ML check still count in full. Files with nothing to flag are not checked, which
-        keeps whole-drive scans fast."""
-        if not any(f.severity >= 2 for f in rep.findings):
+        and the ML check still count in full."""
+        flagged = any(f.severity >= 2 for f in rep.findings)
+        if not flagged and rep.file_type != "pe":
             return
         warnings = [f for f in rep.findings if f.heuristic and f.severity >= 2]
         sig = signature.check(path)
@@ -182,16 +185,18 @@ class Scanner:
             return
         rep.signature = sig.as_dict()
         signer = sig.signer or "an unnamed signer"
-        if sig.status == signature.VALID:
-            for f in warnings:
-                f.not_counted = f"validly signed by {signer}"
-            rep.findings.append(Finding("signature", f"Validly signed by {signer}", 1, f"{sig.kind} signature"))
-        elif sig.status == signature.MISMATCH:
+        if sig.status == signature.MISMATCH:
             rep.findings.append(Finding("signature", "Changed after it was signed", 3,
                                         f"the file no longer matches the signature of {signer}: "
                                         "patched, cracked or infected?"))
         elif sig.status == signature.DISTRUSTED:
             rep.findings.append(Finding("signature", "Signed with a certificate Windows distrusts", 4, signer))
+        elif not flagged:
+            return      # nothing to weigh up; the result is kept in rep.signature
+        elif sig.status == signature.VALID:
+            for f in warnings:
+                f.not_counted = f"validly signed by {signer}"
+            rep.findings.append(Finding("signature", f"Validly signed by {signer}", 1, f"{sig.kind} signature"))
         elif sig.status == signature.UNTRUSTED:
             rep.findings.append(Finding("signature", "Signature not valid", 1, f"{sig.reason} ({signer})"))
         else:
@@ -215,9 +220,10 @@ class Scanner:
         # are scanned on their own once unpacked.
         skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (self.unpack and rep.file_type in CONTAINER_TYPES)
         strings = [] if skip_strings else analysis.string_findings(data)
-        if rep.file_type in BINARY_TYPES:
-            # Compiled programs embed lots of harmless text (help strings, docs,
-            # e.g. Go tools mention Invoke-Expression), so string hits count less.
+        if rep.file_type in BINARY_TYPES or rep.file_type == "data":
+            # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
+            # mention Invoke-Expression), and so do binary data files such as databases and
+            # caches (Windows' WMI repository names the Run key), so string hits count less.
             for s in strings:
                 s.severity = max(1, s.severity - 1)
         f += strings
