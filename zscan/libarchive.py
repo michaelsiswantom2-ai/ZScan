@@ -1,0 +1,182 @@
+"""A small ctypes binding to libarchive, used to unpack RAR, 7-Zip and Zstandard files in memory.
+
+Windows ships libarchive as System32\\archiveint.dll (its tar.exe and File Explorer use it),
+Linux distributions as libarchive.so.13 and macOS as libarchive.2.dylib, so nothing has to be
+installed. ZSCAN_LIBARCHIVE can name another copy. Archives are read from memory: nothing is
+written to disk and no program is started.
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import sys
+from typing import Iterator
+
+_EOF, _OK, _RETRY, _WARN = 1, 0, -10, -20
+_IFMT, _IFREG = 0o170000, 0o100000
+_CHUNK = 1 << 20
+
+# What each kind of file needs switched on: (required, optional). Old copies of libarchive may
+# lack some (RAR 5 support arrived in 3.4, in 2019).
+FORMATS = {
+    "rar": (["archive_read_support_format_rar"], ["archive_read_support_format_rar5"]),
+    "7z": (["archive_read_support_format_7zip"], []),
+    # A bare compressed stream: the "raw" format hands out the decompressed bytes as one entry.
+    "zstd": (["archive_read_support_format_raw", "archive_read_support_filter_zstd"], []),
+}
+_OPTIONAL = {n for req, opt in FORMATS.values() for n in req + opt} | {"archive_entry_is_encrypted"}
+
+_lib = None
+_loaded = False
+
+
+class ArchiveError(Exception):
+    """libarchive could not go on reading the archive."""
+
+
+def available(kind: str | None = None) -> bool:
+    """libarchive was found and, if `kind` is given, can read that kind of file."""
+    lib = _load()
+    if lib is None:
+        return False
+    return kind is None or all(hasattr(lib, name) for name in FORMATS[kind][0])
+
+
+def version() -> str:
+    lib = _load()
+    return lib.archive_version_string().decode("ascii", "replace") if lib else ""
+
+
+def _candidates() -> Iterator[str]:
+    if os.environ.get("ZSCAN_LIBARCHIVE"):
+        yield os.environ["ZSCAN_LIBARCHIVE"]
+    if sys.platform == "win32":
+        # A full path, so that no other archiveint.dll on the search path can be loaded instead.
+        yield os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "archiveint.dll")
+        return
+    found = ctypes.util.find_library("archive")
+    if found:
+        yield found
+    yield from ("libarchive.so.13", "libarchive.13.dylib", "/usr/lib/libarchive.2.dylib")
+
+
+def _load():
+    global _lib, _loaded
+    if not _loaded:
+        _loaded = True
+        for path in _candidates():
+            try:
+                lib = ctypes.CDLL(path)
+                _declare(lib)
+            except (OSError, AttributeError):
+                continue
+            _lib = lib
+            break
+    return _lib
+
+
+def _declare(lib) -> None:
+    vp, i, sz = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
+    for name, res, args in [
+        ("archive_version_string", ctypes.c_char_p, []),
+        ("archive_read_new", vp, []),
+        ("archive_read_free", i, [vp]),
+        ("archive_read_open_memory", i, [vp, vp, sz]),
+        ("archive_read_next_header", i, [vp, ctypes.POINTER(vp)]),
+        ("archive_read_data", ctypes.c_ssize_t, [vp, vp, sz]),
+        ("archive_error_string", ctypes.c_char_p, [vp]),
+        ("archive_entry_pathname", ctypes.c_char_p, [vp]),
+        ("archive_entry_pathname_w", ctypes.c_wchar_p, [vp]),
+        ("archive_entry_size", ctypes.c_int64, [vp]),
+        ("archive_entry_size_is_set", i, [vp]),
+        ("archive_entry_filetype", ctypes.c_uint, [vp]),
+        ("archive_entry_hardlink", ctypes.c_char_p, [vp]),
+    ]:
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = res, args
+    for name in _OPTIONAL:
+        if hasattr(lib, name):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = i, [vp]
+
+
+class Entry:
+    """A regular file in the archive. Its data can be read only until the next entry."""
+
+    def __init__(self, reader: "Reader", name: str, size: int | None, encrypted: bool):
+        self._reader, self.name, self.size, self.encrypted = reader, name, size, encrypted
+
+    def read(self, limit: int) -> bytes:
+        """The file's bytes, but never more than limit + 1 of them."""
+        return self._reader._read(limit)
+
+
+class Reader:
+    """Walks the regular files of an archive held in memory."""
+
+    def __init__(self, data: bytes, kind: str):
+        self._lib = _load()
+        if self._lib is None:
+            raise ArchiveError("libarchive not found")
+        self._data = data       # the archive reads straight from these bytes, so keep them alive
+        self._kind = kind
+        self._buf = ctypes.create_string_buffer(_CHUNK)
+        self._a = None
+
+    def __enter__(self) -> "Reader":
+        lib = self._lib
+        self._a = lib.archive_read_new()
+        if not self._a:
+            raise ArchiveError("out of memory")
+        required, optional = FORMATS[self._kind]
+        for name in required + optional:
+            if hasattr(lib, name):
+                getattr(lib, name)(self._a)
+        if lib.archive_read_open_memory(self._a, self._data, len(self._data)) != _OK:
+            raise ArchiveError(self._error())
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._a:
+            self._lib.archive_read_free(self._a)
+            self._a = None
+
+    def entries(self) -> Iterator[Entry]:
+        lib, entry = self._lib, ctypes.c_void_p()
+        encrypted = getattr(lib, "archive_entry_is_encrypted", None)
+        while True:
+            r = lib.archive_read_next_header(self._a, ctypes.byref(entry))
+            if r == _EOF:
+                return
+            if r == _RETRY:
+                continue
+            if r < _WARN:
+                raise ArchiveError(self._error())
+            if (lib.archive_entry_filetype(entry) & 0xFFFF & _IFMT) != _IFREG or lib.archive_entry_hardlink(entry):
+                continue        # folders, links and hard links to files already listed
+            size = lib.archive_entry_size(entry) if lib.archive_entry_size_is_set(entry) else None
+            yield Entry(self, self._name(entry), size, bool(encrypted and encrypted(entry) > 0))
+
+    def _name(self, entry) -> str:
+        name = self._lib.archive_entry_pathname_w(entry)
+        if name is None:
+            raw = self._lib.archive_entry_pathname(entry) or b""
+            name = raw.decode("utf-8", "replace")
+        return name
+
+    def _read(self, limit: int) -> bytes:
+        lib, buf, parts, total = self._lib, self._buf, [], 0
+        while total <= limit:
+            n = lib.archive_read_data(self._a, buf, _CHUNK)
+            if n == 0:
+                break
+            if n < 0:
+                raise ArchiveError(self._error())
+            parts.append(buf.raw[:n])
+            total += n
+        return b"".join(parts)
+
+    def _error(self) -> str:
+        msg = self._lib.archive_error_string(self._a) if self._a else None
+        return msg.decode("utf-8", "replace") if msg else "unknown libarchive error"
