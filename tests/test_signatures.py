@@ -272,4 +272,12 @@ def test_a_changed_copy_of_a_signed_program_no_longer_matches(tmp_path):
 def test_scanning_a_signed_program_on_windows(tmp_path):
     original, sig = _embedded_signed_program()
     rep = Scanner(YaraEngine(community=False)).scan_file(original)
+    if not any(f.severity >= 2 for f in rep.findings):
+        assert rep.signature is None        # nothing to flag, so not checked: keeps scans fast
+    # Once something flags it, the check runs and the report names the signer.
+    rule = tmp_path / "flag_everything.yar"
+    rule.write_text("rule Flag_Everything { meta: severity = 3 condition: true }")
+    rep = Scanner(YaraEngine([rule], community=False)).scan_file(original)
+    assert rep.signature is not None, [f.title for f in rep.findings]
     assert rep.signature["status"] == "valid" and rep.signature["signer"] == sig.signer
+    assert "YARA: Flag_Everything" in [f.title for f in rep.findings if not f.not_counted]
