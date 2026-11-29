@@ -110,6 +110,17 @@ def test_a_game_pack_of_empty_tiles_is_read_not_flagged(scanner, tmp_path):
     assert rep.verdict == "clean" and not rep.partly_scanned
 
 
+def test_injection_api_names_in_headers_and_stubs_are_not_flagged(scanner, tmp_path):
+    # Windows SDK headers and Python type stubs list these APIs; only programs, and scripts
+    # that call Windows directly (P/Invoke, ctypes), use them.
+    stub = "".join(f"def {n}(*args) -> int: ...\n" for n in INJECTION_TRIO).encode()
+    assert "YARA: Process_Injection_API_Strings" not in titles(scan(scanner, tmp_path, "win32process.pyi", stub))
+    script = (b'Add-Type -TypeDefinition @"\nusing System.Runtime.InteropServices;\n'
+              + b"".join(b'[DllImport("kernel32.dll")] public static extern IntPtr ' + n.encode() + b"();\n"
+                         for n in INJECTION_TRIO) + b'"@\n')
+    assert "YARA: Process_Injection_API_Strings" in titles(scan(scanner, tmp_path, "inject.ps1", script))
+
+
 # ------------------------------------------------------------ ZScan's own files
 
 def test_zscans_own_files_are_recognised(scanner, tmp_path):

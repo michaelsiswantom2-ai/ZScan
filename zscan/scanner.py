@@ -163,17 +163,20 @@ class Scanner:
             rep.error = f"cannot read: {e.strerror or e}"
             return rep
         rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
-        if self.signatures and rep.file_type == "pe" and not rep.skipped:
-            self._signature_check(rep, path, data)
+        if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
+            self._signature_check(rep, path)
         return rep
 
-    def _signature_check(self, rep: FileReport, path: Path, data: bytes) -> None:
-        """Windows signatures (see signature.py). On a validly signed program ZScan's own general
-        warning signs are listed but not counted: they describe what plenty of legitimate
-        software does. Malware rules, hash lists and the ML check still count in full."""
+    def _signature_check(self, rep: FileReport, path: Path) -> None:
+        """Windows signatures (see signature.py), for any flagged file: programs, but also the
+        installer packages, driver files, manifests and firmware that Windows signs through its
+        catalogs. On a validly signed file ZScan's own general warning signs are listed but not
+        counted: they describe what plenty of legitimate software does. Malware rules, hash lists
+        and the ML check still count in full. Files with nothing to flag are not checked, which
+        keeps whole-drive scans fast."""
+        if not any(f.severity >= 2 for f in rep.findings):
+            return
         warnings = [f for f in rep.findings if f.heuristic and f.severity >= 2]
-        if not warnings and analysis.certificate_table(data) is None:
-            return      # nothing a signature could change, and no embedded signature to verify
         sig = signature.check(path)
         if sig is None:
             return
@@ -191,7 +194,7 @@ class Scanner:
             rep.findings.append(Finding("signature", "Signed with a certificate Windows distrusts", 4, signer))
         elif sig.status == signature.UNTRUSTED:
             rep.findings.append(Finding("signature", "Signature not valid", 1, f"{sig.reason} ({signer})"))
-        elif warnings:
+        else:
             rep.findings.append(Finding("signature", "Not signed", 1))
 
     def analyze_bytes(self, data: bytes, display: str, budget: Budget, depth: int) -> FileReport:

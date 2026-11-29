@@ -121,13 +121,30 @@ def test_an_invalid_signature_is_noted_but_lowers_nothing(scanner, tmp_path, sig
 
 # ------------------------------------------------------------ when the check runs
 
-def test_no_check_when_a_signature_could_change_nothing(scanner, tmp_path, signed_as):
+def test_only_flagged_files_are_checked(scanner, tmp_path, signed_as):
+    # Checking every signed file on a drive would slow a scan down a lot, and change nothing.
     asked = signed_as(Signature(signature.VALID, signature.EMBEDDED, "Contoso Ltd"))
-    plain = build_pe([(b".text", b"\x90" * 300 + b"\xc3", CODE_RX)], imports={"KERNEL32.dll": ["ExitProcess"]})
-    rep = scan(scanner, tmp_path, "plain.exe", plain)                 # no warning signs, no signature
+    plain = build_pe([(b".text", b"\x90" * 300 + b"\xc3", CODE_RX)], imports={"KERNEL32.dll": ["ExitProcess"]},
+                     certificate=b"\x30\x82fake-pkcs7")
+    rep = scan(scanner, tmp_path, "plain.exe", plain)                 # signed, but nothing to flag
     assert asked == [] and not [f for f in rep.findings if f.severity >= 2]
-    scan(scanner, tmp_path, "signed.exe", vendor_pe(data=b"\xc3"))    # an embedded signature: verify it
-    assert asked == ["signed.exe"]
+    rep = scan(scanner, tmp_path, "wiper.exe", vendor_pe(data=b"\x90" * 64 + RANSOM, certificate=None))
+    assert asked == ["wiper.exe"] and "Validly signed by Contoso Ltd" in titles(rep)   # shown for triage
+
+
+def test_signed_windows_files_that_are_not_programs(scanner, tmp_path, signed_as):
+    # Setup manifests, driver .inf files and firmware are signed through Windows' catalogs, and
+    # installer packages (.msi) carry their own signature. Their strings say what they install.
+    inf = (b"[Version]\nSignature=\"$Windows NT$\"\n[AddReg]\n"
+           b"HKLM,\"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\",\"Tray\",,\"tray.exe\"\n")
+    signed_as(Signature(signature.NOT_SIGNED))
+    assert scan(scanner, tmp_path, "oem10.inf", inf).verdict == "suspicious"
+    signed_as(Signature(signature.VALID, signature.CATALOG, "Microsoft Windows"))
+    rep = scan(scanner, tmp_path, "oem10.inf", inf)
+    assert rep.verdict == "clean" and rep.signature["kind"] == "catalog"
+    signed_as(Signature(signature.MISMATCH, signature.EMBEDDED, "Adobe Inc.", "the file was changed after it was signed"))
+    msi = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 200 + inf
+    assert "Changed after it was signed" in titles(scan(scanner, tmp_path, "AcroPro.msi", msi))
 
 
 def test_a_failed_check_changes_nothing(scanner, tmp_path, signed_as):
@@ -217,6 +234,15 @@ def test_a_windows_system_file_is_validly_signed():
     sig = signature.check(r"C:\Windows\System32\kernel32.dll")
     assert sig is not None and sig.status == signature.VALID, sig
     assert "Microsoft" in sig.signer
+
+
+@on_windows
+def test_catalog_signed_files_that_are_not_programs_are_recognised():
+    import glob
+    infs = sorted(glob.glob(r"C:\Windows\INF\*.inf"))[:60]
+    results = [signature.check(p) for p in infs]
+    valid = [r for r in results if r and r.status == signature.VALID and r.kind == signature.CATALOG]
+    assert valid and "Microsoft" in valid[0].signer, results[:5]
 
 
 @on_windows

@@ -1,7 +1,8 @@
-"""Windows Authenticode check: is a program validly signed, and by whom?
+"""Windows Authenticode check: is a file validly signed, and by whom?
 
-Uses Windows' own WinVerifyTrust, for signatures embedded in the file and for the catalog
-signatures that most of Windows' own files carry. The check stays offline: no revocation
+Uses Windows' own WinVerifyTrust, for signatures embedded in the file (programs, installer
+packages, scripts) and for the catalog signatures that most of Windows' own files carry,
+including driver .inf files, manifests and firmware. The check stays offline: no revocation
 lookups, and certificates are only taken from Windows' local caches, so nothing about the
 file leaves the computer. Certificates that Windows itself distrusts (its local "Disallowed"
 list, which holds known stolen certificates) still fail.
