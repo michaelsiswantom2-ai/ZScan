@@ -32,6 +32,12 @@ def scan(engine, tmp_path, name, data, **kw):
     return Scanner(engine, **kw).scan_file(p)
 
 
+def scan_sample(engine, path):
+    # The samples are on ZScan's own-file list, so that scans of a checkout stay quiet; here
+    # they are scanned like anyone else's files.
+    return Scanner(engine, own_hashes=frozenset()).scan_file(RAR_FILES / path)
+
+
 def members(rep):
     return [c.path.split("!", 1)[1] for c in rep.children]
 
@@ -62,14 +68,14 @@ def test_eicar_inside_a_rar(engine, tmp_path):
 
 @needs_libarchive
 def test_compressed_and_solid_rar5(engine):
-    rep = Scanner(engine).scan_file(RAR_FILES / "rar5-solid.rar")
+    rep = scan_sample(engine, "rar5-solid.rar")
     assert members(rep) == ["stest1.txt", "stest2.txt"] and rep.unscanned == []
     assert all(c.size == 2048 for c in rep.children)
 
 
 @needs_libarchive
 def test_solid_rar3_is_read_as_far_as_libarchive_can(engine):
-    rep = Scanner(engine).scan_file(RAR_FILES / "rar3-solid.rar")
+    rep = scan_sample(engine, "rar3-solid.rar")
     assert members(rep) == ["stest1.txt"]
     assert any("unpacking stopped" in u and "1 more member" in u for u in rep.unscanned), rep.unscanned
 
@@ -78,16 +84,16 @@ def test_solid_rar3_is_read_as_far_as_libarchive_can(engine):
 def test_password_protected_rar(engine):
     # libarchive would hand out the encrypted bytes of stest2.txt as if they were plain text;
     # rarfile's listing says they are locked.
-    rep = Scanner(engine).scan_file(RAR_FILES / "rar5-psw.rar")
+    rep = scan_sample(engine, "rar5-psw.rar")
     assert rep.children == [] and rep.verdict == "suspicious"
     assert "Password-protected archive members" in titles(rep)
-    rep = Scanner(engine).scan_file(RAR_FILES / "rar5-hpsw.rar")
+    rep = scan_sample(engine, "rar5-hpsw.rar")
     assert [f.detail for f in rep.findings] == ["even the member names are encrypted"]
 
 
 @needs_libarchive
 def test_rar_file_copies_are_not_reported_as_unreadable(engine):
-    rep = Scanner(engine).scan_file(RAR_FILES / "rar5-dups.rar")
+    rep = scan_sample(engine, "rar5-dups.rar")
     assert members(rep) == ["stest1.txt"] and rep.unscanned == []     # 8 copies of it, stored as links
 
 
@@ -106,8 +112,8 @@ def test_rar_listing_never_starts_a_program_or_writes_a_file(engine, monkeypatch
     monkeypatch.setattr(subprocess, "Popen", refuse)
     monkeypatch.setattr(tempfile, "mkstemp", refuse)
     for path in sorted(RAR_FILES.glob("*.rar")):
-        rep = Scanner(engine).scan_file(path)
-        assert rep.error is None, (path.name, rep.error)
+        rep = scan_sample(engine, path.name)
+        assert rep.error is None and rep.skipped is None, (path.name, rep.error, rep.skipped)
 
 
 def test_without_libarchive_rar_names_are_still_checked(engine, tmp_path, monkeypatch):
