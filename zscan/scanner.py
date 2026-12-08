@@ -195,6 +195,18 @@ def disk_image_findings(rep: FileReport, size: int) -> list:
     return []
 
 
+def onenote_findings(rep: FileReport) -> list:
+    """Notebooks embed pictures and documents all the time; programs and scripts almost never."""
+    risky = []
+    for c in rep.children:
+        kind = c.file_type if c.file_type in ("pe", "dos", "lnk", "script") else c.script_kind
+        if kind:
+            risky.append(f"{c.path.rsplit(ARCHIVE_SEP, 1)[-1]} ({kind})")
+    if risky:
+        return [Finding("archive", "OneNote notebook embeds a program or script", 4, ", ".join(risky[:3]))]
+    return []
+
+
 class Scanner:
     """Two phases, so the slow part can run in worker processes:
 
@@ -293,6 +305,8 @@ class Scanner:
             return rep
         rep.entropy = round(analysis.shannon_entropy(data), 3)
         rep.file_type = analysis.detect_type(data)
+        if rep.file_type == "text" and depth > 0:
+            rep.script_kind = analysis.script_kind(data)
 
         f = rep.findings
         found, notes = self.yara.scan(data)
@@ -348,6 +362,8 @@ class Scanner:
                 self._unpack(rep, data, budget, depth)
                 if rep.file_type == "iso":
                     rep.findings += disk_image_findings(rep, len(data))
+                elif rep.file_type == "onenote":
+                    rep.findings += onenote_findings(rep)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")

@@ -52,6 +52,7 @@ class FileReport:
     unscanned: list = field(default_factory=list)  # what could not be checked, in plain words
     ml: dict | None = None                         # ML check result: {"model": ..., "score": ...}
     signature: dict | None = None                  # Windows signature check: {"status", "kind", "signer", "reason"}
+    script_kind: str = ""                          # for unpacked text: "HTA", "batch file" ... if it is one
 
     def iter_tree(self):
         """This report, then every nested archive member, depth first."""
@@ -125,6 +126,7 @@ MAGIC = [
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole"),
     (b"{\\rtf", "rtf"),
     (b"L\x00\x00\x00\x01\x14\x02\x00", "lnk"),
+    (b"\xe4R\\{\x8c\xd8\xa7M\xae\xb1Sx\xd0)\x96\xd3", "onenote"),
     (b"#!", "script"),
     (b"\xca\xfe\xba\xbe", "macho-fat"),
     (b"\xcf\xfa\xed\xfe", "macho"),
@@ -163,6 +165,21 @@ def detect_type(data: bytes) -> str:
     if _looks_like_text(data):
         return "text"
     return "data"
+
+
+_SCRIPT_MARKERS = [(b"<hta:application", "HTA"), (b"<script", "HTML/HTA with script"),
+                   (b"@echo off", "batch file"), (b"wscript.", "Windows script"),
+                   (b"createobject(", "Windows script"), (b"powershell", "PowerShell command"),
+                   (b"invoke-expression", "PowerShell")]
+
+
+def script_kind(data: bytes) -> str:
+    """What kind of script a text file is, if it is one a user could start with a double click."""
+    head = data[:65536].lower()
+    for marker, kind in _SCRIPT_MARKERS:
+        if marker in head:
+            return kind
+    return ""
 
 
 def _has_pe_signature(data: bytes) -> bool:

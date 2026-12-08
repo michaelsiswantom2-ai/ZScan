@@ -458,3 +458,16 @@ def build_iso(files: dict, udf: bool = False) -> bytes:
     iso.write_fp(out)
     iso.close()
     return out.getvalue()
+
+
+def build_onenote(files) -> bytes:
+    """A OneNote section file reduced to what matters here: its header GUID and FileDataStoreObjects
+    ([MS-ONESTORE] 2.6.13) holding `files`, padded to 8 bytes as OneNote does."""
+    import uuid
+    magic = uuid.UUID("7B5C52E4-D88C-4DA7-AEB1-5378D02996D3").bytes_le
+    start = uuid.UUID("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC").bytes_le
+    end = uuid.UUID("71FBA722-0F79-4A0B-BB13-899256426B24").bytes_le
+    out = magic + b"\0" * 1008
+    for data in files:
+        out += start + struct.pack("<QIQ", len(data), 0, 0) + data + b"\0" * (-len(data) % 8) + end
+    return out + b"\0" * 64
