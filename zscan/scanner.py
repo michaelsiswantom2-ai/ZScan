@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
+import stat
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -56,6 +58,53 @@ def is_junction(path: str) -> bool:
         return getattr(os.lstat(path), "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
     except OSError:
         return False
+
+
+# Linux file systems that hold no stored files, only views of the kernel. Reading them can block
+# forever (/proc/kmsg waits for the next kernel message) or return endless data, so a scan of "/"
+# does not go into them.
+PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "debugfs", "tracefs",
+             "securityfs", "pstore", "bpf", "configfs", "fusectl", "mqueue", "hugetlbfs",
+             "binfmt_misc", "autofs", "efivarfs", "selinuxfs", "rpc_pipefs", "nsfs"}
+SYSTEM_FOLDER = "system folder with no stored files"
+
+
+def pseudo_mounts(mounts: str = "/proc/self/mounts") -> set:
+    """Mount points of Linux pseudo file systems (/proc, /sys, /dev ...). Empty elsewhere."""
+    found = set()
+    try:
+        with open(mounts, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] in PSEUDO_FS:
+                    # /proc/self/mounts writes spaces and tabs in paths as octal escapes.
+                    found.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1]))
+    except OSError:
+        pass
+    return found
+
+
+def read_regular_file(path: Path, limit: int) -> bytes:
+    """The file's bytes, refusing anything that is not a plain file. On Linux and macOS the file is
+    opened without waiting, so a device or a FIFO put in its place cannot stall the scan."""
+    if os.name == "nt":
+        return path.read_bytes()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(0, "not a regular file")
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise OSError(0, "grew past the size limit while being read")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def reports_registry() -> Path:
@@ -144,6 +193,7 @@ class Scanner:
         self.ml = ml                 # ml.model.MlScorer or None (opt-in --ml)
         self.own_hashes = own_file_hashes(self.yara) if own_hashes is None else frozenset(own_hashes)
         self.signatures = signatures   # check Windows signatures of programs on disk
+        self.system_folders: list = []  # Linux /proc, /sys, /dev ... left out of folder walks
 
     # ------------------------------------------------------------ phase 1: analyse
 
@@ -158,7 +208,7 @@ class Scanner:
             if rep.size > self.max_bytes:
                 rep.skipped = f"larger than {self.max_bytes // (1024 * 1024)} MiB"
                 return rep
-            data = path.read_bytes()
+            data = read_regular_file(path, self.max_bytes)
         except OSError as e:
             rep.error = f"cannot read: {e.strerror or e}"
             return rep
@@ -395,7 +445,12 @@ class Scanner:
         if target.is_file():
             yield target
             return
+        pseudo = pseudo_mounts() - {os.path.abspath(target)}   # unless asked for one by name
         for root, dirs, files in os.walk(target, followlinks=follow_symlinks, onerror=on_error):
+            if pseudo:
+                for d in [d for d in dirs if os.path.abspath(os.path.join(root, d)) in pseudo]:
+                    dirs.remove(d)
+                    self.system_folders.append(os.path.join(root, d))
             if not follow_symlinks:
                 # os.walk leaves symlinked folders alone but enters Windows junctions, which
                 # can repeat whole trees or loop (C:\Users\Default User, Application Data).

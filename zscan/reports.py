@@ -199,6 +199,8 @@ def to_html(reports: list, summary: dict, extra: dict, scanned: str, took: str) 
         _list_section("Folders that could not be opened", extra.get("unreadable_folders", [])),
         _list_section("Files that crashed a scan worker", extra.get("crashed_files", [])),
         _list_section("Skipped as zscan's own files", extra.get("own_files", [])),
+        _list_section("Linux system folders left out (kernel views, no stored files)",
+                      extra.get("system_folders", [])),
         _list_section("Folders with cloud-only files (not downloaded, not scanned)",
                       [f"{k} ({v:,})" for k, v in extra.get("cloud_only_folders", {}).items()]),
         "</body></html>",

@@ -119,7 +119,7 @@ few harmless bytes does zscan stop, with exit code 4 and the summary of what it 
 
 ```bash
 zscan -q -j 0 --progress -o C:\zscan-report.txt C:\       # Windows, one drive at a time
-zscan -q -j 0 --progress -o ~/zscan-report.txt /home /usr /opt /etc /var    # Linux
+zscan -q -j 0 --progress -o ~/zscan-report.txt /    # Linux (kernel folders are left out)
 ```
 
 `-o FILE` writes the report as UTF-8, so file names in any language come through, and leaves the
@@ -150,6 +150,12 @@ starting with `#` are ignored). On a whole drive zscan also:
   the cache folder is trusted: the downloaded rule files (`rules/yara-forge.yar`, `.yarc`, `.json`)
   and the report list. Every file skipped this way is listed, so none of it is hidden.
 - sums up cloud-only files by folder, so you can see which sync folder they belong to.
+- on Linux, leaves out the kernel's own file systems (`/proc`, `/sys`, `/dev`, cgroups and the
+  like), so `zscan /` works: they hold no stored files, and some never stop (`/proc/kmsg` waits for
+  the next kernel message, which used to stall a scan of `/` for good). They are listed under
+  "Left out as Linux system folders". Naming one directly (`zscan /proc/1234`) still scans it.
+- reads only plain files, without waiting: a FIFO or device that turns up in a file's place is
+  reported as "not a regular file" instead of hanging a worker.
 
 ### Windows signatures
 

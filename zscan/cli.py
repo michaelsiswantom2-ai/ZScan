@@ -312,7 +312,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped)
         extra = {"unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
-                 "cloud_only_folders": dict(cloud.most_common())}
+                 "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders}
         if a.format == "sarif":
             report_formats.write_sarif(reports, summary, out)
         elif a.format == "html":
@@ -349,6 +349,9 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 print(f"    {folder} ({n:,})", file=out)
             if len(cloud) > 10:
                 print(f"    ... and {len(cloud) - 10} more folders", file=out)
+        if scanner.system_folders:
+            print("\nLeft out as Linux system folders with no stored files (kernel views such as /proc):\n    "
+                  + ", ".join(scanner.system_folders), file=out)
         if stopped:
             print(f"\nNOTE: {stopped}. Files after the last one listed were not scanned.", file=out)
         total = sum(counts.values())
