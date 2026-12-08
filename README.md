@@ -349,6 +349,13 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   `exec`s decoded data (base64, zlib, marshal, hex), or downloads and then runs something, is HIGH;
   a .pth start-up line that starts processes or connects out is MED. Checked on every
   package.json, setup.py and .pth file on a development machine (1,059 files): none flagged.
+- **Registry files (`.reg`)**: one double-click (and one prompt) writes every value in them.
+  ZScan parses them as text (REGEDIT4 or 5.00, ANSI or UTF-16, `hex(2):` values decoded) and
+  reports auto-start values (Run keys, Winlogon Shell/Userinit, Image File Execution Options
+  Debugger, AppInit_DLLs, Command Processor AutoRun, Active Setup, service ImagePath, the
+  ms-settings open command used to bypass UAC) as MED, HIGH when the command has a first-stage
+  shape; turning Windows Defender off is HIGH; Defender exclusions and turning UAC off are MED. In
+  a large export (a hive backup, over 100 keys) ordinary auto-start entries are only INFO.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
