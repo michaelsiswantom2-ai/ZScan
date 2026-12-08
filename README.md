@@ -127,7 +127,12 @@ anything:
 - Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
   both Startup folders, every scheduled task's command and arguments, and services and drivers set
   to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
-  resolved, so the driver files themselves are scanned and their signatures checked).
+  resolved, so the driver files themselves are scanned and their signatures checked). Also
+  start-up values that Windows sets itself and malware changes (Winlogon Shell and Userinit,
+  AppInit_DLLs, Command Processor AutoRun, the logon-script value), listed and MED only when they
+  differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
+  named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
+  which are scanned but not a warning by themselves.
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
   autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
   root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root

@@ -28,6 +28,8 @@ class Entry:
     command: str        # the command line as registered
     program: str = ""   # the file it starts, if it could be worked out and exists
     source: str = ""    # the file that defines the entry (crontab, unit, task XML), if any
+    unusual: str = ""   # why the entry itself is a warning sign (a value Windows rarely has changed)
+    loaded: bool = False  # a file loaded where it is (profile, Office start-up file), not a command line
 
     def findings(self) -> list:
         out = []
@@ -46,11 +48,13 @@ class Entry:
             # Program Files or System32, not in folders any user can write to.
             out.append(Finding("autorun", "Service or driver started from a folder any user can write to", 4,
                                cmd[:200]))
+        if self.unusual:
+            out.append(Finding("autorun", self.unusual, 3, cmd[:200]))
         interp = _INTERP.search(_first_word(cmd).replace('"', ""))
         if interp and RISKY_ARGS.search(cmd):
             out.append(Finding("autorun", f"Starts {interp.group(1).lower()} with a risky command line", 4,
                                cmd[:200]))
-        elif not out and RISKY_ARGS.search(cmd) and re.search(r"temp|appdata|\\users\\public|/tmp/|/dev/shm/", cmd, re.I):
+        elif not out and not self.loaded and RISKY_ARGS.search(cmd) and re.search(r"temp|appdata|\\users\\public|/tmp/|/dev/shm/", cmd, re.I):
             out.append(Finding("autorun", "Starts a program from a temporary or per-user folder", 3, cmd[:200]))
         out += [f for f in string_findings(cmd.encode("utf-8", "replace")) if f.severity >= 3]
         return out
@@ -121,10 +125,91 @@ def _windows() -> list:
             if os.path.isfile(p) and not p.lower().endswith("desktop.ini"):
                 out.append(Entry(f"Startup folder: {os.path.basename(p)}", p, program=p))
     out += _services(winreg)
+    out += _hijacks(winreg)
+    out += _start_files(os.path.expandvars)
     tasks = os.path.expandvars(r"%SystemRoot%\System32\Tasks")
     for p in sorted(glob.glob(os.path.join(tasks, "**", "*"), recursive=True)):
         if os.path.isfile(p):
             out += _task_entries(p, tasks)
+    return out
+
+
+# Values that start something at every logon or program start and that Windows sets itself; a
+# value other than the usual one (None: any value at all) is how malware hides there.
+HIJACK_VALUES = [
+    ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "Shell", r"explorer\.exe"),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "Userinit",
+     r"(c:\\windows\\system32\\)?userinit\.exe,?"),
+    ("HKCU", r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "Shell", None),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", None),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", None),
+    ("HKCU", r"Software\Microsoft\Command Processor", "AutoRun", None),
+    ("HKLM", r"SOFTWARE\Microsoft\Command Processor", "AutoRun", None),
+    ("HKCU", "Environment", "UserInitMprLogonScript", None),
+]
+IFEO = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+
+
+def _hijacks(winreg) -> list:
+    """Winlogon, AppInit, Command Processor and logon-script values that differ from Windows'
+    own, and Image File Execution Options debuggers (which start instead of the named program)."""
+    out = []
+    hives = {"HKCU": getattr(winreg, "HKEY_CURRENT_USER", None), "HKLM": winreg.HKEY_LOCAL_MACHINE}
+    for label, key, name, usual in HIJACK_VALUES:
+        try:
+            with winreg.OpenKey(hives[label], key) as k:
+                value = winreg.QueryValueEx(k, name)[0]
+        except (OSError, TypeError):
+            continue
+        if not isinstance(value, str) or not value.strip() or usual and re.fullmatch(usual, value.strip(), re.I):
+            continue
+        out.append(Entry(f"{label}\\{key}: {name}", value.strip(),
+                         unusual=f"{name} changed from Windows' own value (start-up hijack)"))
+    try:
+        ifeo = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, IFEO)
+    except OSError:
+        return out
+    with ifeo:
+        i = 0
+        while True:
+            try:
+                program = winreg.EnumKey(ifeo, i)
+            except OSError:
+                break
+            i += 1
+            try:
+                with winreg.OpenKey(ifeo, program) as k:
+                    debugger = winreg.QueryValueEx(k, "Debugger")[0]
+            except OSError:
+                continue
+            if isinstance(debugger, str) and debugger.strip():
+                out.append(Entry(f"HKLM\\{IFEO}\\{program}: Debugger", debugger.strip(),
+                                 unusual=f"Starts instead of {program} (Image File Execution Options debugger)"))
+    return out
+
+
+PROFILE_NAMES = ("profile.ps1", "Microsoft.PowerShell_profile.ps1")
+
+
+def _start_files(expand) -> list:
+    """Files that run or load at each start of PowerShell or Office: PowerShell profiles (Windows
+    PowerShell and PowerShell 7, per user and for everyone) and Excel's and Word's start-up folders."""
+    out = []
+    folders = [expand(r"%USERPROFILE%\Documents\WindowsPowerShell"), expand(r"%USERPROFILE%\Documents\PowerShell"),
+               expand(r"%SystemRoot%\System32\WindowsPowerShell\v1.0")]
+    for folder in folders:
+        for name in PROFILE_NAMES:
+            p = os.path.join(folder, name)
+            if "%" not in p and os.path.isfile(p):
+                out.append(Entry(f"PowerShell profile: {p}", p, program=p, source=p, loaded=True))
+    for label, folder in (("Excel start-up folder", r"%APPDATA%\Microsoft\Excel\XLSTART"),
+                          ("Word start-up folder", r"%APPDATA%\Microsoft\Word\STARTUP")):
+        folder = expand(folder)
+        if "%" in folder:
+            continue
+        for p in sorted(glob.glob(os.path.join(folder, "*"))):
+            if os.path.isfile(p):
+                out.append(Entry(f"{label}: {os.path.basename(p)}", p, program=p, loaded=True))
     return out
 
 
