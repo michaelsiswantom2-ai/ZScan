@@ -328,6 +328,11 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   OneNote, shortcut or PDF file is scanned as a member (`invoice.html!smuggled-1.zip!Invoice.pdf.com`).
   A page that both carries one and saves it (`createObjectURL`, `a.download`, `msSaveOrOpenBlob`)
   is HIGH; one that only carries it is LOW. Images, fonts and other web assets are left alone.
+- **Phishing pages sent as attachments**: an `.html`/`.svg` file that asks for a password and sends
+  it to another site (a form posting to a full `https://` address, or `fetch`/`XMLHttpRequest`/
+  `$.post` to one) is MED; sending it to Telegram's bot API, a Discord webhook or a form-collector
+  service is HIGH. The detail names the brand the page imitates when it says so (Microsoft,
+  DocuSign, DHL ...). Saved copies of real sign-in pages post to their own relative address and stay quiet.
 - **Windows Installer packages** (`.msi`, `.msp`, `.mst`): every stream that isn't a database table
   is scanned: the cabinets with the files to install (unpacked, `setup.msi!product.cab!app.exe`) and
   the Binary and Icon streams, where custom actions keep the DLLs, programs and VBScript or JScript

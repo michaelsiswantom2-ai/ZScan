@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, motw, msi, pyinstaller, signature, smuggling
+from . import analysis, documents, lnk, motw, msi, phishing, pyinstaller, signature, smuggling
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -343,6 +343,8 @@ class Scanner:
             f += documents.rtf_findings(data)
         elif rep.file_type == "lnk":
             f += lnk.lnk_findings(data)
+        if rep.file_type in ("text", "script") and phishing.is_page(data):
+            f += phishing.findings(data)
         if rep.file_type == "pe":
             f += analysis.pe_findings(data)
         elif rep.file_type == "elf":
