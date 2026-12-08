@@ -27,6 +27,12 @@ INTERPRETERS = ("powershell", "pwsh", "cmd", "mshta", "wscript", "cscript", "run
                 "installutil", "regasm", "regsvcs", "msbuild", "schtasks")
 _INTERP = re.compile(r"(?:^|[\\/])(" + "|".join(INTERPRETERS) + r")(?:\.exe)?$", re.I)
 _INTERP_IN_IDLIST = re.compile(rb"(" + b"|".join(n.encode() for n in INTERPRETERS) + rb")\.exe", re.I)
+# What turns an interpreter shortcut from a Start-menu convenience into a first stage: the
+# network, hiding or encoding switches, and folders any program can write to.
+RISKY_ARGS = re.compile(r"https?:|ftp:|\\\\[\w.-]+\\|-e(nc(odedcommand)?)?\s|-w(indowstyle)?\s+h|hidden|"
+                        r"iex\b|invoke-(expression|webrequest|restmethod)|downloadstring|downloadfile|"
+                        r"frombase64|bitstransfer|%temp%|\\temp\\|appdata|\\users\\public|\\downloads\\|"
+                        r"javascript:|vbscript:|\.(hta|js|jse|vbs|vbe|wsf|ps1)\b", re.I)
 EXPLORER_SHOWS = 260        # characters of the arguments Explorer's properties dialog shows
 
 
@@ -93,8 +99,13 @@ def lnk_findings(data: bytes) -> list:
     interp = _INTERP.search(target.rstrip("\0 ").replace('"', ""))
     if interp and args.strip():
         hidden = " (window minimised)" if s.show == SW_SHOWMINNOACTIVE else ""
-        out.append(Finding("lnk", f"Shortcut runs {interp.group(1).lower()} with a command line{hidden}", 4,
-                           shown))
+        risky = RISKY_ARGS.search(args)
+        if risky or hidden:
+            out.append(Finding("lnk", f"Shortcut runs {interp.group(1).lower()} with a risky command line{hidden}",
+                               4, shown))
+        else:
+            # Start-menu entries do this too: "Developer Command Prompt" is cmd.exe /k VsDevCmd.bat.
+            out.append(Finding("lnk", f"Shortcut runs {interp.group(1).lower()} with a command line", 2, shown))
     lead = len(args) - len(args.lstrip())
     if len(args) > EXPLORER_SHOWS and (lead >= 50 or len(args.strip()) > EXPLORER_SHOWS):
         out.append(Finding("lnk", "Shortcut hides its command line past what Explorer shows", 4 if lead >= 50 else 3,

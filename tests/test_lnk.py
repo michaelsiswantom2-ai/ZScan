@@ -33,7 +33,7 @@ def test_powershell_shortcut_is_flagged(scanner, tmp_path):
     rep = scan(scanner, tmp_path, "Invoice.pdf.lnk", data)
     assert rep.file_type == "lnk"
     titles = [f.title for f in rep.findings]
-    assert "Shortcut runs powershell with a command line (window minimised)" in titles
+    assert "Shortcut runs powershell with a risky command line (window minimised)" in titles
     assert "Shortcut to a command interpreter wears a document icon" in titles
     assert rep.verdict in ("suspicious", "malicious") and rep.score >= 35
 
@@ -54,6 +54,9 @@ def test_whitespace_padded_command_line(scanner, tmp_path):
     (r"C:\Program Files\Mozilla Firefox\firefox.exe", "-private-window"),
     (r"C:\Windows\System32\notepad.exe", r"C:\notes.txt"),
     (r"C:\Windows\System32\cmd.exe", ""),          # a plain console shortcut
+    # Start-menu entries that run a console with a setup script, as Visual Studio and Anaconda make.
+    (r"C:\Windows\System32\cmd.exe", r'/k "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat"'),
+    (r"C:\Windows\System32\rundll32.exe", "shell32.dll,Control_RunDLL desk.cpl"),
 ])
 def test_ordinary_shortcuts_are_clean(scanner, tmp_path, target, args):
     rep = scan(scanner, tmp_path, "ok.lnk", build_lnk(target, args, unicode=False))
