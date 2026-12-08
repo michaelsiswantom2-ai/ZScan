@@ -335,7 +335,10 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   the SmartScreen bypass CVE-2024-21412) or a handler scheme such as `search-ms:` is HIGH, and so is a
   library or search connector that shows a remote share or WebDAV folder. An icon path on another
   computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
-  shown and sends the Windows sign-in hash. Web links and paths on this computer are left alone.
+  shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
+  `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
+  ClickOnce shortcut (`.appref-ms`), which downloads an app from a web server and starts it. Web
+  links and paths on this computer are left alone.
 - **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
   tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
   that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /

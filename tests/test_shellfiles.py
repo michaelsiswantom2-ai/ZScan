@@ -114,3 +114,43 @@ def test_inside_a_zip(scanner, tmp_path):
     assert child.path.endswith("!Invoice.url")
     assert ("Internet shortcut opens a program from another computer", 4) in shell(child)
     assert rep.verdict != "clean"
+
+
+THEME = """; Copyright example
+[Theme]
+DisplayName=Autumn
+BrandImage=%s
+
+[Control Panel\\Desktop]
+Wallpaper=%s
+TileWallpaper=0
+
+[VisualStyles]
+Path=%%SystemRoot%%\\resources\\themes\\Aero\\Aero.msstyles
+ColorStyle=NormalColor
+"""
+
+
+def test_theme_with_remote_wallpaper_is_med(scanner, tmp_path):
+    data = (THEME % ("", "\\\\files.example.net\\share\\autumn.jpg")).encode()
+    [(title, sev)] = shell(scan(scanner, tmp_path, "Autumn.theme", data))
+    assert sev == 3 and title == "Windows theme file loads a file from another computer"
+
+
+def test_ordinary_theme_is_quiet(scanner, tmp_path):
+    data = (THEME % ("", "%SystemRoot%\\web\\wallpaper\\Windows\\img0.jpg")).encode()
+    assert shell(scan(scanner, tmp_path, "aero.theme", data)) == []
+
+
+def test_themepack_is_unpacked(scanner, tmp_path):
+    from samples import build_cab
+    theme = (THEME % ("\\\\192.0.2.10\\x\\brand.png", "C:\\x.jpg")).encode()
+    rep = scan(scanner, tmp_path, "Autumn.themepack", build_cab({"Autumn.theme": theme}))
+    assert any(("Windows theme file loads a file from another computer", 3) in shell(c) for c in rep.iter_tree())
+
+
+def test_clickonce_shortcut_is_med(scanner, tmp_path):
+    text = ("https://files.example.net/app/Viewer.application#Viewer.application, Culture=neutral, "
+            "PublicKeyToken=0000000000000000, processorArchitecture=msil")
+    rep = scan(scanner, tmp_path, "Viewer.appref-ms", b"\xff\xfe" + text.encode("utf-16-le"))
+    assert shell(rep) == [("ClickOnce shortcut installs and runs an app from a web server", 3)]
