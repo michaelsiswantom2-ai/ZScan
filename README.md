@@ -170,6 +170,16 @@ starting with `#` are ignored). On a whole drive zscan also:
   the cache folder is trusted: the downloaded rule files (`rules/yara-forge.yar`, `.yarc`, `.json`)
   and the report list. Every file skipped this way is listed, so none of it is hidden.
 - sums up cloud-only files by folder, so you can see which sync folder they belong to.
+- with `--skip-unchanged`, doesn't read files again that scanned clean last time and have not
+  changed since. On this project's test box a repeat scan of `/usr` and `/opt` (149,000 files)
+  went from 225 s to 21 s. zscan keeps, in `seen.sqlite` in its cache folder, each clean file's
+  size, modification time, file id and, on Linux and macOS, its change time (ctime, which no
+  program can set back). Anything flagged, unreadable or not fully scanned is read every time, and
+  everything is read again when the rules, hash lists, zscan version or scan options change, or
+  after 30 days. It is off with `--intel`, since online answers can change for any file. On Windows
+  Python cannot see the change time, so a program that rewrites a file keeping its size and then
+  puts its modification time back would go unnoticed until the 30 days are up: run a scan without
+  the option now and then.
 - leaves out what you ask it to with `--exclude PATTERN` (repeatable). A pattern without a slash
   matches a file or folder name anywhere (`--exclude node_modules --exclude "*.iso"`); one with a
   slash matches the whole path, so start it with `*` to match anywhere (`--exclude "*/build/*"`,

@@ -13,6 +13,7 @@ from pathlib import Path
 from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
+from . import seen as seen_files
 from .watch import Watcher
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
 from .yara_engine import FORGE_PACKS, YaraEngine, update_community
@@ -159,6 +160,10 @@ def main(argv=None) -> int:
                     help="leave out files and folders matching PATTERN (repeatable). Without a slash "
                          "it matches a name anywhere (node_modules, *.iso); with one, the whole path "
                          "(*/build/*, C:\\Games\\*). Everything left out is counted in the summary")
+    ap.add_argument("--skip-unchanged", action="store_true",
+                    help="don't read files again that scanned clean last time and have not changed since "
+                         "(same size, times and rules; at most 30 days ago). Makes repeat scans of a "
+                         "drive much faster; see the README for what it can miss")
     ap.add_argument("--watch", action="store_true",
                     help="keep watching the given folders and scan each file that arrives or changes, "
                          "once it has stopped changing (until Ctrl-C); for folders like Downloads")
@@ -230,6 +235,19 @@ def main(argv=None) -> int:
                       hash_list=hash_list, online=online, ml=scorer, signatures=not a.no_signatures)
 
     scanner.exclude = a.exclude
+    scanner.seen = None
+    if a.skip_unchanged and not a.watch:
+        if online:
+            print("note: --skip-unchanged is off with --intel: online answers can change for any file",
+                  file=sys.stderr)
+        else:
+            options = {"unpack": not a.no_unpack, "max_size": a.max_size, "signatures": not a.no_signatures,
+                       "ml": [scorer.threshold, sorted(seen_files._file_sig(p) for p in
+                                                       scorer.directory.glob("*"))] if scorer else None}
+            try:
+                scanner.seen = seen_files.SeenFiles(seen_files.fingerprint(engine, lists, options))
+            except Exception as e:  # noqa: BLE001 - a broken cache must never stop a scan
+                print(f"warning: --skip-unchanged unavailable ({e}); scanning everything", file=sys.stderr)
     paths, missing = [], 0
     for target in a.paths:
         if not target.exists():
@@ -276,15 +294,25 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
     def note_unreadable(e: OSError) -> None:
         unreadable.append(f"{e.filename}: {e.strerror or e}")
 
+    seen = getattr(scanner, "seen", None)
+    keys: dict = {}             # path -> metadata before its scan, for --skip-unchanged
+
     def all_files():
         for target in paths:
             for p in scanner.iter_paths(target, on_error=note_unreadable):
                 if report_path is None or os.path.normcase(os.path.abspath(p)) != report_path:
+                    if seen is not None:
+                        unchanged, key = seen.check(p)
+                        if unchanged:
+                            continue
+                        keys[str(p)] = key
                     yield p
 
     started = last = time.monotonic()
     try:
         for rep in scanner.scan_many(all_files(), jobs):
+            if seen is not None:
+                seen.record(rep.path, keys.pop(rep.path, None), rep)
             counts[rep.verdict] += 1
             partial += rep.partly_scanned
             if rep.verdict == "clean" and rep.verdict_if_all_counted != "clean":
@@ -321,8 +349,13 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         print(f"error: {stopped}", file=sys.stderr)
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
+        if seen is not None:
+            seen.close()        # keep what was learnt so far
         return 130
 
+    unchanged = seen.hits if seen is not None else 0
+    if seen is not None:
+        seen.close()
     if scanner.online:
         scanner.online.save_cache()
         for w in scanner.online.warnings:
@@ -332,7 +365,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
-                       excluded=len(scanner.excluded))
+                       excluded=len(scanner.excluded), unchanged_not_read=unchanged)
         extra = {"unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
                  "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders,
                  "excluded": scanner.excluded}
@@ -391,6 +424,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                    if skipped_why else "")
                 + (f"; {signed_quiet} validly signed program(s) with only general warning signs "
                    "not flagged" if signed_quiet else "")
+                + (f"; {unchanged:,} unchanged since an earlier clean scan, not read again"
+                   if unchanged else "")
                 + (f"; {len(scanner.excluded)} left out by --exclude" if scanner.excluded else "")
                 + (f"; {len(unreadable)} folder(s) could not be opened" if unreadable else "")
                 + (f"; {len(crashed)} file(s) crashed a scan worker" if crashed else "")
