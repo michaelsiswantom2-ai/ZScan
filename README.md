@@ -333,6 +333,11 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   library or search connector that shows a remote share or WebDAV folder. An icon path on another
   computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
   shown and sends the Windows sign-in hash. Web links and paths on this computer are left alone.
+- **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
+  tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
+  that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /
+  `vbscript:` link is HIGH; a taskpad task that starts PowerShell, cmd or another interpreter is MED,
+  and HIGH with a risky command line. Other console files are noted as INFO.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
