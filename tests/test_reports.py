@@ -1,5 +1,6 @@
 """SARIF and HTML reports (--format sarif|html)."""
 import json
+import os
 import re
 
 import pytest
@@ -7,6 +8,12 @@ import pytest
 from zscan.cli import main
 
 from samples import EICAR, benign_pe, make_zip
+
+
+# Windows forbids < and > in file names, so there the name tries entity tricks instead.
+HOSTILE = "<script>alert(1)<!--.txt" if os.name != "nt" else "&lt;script&gt; & 'x'.txt"
+HOSTILE_SHOWN = ("&lt;script&gt;alert(1)&lt;!--.txt" if os.name != "nt"
+                 else "&amp;lt;script&amp;gt; &amp; &#x27;x&#x27;.txt")
 
 
 @pytest.fixture
@@ -19,7 +26,7 @@ def tree(tmp_path):
     (d / "ok.exe").write_bytes(benign_pe())
     (d / "bundle.zip").write_bytes(make_zip({"docs/readme.txt": b"hello", "inner/eicar.com": EICAR}))
     # A file name made to break out of HTML, as an attacker could name a file on purpose.
-    (d / "<script>alert(1)<!--.txt").write_bytes(EICAR)
+    (d / HOSTILE).write_bytes(EICAR)
     return d
 
 
@@ -64,7 +71,7 @@ def test_html_report_escapes_names_and_forbids_scripts(tree, tmp_path):
     assert page.startswith("<!DOCTYPE html>")
     assert "default-src 'none'" in page
     assert "<script" not in page                      # the hostile name is shown, escaped
-    assert "&lt;script&gt;alert(1)&lt;!--.txt" in page
+    assert HOSTILE_SHOWN in page
     assert "bundle.zip!inner/eicar.com" in page
     assert "plain.txt" not in page and "ok.exe" not in page   # clean files stay out
     # Malicious files come before anything milder.
