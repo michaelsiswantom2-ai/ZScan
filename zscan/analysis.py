@@ -53,6 +53,7 @@ class FileReport:
     ml: dict | None = None                         # ML check result: {"model": ..., "score": ...}
     signature: dict | None = None                  # Windows signature check: {"status", "kind", "signer", "reason"}
     script_kind: str = ""                          # for unpacked text: "HTA", "batch file" ... if it is one
+    origin: dict | None = None                     # Windows Mark of the Web of a flagged file: zone, URLs
 
     def iter_tree(self):
         """This report, then every nested archive member, depth first."""

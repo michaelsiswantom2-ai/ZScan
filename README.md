@@ -84,6 +84,15 @@ as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive 
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
+### Where a flagged file came from
+
+On Windows, browsers, mail programs and chat apps mark files they save from the internet with a
+hidden `Zone.Identifier` stream (the "Mark of the Web"). For every suspicious or malicious file,
+ZScan reads it and shows where the file came from, e.g.
+`from the internet: https://dl.example.net/invoice.zip  (page https://mail.example.com/)`, and JSON
+reports carry it as `origin`. That points at the site or mail to look at next. Nothing is changed,
+and clean files aren't looked up.
+
 ### Quarantine (`--quarantine`)
 
 ```

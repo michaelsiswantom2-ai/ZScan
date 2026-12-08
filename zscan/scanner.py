@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, msi, pyinstaller, signature, smuggling
+from . import analysis, documents, lnk, motw, msi, pyinstaller, signature, smuggling
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -522,7 +522,14 @@ class Scanner:
                                         5 if c.verdict == "malicious" else 3, c.path[len(rep.path) + 1:]))
 
     def scan_file(self, path: Path) -> FileReport:
-        return self.finalize(self.analyze_file(path))
+        return self._with_origin(self.finalize(self.analyze_file(path)))
+
+    @staticmethod
+    def _with_origin(rep: FileReport) -> FileReport:
+        """For a flagged file, where it was downloaded from (Windows' Mark of the Web)."""
+        if rep.verdict in ("suspicious", "malicious") and not rep.skipped:
+            rep.origin = motw.read(rep.path)
+        return rep
 
     # ------------------------------------------------------------ trees
 
@@ -652,7 +659,7 @@ class Scanner:
                         ready[pos] = rep
                     pool = _new_pool(jobs, config)
                 while next_out in ready:       # hand results out in input order
-                    yield self.finalize(ready.pop(next_out))
+                    yield self._with_origin(self.finalize(ready.pop(next_out)))
                     next_out += 1
         finally:
             pool.shutdown(wait=True, cancel_futures=True)   # also runs if the caller stops early (Ctrl-C)

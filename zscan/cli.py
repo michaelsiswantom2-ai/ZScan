@@ -43,6 +43,10 @@ def render_text(rep, verbose: bool, color: bool) -> str:
             signed = f" signature={sig['status']}" + (f" ({sig['signer']})" if sig.get("signer") else "")
         lines.append(f"    type={rep.file_type} size={rep.size} entropy={rep.entropy} "
                      f"sha256={rep.hashes.get('sha256', '')}{signed}")
+        if rep.origin:
+            o = rep.origin
+            lines.append("    from the " + o.get("zone", "internet") + (f": {o['downloaded_from']}" if o.get("downloaded_from") else "")
+                         + (f"  (page {o['page']})" if o.get("page") else ""))
         for f in rep.findings:
             if f.severity == 1 and not verbose:
                 continue
