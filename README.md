@@ -84,6 +84,26 @@ as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive 
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
+### Quarantine (`--quarantine`)
+
+```
+zscan ~/Downloads --quarantine     # scan, then move every file found malicious into quarantine
+zscan --quarantine-list            # what is in quarantine, from where, and why
+zscan --restore 3f2a9c1b77e0       # put one back exactly where it was (id, or its last 8+ characters)
+zscan --restore ID --restore-to ~/x.exe
+zscan --quarantine-delete ID       # remove it for good
+```
+
+Quarantined files go to `quarantine/` in ZScan's cache folder (`$ZSCAN_HOME`), XOR-scrambled so they
+can't be opened or run by accident and other scanners don't keep finding them, each with a JSON note
+of its original path, permissions, SHA-256 and the findings that got it moved. Only **malicious**
+files are moved, never suspicious ones, and never files in the operating system's own folders
+(Windows, Program Files; `/usr`, `/etc`, `/opt` and the like), where moving a wrongly flagged file
+could stop the computer from working: those are listed as "NOT moved" for you to decide. A file is
+moved only if it still has the content that was scanned, and the original is removed only after the
+scrambled copy is safely on disk. A restore checks the SHA-256 and never overwrites an existing file.
+An archive with a malicious member is moved as a whole.
+
 ### What starts by itself (`--autoruns`)
 
 ```bash
