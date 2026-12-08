@@ -1,0 +1,223 @@
+"""--autoruns: what starts by itself on this computer, and the files behind it.
+
+Malware that wants to survive a restart has to register somewhere: a Run key, the Startup
+folder, a scheduled task or a service on Windows; cron, a systemd unit, an autostart entry or a
+shell profile on Linux. This lists those entries (read-only: nothing is changed or disabled),
+scans the programs and scripts they start like any other file, and flags command lines with the
+usual first-stage shapes (PowerShell with hidden or encoded commands, script hosts, downloads,
+programs in Temp or AppData).
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from .analysis import Finding, string_findings
+from .lnk import RISKY_ARGS, _INTERP
+
+
+@dataclass
+class Entry:
+    where: str          # e.g. "HKCU\\...\\Run: OneDrive", "/etc/cron.d/php"
+    command: str        # the command line as registered
+    program: str = ""   # the file it starts, if it could be worked out and exists
+    source: str = ""    # the file that defines the entry (crontab, unit, task XML), if any
+
+    def findings(self) -> list:
+        out = []
+        cmd = self.command
+        if self.source.endswith("ld.so.preload"):
+            try:
+                if os.path.getsize(self.source) > 0:
+                    out.append(Finding("autorun", "Libraries forced into every program (/etc/ld.so.preload)", 3,
+                                       "a classic Linux rootkit trick; rarely set on purpose"))
+            except OSError:
+                pass
+            return out
+        interp = _INTERP.search(_first_word(cmd).replace('"', ""))
+        if interp and RISKY_ARGS.search(cmd):
+            out.append(Finding("autorun", f"Starts {interp.group(1).lower()} with a risky command line", 4,
+                               cmd[:200]))
+        elif RISKY_ARGS.search(cmd) and re.search(r"temp|appdata|\\users\\public|/tmp/|/dev/shm/", cmd, re.I):
+            out.append(Finding("autorun", "Starts a program from a temporary or per-user folder", 3, cmd[:200]))
+        out += [f for f in string_findings(cmd.encode("utf-8", "replace")) if f.severity >= 3]
+        return out
+
+
+def _first_word(cmd: str) -> str:
+    cmd = cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return cmd[1:end] if end > 0 else cmd[1:]
+    return cmd.split(" ", 1)[0] if cmd else ""
+
+
+def program_of(cmd: str) -> str:
+    """The existing file a command line starts: its first word, or, for an interpreter, the
+    first argument that names a file (the script it runs)."""
+    expanded = os.path.expandvars(cmd)
+    first = _first_word(expanded)
+    words = []
+    try:
+        words = shlex.split(expanded, posix=os.name != "nt")
+    except ValueError:
+        words = expanded.split()
+    if _INTERP.search(first) or re.search(r"(^|/)(ba|z|da)?sh$|python[0-9.]*$|perl$|node$", first):
+        candidates = words[1:] + [first]        # the script it runs matters more than the interpreter
+    else:
+        candidates = [first]
+    for w in candidates:
+        w = w.strip('"').rstrip(",;")
+        if not w or w.startswith(("-", "/")) and os.name == "nt":
+            continue
+        if os.path.isfile(w):
+            return w
+        if os.name == "nt" and not os.path.splitext(w)[1] and os.path.isfile(w + ".exe"):
+            return w + ".exe"
+    return ""
+
+
+# ---------------------------------------------------------------- Windows
+
+RUN_KEYS = [r"Software\Microsoft\Windows\CurrentVersion\Run", r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"]
+
+
+def _windows() -> list:
+    import winreg
+    out = []
+    for hive, label in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+        for key in RUN_KEYS:
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name, value, _ = winreg.EnumValue(k, i)
+                        except OSError:
+                            break
+                        i += 1
+                        if isinstance(value, str) and value.strip():
+                            out.append(Entry(f"{label}\\{key}: {name}", value))
+            except OSError:
+                continue
+    for folder in (os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"),
+                   os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs\StartUp")):
+        for p in sorted(glob.glob(os.path.join(folder, "*"))):
+            if os.path.isfile(p) and not p.lower().endswith("desktop.ini"):
+                out.append(Entry(f"Startup folder: {os.path.basename(p)}", p, program=p))
+    tasks = os.path.expandvars(r"%SystemRoot%\System32\Tasks")
+    for p in sorted(glob.glob(os.path.join(tasks, "**", "*"), recursive=True)):
+        if os.path.isfile(p):
+            out += _task_entries(p, tasks)
+    return out
+
+
+_EXEC = re.compile(r"<Exec>.*?<Command>(.*?)</Command>(?:\s*<Arguments>(.*?)</Arguments>)?", re.S | re.I)
+
+
+def _task_entries(path: str, root: str) -> list:
+    try:
+        raw = open(path, "rb").read(1 << 20)
+    except OSError:
+        return []
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+    out = []
+    for cmd, args in _EXEC.findall(text):
+        cmd = _unxml(cmd.strip())
+        line = f'"{cmd}" {_unxml(args.strip())}'.strip() if " " in cmd else f"{cmd} {_unxml(args.strip())}".strip()
+        out.append(Entry(f"Scheduled task: {os.path.relpath(path, root)}", line, source=path))
+    return out
+
+
+def _unxml(s: str) -> str:
+    return (s.replace("&quot;", '"').replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&amp;", "&"))
+
+
+# ---------------------------------------------------------------- Linux
+
+def _cron_lines(path: str, system: bool) -> list:
+    out = []
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read(1 << 20)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", line):
+            continue
+        parts = line.split(None, 6 if system else 5)
+        if line.startswith("@"):
+            parts = line.split(None, 2 if system else 1)
+            cmd = parts[-1] if len(parts) > (2 if system else 1) else ""
+        else:
+            cmd = parts[-1] if len(parts) > (6 if system else 5) else ""
+        if cmd:
+            out.append(Entry(f"cron: {path}", cmd, source=path))
+    return out
+
+
+def _linux(home: str, root: str = "/") -> list:
+    out = []
+
+    def r(p):
+        return os.path.join(root, p.lstrip("/"))
+    for p in [r("/etc/crontab")] + sorted(glob.glob(r("/etc/cron.d/*"))):
+        out += _cron_lines(p, system=True)
+    for p in sorted(glob.glob(r("/var/spool/cron/crontabs/*")) + glob.glob(r("/var/spool/cron/*"))):
+        if os.path.isfile(p):
+            out += _cron_lines(p, system=False)
+    units = (glob.glob(r("/etc/systemd/system/*.service")) + glob.glob(r("/etc/systemd/system/*/*.service"))
+             + glob.glob(os.path.join(home, ".config/systemd/user/*.service")))
+    for p in sorted(set(units)):
+        try:
+            text = open(p, encoding="utf-8", errors="replace").read(1 << 20)
+        except OSError:
+            continue
+        for m in re.finditer(r"^\s*Exec(?:Start|StartPre|StartPost)\s*=\s*[-@+!:]*(.+)$", text, re.M):
+            out.append(Entry(f"systemd: {p}", m.group(1).strip(), source=p))
+    for p in sorted(glob.glob(os.path.join(home, ".config/autostart/*.desktop")) + glob.glob(r("/etc/xdg/autostart/*.desktop"))):
+        try:
+            text = open(p, encoding="utf-8", errors="replace").read(1 << 20)
+        except OSError:
+            continue
+        for m in re.finditer(r"^Exec\s*=\s*(.+)$", text, re.M):
+            out.append(Entry(f"autostart: {p}", m.group(1).strip(), source=p))
+    for name in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".bash_login"):
+        p = os.path.join(home, name)
+        if os.path.isfile(p):
+            out.append(Entry(f"shell start-up: {p}", p, source=p))
+    for p in map(r, ("/etc/rc.local", "/etc/profile", "/etc/bash.bashrc", "/etc/ld.so.preload")):
+        if os.path.isfile(p):
+            out.append(Entry(f"system start-up: {p}", p, source=p))
+    return out
+
+
+def collect(home: str | None = None, root: str = "/") -> list:
+    """Every auto-start entry found; each with the program file it starts, where that exists."""
+    if sys.platform == "win32":
+        entries = _windows()
+    else:
+        entries = _linux(home or os.path.expanduser("~"), root)
+    for e in entries:
+        if not e.program:
+            e.program = program_of(e.command)
+    return entries
+
+
+def files_to_scan(entries: list) -> list:
+    seen, out = set(), []
+    for e in entries:
+        for p in (e.program, e.source):
+            if p and p not in seen and os.path.isfile(p):
+                seen.add(p)
+                out.append(Path(p))
+    return out

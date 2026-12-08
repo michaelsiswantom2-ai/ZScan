@@ -13,6 +13,7 @@ from pathlib import Path
 from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
+from . import autoruns as autoruns_mod
 from . import seen as seen_files
 from .watch import Watcher
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
@@ -164,6 +165,10 @@ def main(argv=None) -> int:
                     help="don't read files again that scanned clean last time and have not changed since "
                          "(same size, times and rules; at most 30 days ago). Makes repeat scans of a "
                          "drive much faster; see the README for what it can miss")
+    ap.add_argument("--autoruns", action="store_true",
+                    help="also list what starts by itself (Run keys, Startup folder, scheduled tasks; cron, "
+                         "systemd, autostart, shell profiles), flag risky command lines and scan the files "
+                         "they start. Read-only: nothing is changed or disabled")
     ap.add_argument("--watch", action="store_true",
                     help="keep watching the given folders and scan each file that arrives or changes, "
                          "once it has stopped changing (until Ctrl-C); for folders like Downloads")
@@ -192,9 +197,17 @@ def main(argv=None) -> int:
         code = run_update(a.rule_pack)
     if a.update_ml:
         code = max(code, run_update_ml())
-    if (a.update or a.update_ml) and not a.paths:
+    if (a.update or a.update_ml) and not a.paths and not a.autoruns:
         return code
-    if not a.paths:
+    a.autorun_entries = []
+    if a.autoruns:
+        if a.watch:
+            ap.error("--autoruns and --watch don't go together")
+        a.autorun_entries = autoruns_mod.collect()
+        a.paths += autoruns_mod.files_to_scan(a.autorun_entries)
+        if not a.paths:
+            print("note: no auto-start entries with files to scan were found", file=sys.stderr)
+    if not a.paths and not a.autoruns:
         ap.error("give at least one file or directory to scan (or --update / --update-ml)")
     if (a.interval != 5.0 or a.scan_existing) and not a.watch:
         ap.error("--interval and --scan-existing only make sense together with --watch")
@@ -366,7 +379,9 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
                        excluded=len(scanner.excluded), unchanged_not_read=unchanged)
-        extra = {"unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
+        extra = {"autoruns": [dict(where=e.where, command=e.command, program=e.program,
+                                   findings=[asdict(f) for f in e.findings()]) for e in a.autorun_entries],
+                 "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
                  "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders,
                  "excluded": scanner.excluded}
         if a.format == "sarif":
@@ -405,6 +420,17 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 print(f"    {folder} ({n:,})", file=out)
             if len(cloud) > 10:
                 print(f"    ... and {len(cloud) - 10} more folders", file=out)
+        if a.autoruns:
+            risky = [(e, e.findings()) for e in a.autorun_entries]
+            risky = [(e, fs) for e, fs in risky if fs]
+            print(f"\nStarts automatically: {len(a.autorun_entries)} entries; their files are scanned above"
+                  + (f"; {len(risky)} with a risky command line:" if risky else "; none with a risky command line"),
+                  file=out)
+            shown = [(e, e.findings()) for e in a.autorun_entries] if a.verbose else risky
+            for e, fs in shown:
+                print(f"    {e.where}\n        {e.command[:300]}", file=out)
+                for f in fs:
+                    print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}", file=out)
         if scanner.excluded:
             print(f"\nLeft out by --exclude ({len(scanner.excluded)}; folders end with {os.sep}):", file=out)
             for path in scanner.excluded[:20]:
@@ -440,7 +466,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         return 4
     if counts["malicious"]:
         return 2
-    if counts["suspicious"]:
+    if counts["suspicious"] or any(e.findings() for e in getattr(a, "autorun_entries", [])):
         return 1
     return 3 if counts["error"] or unreadable else 0
 

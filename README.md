@@ -84,6 +84,28 @@ as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive 
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
+### What starts by itself (`--autoruns`)
+
+```bash
+zscan --autoruns -q          # list auto-start entries, flag risky ones, scan the files they start
+zscan --autoruns -v          # show every entry, not only the risky ones
+```
+
+Malware that wants to survive a restart has to register somewhere. zscan reads, without changing
+anything:
+
+- Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
+  both Startup folders, and every scheduled task's command and arguments.
+- Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
+  autostart entries, shell start-up files and `/etc/ld.so.preload`.
+
+The program each entry starts (for a shell or script host, the script it runs) and the file that
+defines the entry are scanned like any other file. Entries whose command line has a first-stage
+shape (PowerShell with hidden or encoded commands, script hosts fetching URLs, programs in Temp or
+AppData, pipe-to-shell downloads) are listed under "Starts automatically" with their findings, and
+a non-empty `/etc/ld.so.preload` (a classic rootkit trick) is MED. A risky entry makes the exit code
+at least 1. JSON has an `autoruns` list. Services and drivers are not listed yet.
+
 ### Watching a folder (`--watch`)
 
 ```bash
