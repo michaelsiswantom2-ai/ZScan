@@ -129,7 +129,10 @@ anything:
   to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
   resolved, so the driver files themselves are scanned and their signatures checked).
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
-  autostart entries, shell start-up files and `/etc/ld.so.preload`.
+  autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
+  root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
+  when a device appears), `command="..."` options on SSH keys (run at each login with that key, for
+  you and root) and `/etc/ld.so.preload`.
 
 The program each entry starts (for a shell or script host, the script it runs) and the file that
 defines the entry are scanned like any other file. Entries whose command line has a first-stage

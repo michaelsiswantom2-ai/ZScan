@@ -246,13 +246,66 @@ def _linux(home: str, root: str = "/") -> list:
             continue
         for m in re.finditer(r"^Exec\s*=\s*(.+)$", text, re.M):
             out.append(Entry(f"autostart: {p}", m.group(1).strip(), source=p))
-    for name in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".bash_login"):
+    for name in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".bash_login", ".zprofile", ".zlogin",
+                 ".config/fish/config.fish"):
         p = os.path.join(home, name)
         if os.path.isfile(p):
             out.append(Entry(f"shell start-up: {p}", p, source=p))
-    for p in map(r, ("/etc/rc.local", "/etc/profile", "/etc/bash.bashrc", "/etc/ld.so.preload")):
+    system = [r(p) for p in ("/etc/rc.local", "/etc/profile", "/etc/bash.bashrc", "/etc/zsh/zshrc",
+                             "/etc/ld.so.preload")]
+    # Scripts every login shell sources, and the ones run as root at each SSH login (motd).
+    system += sorted(glob.glob(r("/etc/profile.d/*.sh")) + glob.glob(r("/etc/update-motd.d/*")))
+    for p in system:
         if os.path.isfile(p):
             out.append(Entry(f"system start-up: {p}", p, source=p))
+    out += _udev_entries(sorted(glob.glob(r("/etc/udev/rules.d/*.rules"))))
+    out += _ssh_forced_commands(os.path.join(home, ".ssh/authorized_keys"))
+    if os.path.abspath(home) != os.path.abspath(r("/root")):
+        out += _ssh_forced_commands(r("/root/.ssh/authorized_keys"))
+    return out
+
+
+def _udev_entries(paths: list) -> list:
+    """RUN+= commands in local udev rules: run as root whenever a matching device appears."""
+    out = []
+    for p in paths:
+        try:
+            text = open(p, encoding="utf-8", errors="replace").read(1 << 20)
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for m in re.finditer(r"\bRUN(?:\{(\w+)\})?\s*\+?=\s*\"([^\"]*)\"", line):
+                cmd = m.group(2).strip()
+                if cmd and m.group(1) in (None, "program"):        # RUN{builtin} names udev's own code
+                    out.append(Entry(f"udev rule: {p}", cmd, source=p))
+    return out
+
+
+def _ssh_forced_commands(path: str) -> list:
+    """command="..." options on SSH keys: run every time someone logs in with that key."""
+    out = []
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read(1 << 20)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or re.match(r"(ssh-|ecdsa-|sk-)", line):
+            continue        # a plain key, with no options in front
+        # The options run up to the first space outside double quotes.
+        quoted, end = False, len(line)
+        for i, ch in enumerate(line):
+            if ch == '"' and (i == 0 or line[i - 1] != "\\"):
+                quoted = not quoted
+            elif ch in " \t" and not quoted:
+                end = i
+                break
+        options = line[:end]
+        m = re.search(r'(?:^|[\s,])command="((?:[^"\\]|\\.)*)"', options)
+        if m:
+            out.append(Entry(f"SSH key command: {path}", m.group(1).replace('\\"', '"'), source=path))
     return out
 
 
