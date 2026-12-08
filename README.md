@@ -365,6 +365,12 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   whose script starts programs or downloads (WScript.Shell Run, XMLHTTP, ADODB.Stream, PowerShell)
   is HIGH. An `autorun.inf` that offers a program in AutoPlay (discs and disk images) is LOW, and
   HIGH when it starts a script or an interpreter with a risky command line.
+- **Excel add-ins and WMI subscriptions** (`.xll`, `.mof`): an XLL is a DLL that Excel loads and
+  calls (`xlAutoOpen`) when the file is opened, so a mailed one runs code with one double-click; a
+  DLL exporting Excel's add-in entry points is MED. A MOF file that binds a WMI event filter to a
+  command-line or script consumer sets up a permanent subscription that runs as SYSTEM whenever
+  the event fires, a favourite of fileless malware: HIGH, or MED when the binding is not in the
+  same file. A script consumer's script is scanned as a member (`x.mof!wmi-consumer-1.vbs`).
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`

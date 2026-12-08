@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
-               regfile, scriptlet, shellfiles, signature, smuggling)
+               regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -395,6 +395,8 @@ class Scanner:
                 self._smuggled(rep, data, budget, depth)
             if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
                 self._scriptlet(rep, data, budget, depth)
+            if rep.file_type in ("text", "script", "data") and rep.size <= wmi.MAX_SIZE:
+                self._mof(rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
@@ -420,6 +422,16 @@ class Scanner:
         for i, (lang, code) in enumerate(found, 1):
             raw = code.encode("utf-8")
             name = scriptlet.member_name(i, lang)
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
+
+    def _mof(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """WMI subscriptions in a MOF file; a script consumer's script is scanned as a script."""
+        found, scripts = wmi.analyse(data)
+        rep.findings += found
+        for name, raw in scripts:
             if depth >= self.limits.max_depth or not budget.take(len(raw)):
                 rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
                 continue
