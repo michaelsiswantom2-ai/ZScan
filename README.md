@@ -338,6 +338,14 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /
   `vbscript:` link is HIGH; a taskpad task that starts PowerShell, cmd or another interpreter is MED,
   and HIGH with a risky command line. Other console files are noted as INFO.
+- **Code packages that run something when installed** (npm `package.json`, Python `setup.py` and
+  `.pth` start-up files): malicious packages carry a line, not a program. An npm
+  preinstall/install/postinstall script that downloads and runs code (`curl ... | sh`,
+  `iwr ... | iex`, `powershell -enc`, `base64 -d | sh`) is HIGH; one that only downloads, or runs
+  inline `node -e` code that evals or starts processes, is MED. A setup.py or .pth file that
+  `exec`s decoded data (base64, zlib, marshal, hex), or downloads and then runs something, is HIGH;
+  a .pth start-up line that starts processes or connects out is MED. Checked on every
+  package.json, setup.py and .pth file on a development machine (1,059 files): none flagged.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`

@@ -11,8 +11,8 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, phishing, pyinstaller, shellfiles,
-               signature, smuggling)
+from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
+               shellfiles, signature, smuggling)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -350,6 +350,8 @@ class Scanner:
             f += shellfiles.findings(data)
         if rep.file_type in ("text", "script", "data") and rep.size <= msc.MAX_SIZE:
             f += msc.findings(data)
+        if rep.file_type in ("text", "script"):
+            f += packages.findings(rep.path, data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
         if rep.file_type == "pe":
