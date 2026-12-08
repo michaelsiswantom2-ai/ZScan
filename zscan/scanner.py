@@ -172,6 +172,29 @@ def own_file_hashes(engine: YaraEngine | None) -> frozenset:
     return frozenset(out)
 
 
+SCRIPT_LIKE = (".lnk", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta", ".bat", ".cmd", ".ps1", ".url", ".scr")
+PROGRAM_LIKE = (".exe", ".dll", ".msi", ".cpl", ".com", ".pif")
+SMALL_IMAGE = 50 << 20
+
+
+def disk_image_findings(rep: FileReport, size: int) -> list:
+    """Mailed and downloaded disk images were the usual way around Windows' "from the internet"
+    warning (files inside an ISO did not inherit it before the November 2022 update). A small
+    image holding a shortcut or script is that pattern; installers and OS images are big."""
+    names = [c.path.rsplit(ARCHIVE_SEP, 1)[-1].lower() for c in rep.children]
+    if size > SMALL_IMAGE or not names or len(names) > 20:
+        return []
+    scripts = [n for n in names if n.endswith(SCRIPT_LIKE)]
+    programs = [n for n in names if n.endswith(PROGRAM_LIKE)]
+    if scripts:
+        return [Finding("archive", "Small disk image carrying a shortcut or script", 3,
+                        ", ".join(scripts[:3]), heuristic=True)]
+    if programs:
+        return [Finding("archive", "Small disk image carrying a program", 2, ", ".join(programs[:3]),
+                        heuristic=True)]
+    return []
+
+
 class Scanner:
     """Two phases, so the slow part can run in worker processes:
 
@@ -323,6 +346,8 @@ class Scanner:
         if self.unpack:
             if rep.file_type in ARCHIVE_TYPES:
                 self._unpack(rep, data, budget, depth)
+                if rep.file_type == "iso":
+                    rep.findings += disk_image_findings(rep, len(data))
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")

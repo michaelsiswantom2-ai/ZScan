@@ -444,3 +444,17 @@ def build_lnk(target: str = "", args: str = "", icon: str = "", show: int = 1, i
               + struct.pack("<II", flags, 0x20) + b"\0" * 24 + struct.pack("<III", 0, 0, show) + b"\0" * 12)
     assert len(header) == 0x4C
     return header + body + b"\0\0\0\0"
+
+
+def build_iso(files: dict, udf: bool = False) -> bytes:
+    """An ISO 9660 image (Joliet names) built with pycdlib, which the test extras install."""
+    import pycdlib
+    iso = pycdlib.PyCdlib()
+    iso.new(joliet=3, udf="2.60" if udf else None, interchange_level=3)
+    for i, (name, data) in enumerate(files.items()):
+        iso.add_fp(io.BytesIO(data), len(data), f"/F{i};1", joliet_path="/" + name,
+                   udf_path="/" + name if udf else None)
+    out = io.BytesIO()
+    iso.write_fp(out)
+    iso.close()
+    return out.getvalue()

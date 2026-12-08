@@ -151,6 +151,13 @@ def detect_type(data: bytes) -> str:
             return name
     if data[:3] == b"BZh" and data[3:4] in _BZIP2_LEVELS and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):
         return "bzip2"
+    # Disk images: ISO 9660 names its volume descriptors "CD001" from sector 16 (byte 0x8001) on;
+    # UDF-only images carry "NSR02"/"NSR03" there instead.
+    descriptors = [data[off:off + 5] for off in (0x8001, 0x8801, 0x9001, 0x9801)]
+    if b"CD001" in descriptors:
+        return "iso"
+    if b"BEA01" in descriptors and any(d in (b"NSR02", b"NSR03") for d in descriptors):
+        return "udf"
     if data[257:262] == b"ustar":
         return "tar"
     if _looks_like_text(data):
