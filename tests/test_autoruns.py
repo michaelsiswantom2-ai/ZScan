@@ -260,3 +260,28 @@ def test_powershell_profiles_and_office_startup_folders(tmp_path):
     assert [(e.where.split(":")[0], e.program) for e in entries] == [
         ("PowerShell profile", str(profile)), ("Excel start-up folder", str(xlstart))]
     assert all(not e.findings() for e in entries)       # listed and scanned, not a warning by itself
+
+
+def test_browser_extensions(tmp_path):
+    import json as _json
+    home = tmp_path / "home"
+    profile = home / ".config" / "google-chrome" / "Default"
+
+    def ext(ext_id, manifest):
+        p = profile / "Extensions" / ext_id / "1.0_0" / "manifest.json"
+        p.parent.mkdir(parents=True)
+        p.write_text(_json.dumps(manifest))
+        return p
+    store = "https://clients2.google.com/service/update2/crx"
+    ext("aaaa", {"name": "Ad Blocker", "update_url": store, "permissions": ["cookies", "<all_urls>"]})
+    side = ext("bbbb", {"name": "PDF Helper", "manifest_version": 3, "permissions": ["cookies", "scripting"],
+                        "host_permissions": ["<all_urls>"]})
+    ext("cccc", {"name": "Dev Tool", "permissions": ["storage"]})
+    (profile.parent / "Profile 2").mkdir()
+    profiles = autoruns.browser_profiles(str(home))
+    assert [(b, os.path.basename(p)) for b, p in profiles] == [("Chrome", "Default"), ("Chrome", "Profile 2")]
+    entries = autoruns._browser_extensions(profiles)
+    assert len(entries) == 3
+    flagged = [e for e in entries if any(f.severity >= 3 for f in e.findings())]
+    assert [e.command for e in flagged] == [str(side)]
+    assert "PDF Helper" in flagged[0].where and "cookies" in flagged[0].findings()[0].title

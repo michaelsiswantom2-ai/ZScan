@@ -133,6 +133,10 @@ anything:
   differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
   named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
   which are scanned but not a warning by themselves.
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+  listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
+  can read every site and use cookies, web requests, scripting, the debugger or a native helper is
+  MED: that is how infostealers and ad injectors sideload themselves.
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
   autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
   root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
