@@ -412,3 +412,35 @@ def rels(*targets) -> bytes:
         out += (b'<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
                 b'relationships/%s" Target="%s"%s/>' % (i + 1, typ.encode(), target.encode(), mode))
     return out + b"</Relationships>"
+
+
+def build_lnk(target: str = "", args: str = "", icon: str = "", show: int = 1, idlist_target: str = "",
+              unicode: bool = True) -> bytes:
+    """A Windows shortcut ([MS-SHLLINK]) pointing at `target` (via LinkInfo) or at `idlist_target`
+    (named inside the ID list only, as shortcuts made by Explorer often are)."""
+    flags = 0x80 if unicode else 0
+    body = b""
+    if idlist_target:
+        flags |= 0x01
+        item = b"\x32\x00" + b"\0" * 12 + idlist_target.encode() + b"\0"
+        idlist = struct.pack("<H", len(item) + 2) + item + b"\0\0"
+        body += struct.pack("<H", len(idlist)) + idlist
+    if target:
+        flags |= 0x02
+        volume = struct.pack("<IIII", 0x10, 3, 0x1234, 0x10)          # size, drive type, serial, label off
+        base = target.encode("latin-1") + b"\0"
+        hdr_size = 0x1C
+        vol_off = hdr_size
+        base_off = vol_off + len(volume) + 1
+        suffix_off = base_off + len(base)
+        size = suffix_off + 1
+        body += struct.pack("<IIIIIII", size, hdr_size, 1, vol_off, base_off, 0, suffix_off)
+        body += volume + b"\0" + base + b"\0"
+    for flag, text in ((0x20, args), (0x40, icon)):
+        if text:
+            flags |= flag
+            body += struct.pack("<H", len(text)) + (text.encode("utf-16-le") if unicode else text.encode("latin-1"))
+    header = (b"L\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00F"
+              + struct.pack("<II", flags, 0x20) + b"\0" * 24 + struct.pack("<III", 0, 0, show) + b"\0" * 12)
+    assert len(header) == 0x4C
+    return header + body + b"\0\0\0\0"

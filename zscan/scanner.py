@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, pyinstaller, signature
+from . import analysis, documents, lnk, pyinstaller, signature
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
@@ -302,6 +302,8 @@ class Scanner:
             f += documents.ooxml_findings(data)
         elif rep.file_type == "rtf":
             f += documents.rtf_findings(data)
+        elif rep.file_type == "lnk":
+            f += lnk.lnk_findings(data)
         if rep.file_type == "pe":
             f += analysis.pe_findings(data)
         elif rep.file_type == "elf":
