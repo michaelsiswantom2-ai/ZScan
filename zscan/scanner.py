@@ -373,6 +373,7 @@ class Scanner:
             if rep.file_type == "ole" and msi.is_msi(data):
                 # Installer package: its cabinets and the scripts and programs of its custom actions.
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
+                rep.findings += msi.action_findings(msi.custom_actions(data))
                 self._unpack(rep, data, budget, depth, kind="msi")
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.

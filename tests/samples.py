@@ -596,3 +596,34 @@ def build_msi(streams: dict, tables: dict | None = None) -> bytes:
     tree.update({msi_stream_name(n, table=True): d.ljust(4096, b"\0") for n, d in (tables or {}).items()})
     tree["\x05SummaryInformation"] = b"\xfe\xff".ljust(4096, b"\0")
     return build_cfb(tree, root_clsid=MSI_CLSID)
+
+
+def build_msi_tables(actions, streams=None) -> bytes:
+    """An installer package whose CustomAction table holds `actions`: (name, type, source, target).
+    Tables are laid out column by column with 2-byte string references, padded with empty rows
+    to 4096 bytes (512 rows of 8 bytes), as build_cfb needs."""
+    strings, index = [], {}
+
+    def ref(s):
+        if not s:
+            return 0
+        if s not in index:
+            strings.append(s.encode())
+            index[s] = len(strings)
+        return index[s]
+
+    def table(rows, kinds):         # kinds: "s" string ref or "i" 2-byte integer
+        rows = rows + [None] * (512 - len(rows))
+        out = b""
+        for c, k in enumerate(kinds):
+            for r in rows:
+                v = 0 if r is None else (ref(r[c]) if k == "s" else (r[c] + 0x8000 if r[c] is not None else 0))
+                out += struct.pack("<H", v)
+        return out
+    S, I = 0x0D48, 0x1502
+    columns = [("CustomAction", 1, "Action", S), ("CustomAction", 2, "Type", I),
+               ("CustomAction", 3, "Source", S), ("CustomAction", 4, "Target", S)]
+    tables = {"_Columns": table(columns, "sisi"), "CustomAction": table(list(actions), "siss")}
+    pool = struct.pack("<I", 1252) + b"".join(struct.pack("<HH", len(s), 1) for s in strings)
+    tables.update({"_StringPool": pool, "_StringData": b"".join(strings)})
+    return build_msi(streams or {}, tables=tables)

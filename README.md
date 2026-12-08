@@ -315,9 +315,11 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
 - **Windows Installer packages** (`.msi`, `.msp`, `.mst`): every stream that isn't a database table
   is scanned: the cabinets with the files to install (unpacked, `setup.msi!product.cab!app.exe`) and
   the Binary and Icon streams, where custom actions keep the DLLs, programs and VBScript or JScript
-  they run during installation. Stream names are decoded from MSI's compact encoding. The tables
-  themselves aren't interpreted, but their text (custom-action command lines live in the string
-  pool) gets the usual string checks.
+  they run during installation. Stream names are decoded from MSI's compact encoding. The
+  CustomAction table is read too: inline JScript and VBScript actions are scanned as scripts
+  (`setup.msi!CustomAction/Name.vbs`, plus a LOW note), and an action that starts PowerShell, cmd,
+  mshta and the like with a risky command line (download, hidden window, encoded command) is HIGH.
+  Other tables aren't interpreted, but their text gets the usual string checks.
 - **NSIS installers** (Nullsoft, behind many free tools' `setup.exe`): ZScan reads the installer's
   data block in memory (zlib or LZMA, solid or not, ANSI or Unicode), takes each file's name and
   destination from the install script (`setup.exe!$INSTDIR\bin\tool.dll`) and scans every file it
