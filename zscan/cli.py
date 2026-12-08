@@ -204,9 +204,6 @@ def main(argv=None) -> int:
         ap.error("--restore-to only makes sense together with --restore")
     if a.quarantine_list or a.restore or a.quarantine_delete:
         return _quarantine_command(a)
-    if a.quarantine and a.watch:
-        ap.error("--quarantine and --watch don't go together yet")
-
     code = 0
     if a.update:
         code = run_update(a.rule_pack)
@@ -511,7 +508,8 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                 yield p
 
     watcher = Watcher(folders, walk, scan_existing=a.scan_existing)
-    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s; press Ctrl-C to stop",
+    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s"
+          + ("; malicious files go to quarantine" if a.quarantine else "") + "; press Ctrl-C to stop",
           file=sys.stderr, flush=True)
     found = {"malicious": 0, "suspicious": 0}
     scanned = 0
@@ -522,9 +520,15 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                 scanned += 1
                 if rep.verdict in found:
                     found[rep.verdict] += 1
+                moved = None
+                if a.quarantine and rep.verdict == "malicious" and not rep.skipped and rep.hashes.get("sha256"):
+                    [moved] = _quarantine_files([(rep.path, rep.hashes["sha256"],
+                                                  [f for n in rep.iter_tree() for f in n.findings
+                                                   if f.severity >= 4 and not f.not_counted])]) or [None]
                 if a.json:
-                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")))
-                              + "\n")
+                    extra = {"quarantine": dict(moved=moved.moved, detail=moved.detail)} if moved else {}
+                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                              **extra)) + "\n")
                 else:
                     stamp = time.strftime("%H:%M:%S")
                     for node in rep.iter_tree():
@@ -533,6 +537,9 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                         if a.quiet and node.verdict in ("clean", "skipped") and not node.unscanned:
                             continue
                         print(f"[{stamp}] " + render_text(node, a.verbose, color), file=out)
+                    if moved:
+                        print(f"[{stamp}] quarantine: {'moved' if moved.moved else 'NOT moved'}: {rep.path}  "
+                              f"[{moved.detail}]", file=out)
                 out.flush()
             time.sleep(a.interval)
     except KeyboardInterrupt:

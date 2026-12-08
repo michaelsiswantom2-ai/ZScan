@@ -88,6 +88,7 @@ Files over `--max-size` are listed as `skipped`.
 
 ```
 zscan ~/Downloads --quarantine     # scan, then move every file found malicious into quarantine
+zscan --watch ~/Downloads --quarantine   # check new downloads as they arrive; move malicious ones
 zscan --quarantine-list            # what is in quarantine, from where, and why
 zscan --restore 3f2a9c1b77e0       # put one back exactly where it was (id, or its last 8+ characters)
 zscan --restore ID --restore-to ~/x.exe
