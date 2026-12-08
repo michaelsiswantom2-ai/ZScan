@@ -123,6 +123,7 @@ MAGIC = [
     (b"PK\x03\x04", "zip"),
     (b"%PDF", "pdf"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole"),
+    (b"{\\rtf", "rtf"),
     (b"#!", "script"),
     (b"\xca\xfe\xba\xbe", "macho-fat"),
     (b"\xcf\xfa\xed\xfe", "macho"),

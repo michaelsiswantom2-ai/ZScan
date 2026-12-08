@@ -281,3 +281,134 @@ def build_pyinstaller(entries, stub: bytes | None = None, lib_name: bool = True)
     if lib_name:
         fields.append(b"libpython3.12.so.1.0")
     return stub + body + toc + struct.pack(cookie_fmt, *fields)
+
+
+# ---------------------------------------------------------------- Office documents
+
+def ovba_compress(data: bytes) -> bytes:
+    """MS-OVBA compressed container using literal tokens only. Chunks hold 3640 bytes, the most
+    that fit a chunk as literals (Office itself fills chunks to 4096 using copy tokens)."""
+    out = bytearray(b"\x01")
+    for c in range(0, max(len(data), 1), 3640):
+        chunk = data[c:c + 3640]
+        body = bytearray()
+        for i in range(0, len(chunk), 8):
+            body.append(0)
+            body += chunk[i:i + 8]
+        out += struct.pack("<H", 0xB000 | (len(body) + 2 - 3)) + body
+    return bytes(out)
+
+
+def build_cfb(tree: dict) -> bytes:
+    """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages).
+    Streams must be 4096 bytes or more, so no mini stream is needed."""
+    SECT, END, FREE, FATSECT, NONE = 512, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
+    entries = []        # [name, type, data, children]
+
+    def add(name, value):
+        idx = len(entries)
+        if isinstance(value, dict):
+            entries.append([name, 1, None, []])
+            for k in sorted(value, key=lambda n: (len(n), n.upper())):
+                entries[idx][3].append(add(k, value[k]))
+        else:
+            assert len(value) >= 4096, name
+            entries.append([name, 2, value, []])
+        return idx
+    entries.append(["Root Entry", 5, None, []])
+    for k in sorted(tree, key=lambda n: (len(n), n.upper())):
+        entries[0][3].append(add(k, tree[k]))
+    sectors, fat, starts = [], [], {}
+    for i, e in enumerate(entries):
+        if e[1] == 2:
+            data = e[2] + b"\0" * (-len(e[2]) % SECT)
+            first = len(sectors)
+            n = len(data) // SECT
+            for j in range(n):
+                sectors.append(data[j * SECT:(j + 1) * SECT])
+                fat.append(first + j + 1 if j < n - 1 else END)
+            starts[i] = first
+    dirs = b""
+    for i, (name, typ, data, kids) in enumerate(entries):
+        raw = (name.encode("utf-16-le") + b"\0\0").ljust(64, b"\0")
+        child = kids[0] if kids else NONE
+        right = NONE
+        for e2 in entries:
+            if i in e2[3]:
+                sib = e2[3]
+                k = sib.index(i)
+                right = sib[k + 1] if k + 1 < len(sib) else NONE
+        start = starts.get(i, END if typ != 2 else 0)
+        size = len(data) if data else 0
+        dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
+        dirs += b"\0" * 16 + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
+    dirs += b"\0" * (-len(dirs) % SECT)
+    dir_start = len(sectors)
+    nd = len(dirs) // SECT
+    for j in range(nd):
+        sectors.append(dirs[j * SECT:(j + 1) * SECT])
+        fat.append(dir_start + j + 1 if j < nd - 1 else END)
+    nfat = 1
+    while (len(sectors) + nfat) > nfat * 128:
+        nfat += 1
+    fat_start = len(sectors)
+    fat += [FATSECT] * nfat
+    fat += [FREE] * (nfat * 128 - len(fat))
+    fat_bytes = struct.pack(f"<{len(fat)}I", *fat)
+    for j in range(nfat):
+        sectors.append(fat_bytes[j * SECT:(j + 1) * SECT])
+    difat = [fat_start + j for j in range(nfat)] + [FREE] * (109 - nfat)
+    header = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16 + struct.pack("<HHHHH", 0x3E, 3, 0xFFFE, 9, 6)
+              + b"\0" * 6 + struct.pack("<IIIIIIIII", 0, nfat, dir_start, 0, 4096, END, 0, END, 0)
+              + struct.pack("<109I", *difat))
+    return header + b"".join(sectors)
+
+
+def _dir_record(rid: int, body: bytes) -> bytes:
+    return struct.pack("<HI", rid, len(body)) + body
+
+
+def build_vba_project(modules: dict, with_dir: bool = True) -> dict:
+    """The storages and streams of a VBA project: {"VBA": {"dir": ..., name: ...}}.
+    Each module stream starts with 4096 bytes of stand-in p-code, as real ones carry compiled code."""
+    vba, dir_body = {}, b""
+    for name, source in modules.items():
+        pcode = b"\xcc" * 4096
+        vba[name] = pcode + ovba_compress(source)
+        dir_body += (_dir_record(0x0019, name.encode()) + _dir_record(0x001A, name.encode())
+                     + _dir_record(0x0032, name.encode("utf-16-le")) + _dir_record(0x0031, struct.pack("<I", 4096))
+                     + _dir_record(0x002B, b""))
+    if with_dir:
+        project = (_dir_record(0x0001, struct.pack("<I", 1)) + struct.pack("<HIIH", 0x0009, 4, 0x5E, 0x10)
+                   + _dir_record(0x000F, struct.pack("<H", len(modules))))
+        plain = project + dir_body + _dir_record(0x0010, b"")
+        plain += b"\0" * max(0, 4200 - len(plain))      # padding after the end record, so >= 4096
+        vba["dir"] = ovba_compress(plain)
+    return {"VBA": vba}
+
+
+def vba_source(body: str, name: str = "Module1") -> bytes:
+    return (f'Attribute VB_Name = "{name}"\r\n' + body).encode()
+
+
+def build_doc_with_macros(modules: dict, with_dir: bool = True) -> bytes:
+    """A Word 97-style file: a WordDocument stream and the project under Macros/VBA."""
+    return build_cfb({"WordDocument": b"\xec\xa5" + b"\0" * 4094, "Macros": build_vba_project(modules, with_dir)})
+
+
+def build_ooxml(parts: dict) -> bytes:
+    """A .docx-shaped zip. parts maps part names to bytes; [Content_Types].xml is added."""
+    files = {"[Content_Types].xml": b'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/'
+                                    b'package/2006/content-types"/>'}
+    files.update(parts)
+    return make_zip(files)
+
+
+def rels(*targets) -> bytes:
+    """A .rels part with (type, target, external) relationships."""
+    out = b'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    for i, (typ, target, external) in enumerate(targets):
+        mode = b' TargetMode="External"' if external else b""
+        out += (b'<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/%s" Target="%s"%s/>' % (i + 1, typ.encode(), target.encode(), mode))
+    return out + b"</Relationships>"

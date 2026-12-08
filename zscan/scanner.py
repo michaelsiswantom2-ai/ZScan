@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, pyinstaller, signature
+from . import analysis, documents, pyinstaller, signature
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
@@ -293,6 +293,15 @@ class Scanner:
             for s in strings:
                 s.severity = max(1, s.severity - 1)
         f += strings
+        macros = None
+        if rep.file_type == "ole":
+            macros = documents.extract_vba(data)
+            f += documents.macro_findings(macros.modules)
+            rep.unscanned += macros.notes
+        elif rep.file_type == "zip":
+            f += documents.ooxml_findings(data)
+        elif rep.file_type == "rtf":
+            f += documents.rtf_findings(data)
         if rep.file_type == "pe":
             f += analysis.pe_findings(data)
         elif rep.file_type == "elf":
@@ -317,6 +326,11 @@ class Scanner:
                                      "contents not scanned (format not supported)")
             elif extra is not None:
                 self._appended(rep, data, extra, budget, depth)
+            if macros is not None:
+                # The macro source, decompressed, gets the same checks as any script.
+                for name, source in macros.modules:
+                    rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
+                                                           budget, depth + 1))
         return rep
 
     def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
