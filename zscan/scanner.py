@@ -335,6 +335,7 @@ class Scanner:
         if rep.file_type == "ole":
             macros = documents.extract_vba(data)
             f += documents.macro_findings(macros.modules)
+            f += documents.xls_xlm_findings(data)
             rep.unscanned += macros.notes
         elif rep.file_type == "zip":
             f += documents.ooxml_findings(data)

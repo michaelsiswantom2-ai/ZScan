@@ -627,3 +627,22 @@ def build_msi_tables(actions, streams=None) -> bytes:
     pool = struct.pack("<I", 1252) + b"".join(struct.pack("<HH", len(s), 1) for s in strings)
     tables.update({"_StringPool": pool, "_StringData": b"".join(strings)})
     return build_msi(streams or {}, tables=tables)
+
+
+def biff_record(rtype: int, body: bytes) -> bytes:
+    return struct.pack("<HH", rtype, len(body)) + body
+
+
+def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
+    """An .xls (OLE + BIFF8 Workbook stream) with BoundSheet8 records for [(name, state, kind)]
+    (state 0 visible, 1 hidden, 2 very hidden; kind 0 worksheet, 1 macro sheet), an optional
+    built-in Auto_Open name, and `formulas` as an opaque record (string constants in formulas)."""
+    wb = biff_record(0x0809, struct.pack("<HHHHII", 0x600, 5, 0, 0, 0, 0))     # BOF, workbook globals
+    for name, state, kind in sheets:
+        wb += biff_record(0x0085, struct.pack("<IBBBB", 0, state, kind, len(name), 0) + name.encode("latin-1"))
+    if auto_open:
+        wb += biff_record(0x0018, struct.pack("<HBBHHHBBBB", 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0) + b"\x00\x01")
+    if formulas:
+        wb += biff_record(0x0006, formulas)                                     # Formula record
+    wb += biff_record(0x000A, b"")                                              # EOF
+    return build_cfb({"Workbook": wb.ljust(4096, b"\0")})
