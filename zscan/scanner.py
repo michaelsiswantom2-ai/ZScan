@@ -8,7 +8,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, signature
+from . import analysis, pyinstaller, signature
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
@@ -223,7 +223,11 @@ class Scanner:
         f += found
         rep.unscanned += notes
         extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
-        sfx = extra is not None and extra.kind in ARCHIVE_TYPES
+        bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf") else None
+        if bundle is not None:
+            extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
+                                      signed=extra is not None and extra.signed and bundle.start >= extra.start)
+        sfx = extra is not None and (extra.kind in ARCHIVE_TYPES or extra.kind == "pyinstaller")
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
         # are scanned on their own once unpacked (for a self-extracting archive, that part).
@@ -242,9 +246,12 @@ class Scanner:
             f += elf_findings(data)
         # Whole-file entropy matters mostly for executables; compressed formats
         # (zip, gzip, pdf streams) are naturally near 8.0.
-        if rep.entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "data", "script"):
+        # A self-extracting archive or PyInstaller bundle is compressed by design and its files are
+        # scanned one by one, so only the program in front of it counts here.
+        entropy = round(analysis.shannon_entropy(data[:extra.start]), 3) if sfx else rep.entropy
+        if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "data", "script"):
             f.append(Finding("entropy", "Very high file entropy", 2,
-                             f"{rep.entropy} bits/byte (encrypted or packed content?)", group=PACKING))
+                             f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
 
         if self.ml is not None:
             self._ml_check(rep, data)
@@ -265,7 +272,12 @@ class Scanner:
         scanned like any archive's; installers ZScan can't unpack yet are said to be unscanned."""
         n = extra.end - extra.start
         size = f"{n / 2**20:.1f} MiB" if n >= 2**20 else f"{-(-n // 1024)} KiB"
-        if extra.kind in ARCHIVE_TYPES:
+        if extra.kind == "pyinstaller":
+            rep.findings.append(Finding("pe" if rep.file_type == "pe" else "elf",
+                                        "Python program bundled by PyInstaller", 1,
+                                        f"{size} of bundled files, scanned one by one"))
+            self._unpack(rep, data, budget, depth, kind="pyinstaller")
+        elif extra.kind in ARCHIVE_TYPES:
             label = {"7z": "7-Zip", "rar": "RAR"}.get(extra.kind, extra.kind)
             rep.findings.append(Finding("pe", f"Self-extracting {label} archive", 1,
                                         f"{size} appended to the program"))

@@ -11,7 +11,7 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip and RAR, and inside self-extracting 7-Zip, RAR and zip programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip and RAR, inside self-extracting 7-Zip, RAR and zip programs, and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
@@ -211,6 +211,15 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   covers it, so its members count as part of the program: on a validly signed one, ZScan's general
   warning signs in the members are listed but not counted, as for the program itself. An archive
   added after signing is not covered and counts in full.
+- **PyInstaller programs** (Windows and Linux): Python programs frozen with PyInstaller carry the
+  Python runtime, their scripts, their modules (zipped into a `PYZ` archive) and data files, each
+  compressed. ZScan reads PyInstaller's table of contents and scans every bundled file, including each
+  module in the PYZ (`app.exe!PYZ.pyz/app.payload.pyc`), so a malicious script inside is found even
+  though the loader in front looks the same in every such program. The PYZ index is read by a small
+  parser that only accepts plain values (Python's own `marshal` must not be fed hostile data), and
+  files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
+  compressed bundle no longer counts as "very high file entropy" for the program, since its files
+  are checked one by one; the same goes for self-extracting archives.
 - **Installers ZScan can't unpack yet**, NSIS and Inno Setup, are reported as not fully scanned, and
   so is any other appended data of 1 MiB or more that is densely packed (compressed or encrypted),
   since what a program unpacks from it was not checked.

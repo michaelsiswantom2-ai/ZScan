@@ -77,6 +77,11 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
             yield from rar.members(data, budget)
         elif file_type == "7z":
             yield from libarchive_members(data, "7z", budget)
+        elif file_type == "pyinstaller":
+            from . import pyinstaller
+            arc = pyinstaller.find(data)
+            if arc is not None:
+                yield from pyinstaller.members(data, arc, budget)
         else:   # gzip, bzip2, xz, zstd: one compressed stream holding one file
             yield from _stream_member(data, file_type, budget)
     except Exception as e:  # noqa: BLE001 - corrupt or hostile archive: keep what was read so far

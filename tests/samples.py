@@ -249,3 +249,35 @@ def zstd_frame(data: bytes) -> bytes:
         header = (len(chunk) << 3) | (1 if n == len(chunks) - 1 else 0)  # block type 0: raw
         out += header.to_bytes(3, "little") + chunk
     return out
+
+
+def build_pyz(modules: dict, as_dict: bool = True) -> bytes:
+    """A PyInstaller PYZ archive: zlib-compressed module bodies and a marshalled table of contents."""
+    import marshal
+    body, toc = b"", []
+    for name, data in modules.items():
+        blob = zlib.compress(data)
+        toc.append((name, (0, 12 + len(body), len(blob))))
+        body += blob
+    toc_bytes = marshal.dumps(dict(toc) if as_dict else toc)
+    return b"PYZ\0" + b"\xcb\r\r\n" + struct.pack("!i", 12 + len(body)) + body + toc_bytes
+
+
+def build_pyinstaller(entries, stub: bytes | None = None, lib_name: bool = True) -> bytes:
+    """A PyInstaller-style program: a stub (a harmless PE by default) followed by a CArchive.
+    entries: (name, typecode, data, compressed) tuples."""
+    stub = benign_pe() if stub is None else stub
+    body, toc = b"", b""
+    for name, code, data, compressed in entries:
+        blob = zlib.compress(data) if compressed else data
+        raw = name.encode() + b"\0"
+        raw += b"\0" * (-(18 + len(raw)) % 16)
+        toc += struct.pack("!IIIIBc", 18 + len(raw), len(body), len(blob), len(data), int(compressed),
+                           code.encode()) + raw
+        body += blob
+    cookie_fmt = "!8sIIII64s" if lib_name else "!8sIIII"
+    total = len(body) + len(toc) + struct.calcsize(cookie_fmt)
+    fields = [b"MEI\014\013\012\013\016", total, len(body), len(toc), 312]
+    if lib_name:
+        fields.append(b"libpython3.12.so.1.0")
+    return stub + body + toc + struct.pack(cookie_fmt, *fields)
