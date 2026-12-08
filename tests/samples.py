@@ -471,3 +471,82 @@ def build_onenote(files) -> bytes:
     for data in files:
         out += start + struct.pack("<QIQ", len(data), 0, 0) + data + b"\0" * (-len(data) % 8) + end
     return out + b"\0" * 64
+
+
+def _nsis_str(s: str, wide: bool) -> bytes:
+    """An NSIS 3 string: $INSTDIR, $OUTDIR and $TEMP become variable codes, as makensis writes them."""
+    import re as _re
+    out = b""
+    for part in _re.split(r"(\$INSTDIR|\$OUTDIR|\$TEMP)", s):
+        if part in ("$INSTDIR", "$OUTDIR", "$TEMP"):
+            n = {"$INSTDIR": 21, "$OUTDIR": 22, "$TEMP": 25}[part]
+            lo, hi = (n & 0x7F) | 0x80, (n >> 7) | 0x80
+            out += struct.pack("<HBB", 3, lo, hi) if wide else bytes([3, lo, hi])
+        elif part:
+            out += part.encode("utf-16-le" if wide else "latin-1")
+    return out + (b"\0\0" if wide else b"\0")
+
+
+def build_nsis(files, method="zlib", solid=False, wide=False, extra_blocks=()) -> bytes:
+    """An NSIS installer's data block (first header onwards), as makensis lays it out, holding
+    the given {outdir: {name: data}} files plus unnamed `extra_blocks`. Put it after a program."""
+    import lzma as _lzma
+    strings = [b"\0\0" if wide else b"\0"]
+    pos = len(strings[0])
+
+    def add(s):
+        nonlocal pos
+        enc = _nsis_str(s, wide)
+        at = pos // 2 if wide else pos
+        strings.append(enc)
+        pos += len(enc)
+        return at
+    blocks, entries = [], []
+    off = 0
+    for outdir, members in files.items():
+        entries.append((11, add(outdir), 1, 0, 0, 0, 0))
+        for name, data in members.items():
+            entries.append((20, 0, add(name), off, 0, 0, 0))
+            blocks.append(data)
+            off += 4 + len(data)        # solid offsets; non-solid ones are set below
+    blocks += list(extra_blocks)
+    table = b"".join(strings)
+    ent = b"".join(struct.pack("<7i", *e) for e in entries)
+    hdr_fixed = 4 + 8 * 8
+    sections = [(0, 0), (0, 0), (hdr_fixed, len(entries)), (hdr_fixed + len(ent), 0)] + [(0, 0)] * 4
+    header = struct.pack("<I", 0) + b"".join(struct.pack("<II", *s) for s in sections) + ent + table
+
+    def pack(raw):
+        if method == "lzma":
+            dict_size = 1 << 16
+            body = _lzma.compress(raw, format=_lzma.FORMAT_RAW, filters=[
+                {"id": _lzma.FILTER_LZMA1, "dict_size": dict_size, "lc": 3, "lp": 0, "pb": 2}])
+            return b"\x5d" + struct.pack("<I", dict_size) + body
+        c = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return c.compress(raw) + c.flush()
+    if solid:
+        stream = struct.pack("<I", len(header)) + header
+        stream += b"".join(struct.pack("<I", len(b)) + b for b in blocks)
+        body = pack(stream)
+    else:
+        body = b""
+        offsets = []
+        rest = b""
+        for b in blocks:
+            offsets.append(len(rest))
+            c = pack(b)
+            rest += struct.pack("<I", len(c) | 0x80000000) + c
+        # the script's offsets point into the data that follows the header block
+        k = 0
+        new = []
+        for e in entries:
+            if e[0] == 20:
+                e = e[:3] + (offsets[k],) + e[4:]
+                k += 1
+            new.append(e)
+        ent = b"".join(struct.pack("<7i", *e) for e in new)
+        header = struct.pack("<I", 0) + b"".join(struct.pack("<II", *s) for s in sections) + ent + table
+        h = pack(header)
+        body = struct.pack("<I", len(h) | 0x80000000) + h + rest
+    first = struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + struct.pack("<II", len(header), 28 + len(body))
+    return first + body

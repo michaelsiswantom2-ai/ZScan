@@ -320,9 +320,10 @@ def certificate_table(data: bytes) -> tuple[int, int] | None:
 
 
 # What programs carry after their last section: self-extracting archives, whose members ZScan
-# unpacks, and installers in formats it can't unpack yet.
+# unpacks, NSIS installers, which it unpacks too, and installers in formats it can't unpack yet.
 APPENDED_ARCHIVES = [(b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"), (b"PK\x03\x04", "zip")]
-APPENDED_INSTALLERS = [(b"\xef\xbe\xad\xdeNullsoftInst", "NSIS installer"),
+NSIS = "NSIS installer"
+APPENDED_INSTALLERS = [(b"\xef\xbe\xad\xdeNullsoftInst", NSIS),
                        (b"Inno Setup Setup Data (", "Inno Setup installer")]
 _APPENDED_LOOK = 1 << 20        # how far into the appended data to look for one of them
 PACKED_APPENDED_BYTES = 1 << 20  # unrecognised appended data this big and this dense is noted

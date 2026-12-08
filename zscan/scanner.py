@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import analysis, documents, lnk, pyinstaller, signature
+from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
@@ -317,7 +318,7 @@ class Scanner:
         if bundle is not None:
             extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
                                       signed=extra is not None and extra.signed and bundle.start >= extra.start)
-        sfx = extra is not None and (extra.kind in ARCHIVE_TYPES or extra.kind == "pyinstaller")
+        sfx = extra is not None and (extra.kind in ARCHIVE_TYPES or extra.kind in ("pyinstaller", NSIS))
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
         # are scanned on their own once unpacked (for a self-extracting archive, that part).
@@ -387,6 +388,14 @@ class Scanner:
                                         "Python program bundled by PyInstaller", 1,
                                         f"{size} of bundled files, scanned one by one"))
             self._unpack(rep, data, budget, depth, kind="pyinstaller")
+        elif extra.kind == NSIS:
+            rep.findings.append(Finding("pe", "NSIS installer", 1, f"{size} of installer data"))
+            self._unpack(rep, data, budget, depth, kind="nsis")
+            startup = [c.path.rsplit(ARCHIVE_SEP, 1)[-1] for c in rep.children if "$SMSTARTUP" in c.path]
+            if startup:
+                # Installers make Start-menu shortcuts, not files in the Startup folder.
+                rep.findings.append(Finding("pe", "Installer puts files in the Startup folder", 3,
+                                            ", ".join(startup[:3])))
         elif extra.kind in ARCHIVE_TYPES:
             label = {"7z": "7-Zip", "rar": "RAR"}.get(extra.kind, extra.kind)
             rep.findings.append(Finding("pe", f"Self-extracting {label} archive", 1,

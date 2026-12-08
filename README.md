@@ -291,7 +291,14 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
   compressed bundle no longer counts as "very high file entropy" for the program, since its files
   are checked one by one; the same goes for self-extracting archives.
-- **Installers ZScan can't unpack yet**, NSIS and Inno Setup, are reported as not fully scanned, and
+- **NSIS installers** (Nullsoft, behind many free tools' `setup.exe`): ZScan reads the installer's
+  data block in memory (zlib or LZMA, solid or not, ANSI or Unicode), takes each file's name and
+  destination from the install script (`setup.exe!$INSTDIR\bin\tool.dll`) and scans every file it
+  carries, plus the blocks no instruction names (uninstaller, icons). Nothing is run and the script
+  is not otherwise interpreted. An installer that puts files in the Startup folder (`$SMSTARTUP`) is
+  MED: installers make Start-menu shortcuts, not start-up entries. NSIS's own bzip2 variant is not
+  read; those installers are listed as not fully scanned.
+- **Installers ZScan can't unpack yet**, such as Inno Setup, are reported as not fully scanned, and
   so is any other appended data of 1 MiB or more that is densely packed (compressed or encrypted),
   since what a program unpacks from it was not checked.
 
@@ -444,8 +451,8 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
-  be opened. NSIS and Inno Setup installers, and other installers that pack their files, are not
-  unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
+  be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
+  that pack their files, are not unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
   its accuracy through zscan is not yet measured, see "ML check".
 - Heuristics are tuned on one Linux machine and one Windows PC. Expect some noise on other kinds of

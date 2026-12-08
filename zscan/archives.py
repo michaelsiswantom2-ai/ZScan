@@ -80,6 +80,13 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type == "onenote":
             from . import onenote
             yield from onenote.members(data, budget)
+        elif file_type == "nsis":
+            from . import nsis
+            inst = nsis.find(data)
+            if inst is None:
+                yield Member("", note="NSIS installer: the first header is damaged, its files are not unpacked")
+            else:
+                yield from nsis.members(data, inst, budget)
         elif file_type == "pyinstaller":
             from . import pyinstaller
             arc = pyinstaller.find(data)
