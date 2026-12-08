@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
-               regfile, shellfiles, signature, smuggling)
+               regfile, scriptlet, shellfiles, signature, smuggling)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -393,6 +393,8 @@ class Scanner:
                 self._unpack(rep, data, budget, depth, kind="msi")
             if rep.file_type in ("text", "script") and smuggling.has_script(data):
                 self._smuggled(rep, data, budget, depth)
+            if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
+                self._scriptlet(rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
@@ -410,6 +412,18 @@ class Scanner:
                 rep.unscanned.append(f"{smuggling.member_name(i, kind)}: not scanned (size or depth limit)")
                 continue
             rep.children.append(self.analyze_bytes(raw, name, budget, depth + 1))
+
+    def _scriptlet(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """A Windows Script Component: its script blocks are scanned as scripts."""
+        found = scriptlet.scripts(data)
+        rep.findings += scriptlet.findings(data, found)
+        for i, (lang, code) in enumerate(found, 1):
+            raw = code.encode("utf-8")
+            name = scriptlet.member_name(i, lang)
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
 
     def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
                   depth: int) -> None:

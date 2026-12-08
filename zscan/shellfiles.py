@@ -133,6 +133,9 @@ def _ini_findings(text: str) -> list:
             h = remote_host(value)
             if h:
                 out.append(_hash_leak("Folder settings file (desktop.ini)", key, value, h))
+    autorun = sections.get("autorun")
+    if autorun is not None:
+        out += _autorun_findings(autorun)
     if "theme" in sections:
         for section, items in sections.items():
             for key, value in items.items():
@@ -144,6 +147,27 @@ def _ini_findings(text: str) -> list:
                                        group=GROUP + "-icon"))
                     return out
     return out
+
+
+_AUTORUN_SCRIPT = re.compile(r"\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|lnk|scr|pif|com)\b", re.I)
+
+
+def _autorun_findings(autorun: dict) -> list:
+    """autorun.inf on a disc or disk image: what AutoPlay offers to start when it is opened."""
+    from .lnk import RISKY_ARGS, _INTERP
+    for key in ("open", "shellexecute", "shell\\open\\command", "shell\\explore\\command"):
+        cmd = autorun.get(key, "").strip()
+        if not cmd:
+            continue
+        first = cmd.strip('"').split('"')[0].split(" ")[0]
+        interp = _INTERP.search(first)
+        if (interp and RISKY_ARGS.search(cmd)) or _AUTORUN_SCRIPT.search(first):
+            return [Finding("shellfile", "AutoRun file starts a script or interpreter when the disc is opened", 4,
+                            f"{key}={cmd[:200]}", group=GROUP)]
+        return [Finding("shellfile", "AutoRun file starts a program when the disc is opened", 2,
+                        f"{key}={cmd[:200]}: Windows offers it in AutoPlay for discs and disk images",
+                        group=GROUP)]
+    return []
 
 
 # ClickOnce application reference (.appref-ms): one line, URL of the deployment manifest then its identity.
@@ -200,7 +224,8 @@ def findings(data: bytes) -> list:
     if not text:
         return []
     low = text[:4096].lower()
-    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low or "[theme]" in low:
+    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low or "[theme]" in low \
+            or "[autorun]" in low:
         return _ini_findings(text)
     if ".application#" in low:
         return _appref_findings(text)

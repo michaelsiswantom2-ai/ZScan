@@ -359,6 +359,12 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   ms-settings open command used to bypass UAC) as MED, HIGH when the command has a first-stage
   shape; turning Windows Defender off is HIGH; Defender exclusions and turning UAC off are MED. In
   a large export (a hive backup, over 100 keys) ordinary auto-start entries are only INFO.
+- **Script components and AutoRun** (`.sct`, `.wsc`, `autorun.inf`): `regsvr32 /i:URL scrobj.dll`
+  runs a scriptlet's registration script through a signed Windows program ("Squiblydoo"). A
+  scriptlet is LOW and its script blocks are scanned as members (`update.sct!script-1.js`); one
+  whose script starts programs or downloads (WScript.Shell Run, XMLHTTP, ADODB.Stream, PowerShell)
+  is HIGH. An `autorun.inf` that offers a program in AutoPlay (discs and disk images) is LOW, and
+  HIGH when it starts a script or an interpreter with a risky command line.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
