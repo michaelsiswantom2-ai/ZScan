@@ -646,3 +646,36 @@ def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
         wb += biff_record(0x0006, formulas)                                     # Formula record
     wb += biff_record(0x000A, b"")                                              # EOF
     return build_cfb({"Workbook": wb.ljust(4096, b"\0")})
+
+
+def _encint(n: int) -> bytes:
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append(0x80 | (n & 0x7F))
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def build_chm(files: dict, chunk_size: int = 4096) -> bytes:
+    """A CHM file (ITSF v3) with one PMGL directory chunk. files: {"/name": (section, data)};
+    section 0 data is stored, section 1 entries only point at a (fake) compressed section."""
+    entries, content, offsets = b"", b"", {}
+    for name, (section, data) in files.items():
+        off = len(content) if section == 0 else 0
+        if section == 0:
+            content += data
+        raw = name.encode()
+        entries += _encint(len(raw)) + raw + _encint(section) + _encint(off) + _encint(len(data))
+    assert 0x14 + len(entries) <= chunk_size
+    pmgl = b"PMGL" + struct.pack("<IIii", chunk_size - 0x14 - len(entries), 0, -1, -1) + entries
+    pmgl = pmgl.ljust(chunk_size, b"\0")
+    itsp = (b"ITSP" + struct.pack("<IIIIIIiiiiI", 1, 0x54, 10, chunk_size, 2, 1, -1, 0, 0, -1, 1)
+            + struct.pack("<I", 0x409) + b"\0" * 16 + struct.pack("<I", 0x54) + b"\0" * 12)
+    itsp = itsp.ljust(0x54, b"\0")
+    dir_off = 0x60 + 0x18                          # header, then the (unused) header section 0
+    dir_len = len(itsp) + len(pmgl)
+    content_off = dir_off + dir_len
+    head = (b"ITSF" + struct.pack("<IIIII", 3, 0x60, 1, 0, 0x409) + b"\0" * 32
+            + struct.pack("<QQQQQ", 0x60, 0x18, dir_off, dir_len, content_off))
+    return head + b"\0" * 0x18 + itsp + pmgl + content

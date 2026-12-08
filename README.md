@@ -321,6 +321,11 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
   compressed bundle no longer counts as "very high file entropy" for the program, since its files
   are checked one by one; the same goes for self-extracting archives.
+- **Compiled HTML Help (`.chm`)**: help files open in a viewer that runs their scripts and ActiveX
+  with full rights, an old mail-delivery trick that is still used. ZScan reads the CHM directory and
+  scans the files stored uncompressed; files in the LZX-compressed section are listed by name only,
+  so the help file is reported as not fully scanned. A help file that carries programs or scripts
+  (`.exe`, `.dll`, `.ps1`, `.vbs`, `.js`, `.hta`, `.bat`, `.lnk` ...) is HIGH.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`

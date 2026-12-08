@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, motw, msi, obfuscation, phishing, pyinstaller, signature, smuggling
+from . import analysis, chm, documents, lnk, motw, msi, obfuscation, phishing, pyinstaller, signature, smuggling
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -370,6 +370,8 @@ class Scanner:
                     rep.findings += disk_image_findings(rep, len(data))
                 elif rep.file_type == "onenote":
                     rep.findings += onenote_findings(rep)
+                elif rep.file_type == "chm":
+                    rep.findings += chm.chm_findings(data)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
