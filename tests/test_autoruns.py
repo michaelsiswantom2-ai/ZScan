@@ -102,3 +102,70 @@ def test_windows_collect_runs_read_only():
     entries = autoruns.collect()
     assert isinstance(entries, list)
     assert all(e.where and isinstance(e.command, str) for e in entries)
+
+
+class FakeKey:
+    def __init__(self, subkeys=None, values=None):
+        self.subkeys, self.values = subkeys or {}, values or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class FakeWinreg:
+    HKEY_LOCAL_MACHINE = "HKLM"
+
+    def __init__(self, services):
+        self.root = FakeKey({"SYSTEM\\CurrentControlSet\\Services": FakeKey(services)})
+
+    def OpenKey(self, parent, name):
+        parent = self.root if parent == "HKLM" else parent
+        try:
+            return parent.subkeys[name]
+        except KeyError:
+            raise OSError(name)
+
+    def EnumKey(self, key, i):
+        names = list(key.subkeys)
+        if i >= len(names):
+            raise OSError("no more")
+        return names[i]
+
+    def QueryValueEx(self, key, name):
+        if name not in key.values:
+            raise OSError(name)
+        return key.values[name], 1
+
+
+@pytest.mark.parametrize("image,expected", [
+    ("\\SystemRoot\\System32\\drivers\\acpi.sys", "C:\\Windows\\System32\\drivers\\acpi.sys"),
+    ("system32\\DRIVERS\\tcpip.sys", "C:\\Windows\\system32\\DRIVERS\\tcpip.sys"),
+    ("\\??\\C:\\ProgramData\\x\\y.sys", "C:\\ProgramData\\x\\y.sys"),
+    ('"C:\\Program Files\\App\\svc.exe" -run', '"C:\\Program Files\\App\\svc.exe" -run'),
+])
+def test_service_image_paths(monkeypatch, image, expected):
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    assert autoruns.service_path(image) == expected
+
+
+def test_services_only_those_that_start_by_themselves(monkeypatch):
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    reg = FakeWinreg({
+        "acpi": FakeKey(values={"ImagePath": "\\SystemRoot\\System32\\drivers\\acpi.sys", "Start": 0}),
+        "Spooler": FakeKey(values={"ImagePath": "%SystemRoot%\\System32\\spoolsv.exe", "Start": 2}),
+        "Manual": FakeKey(values={"ImagePath": "C:\\x.exe", "Start": 3}),
+        "Disabled": FakeKey(values={"ImagePath": "C:\\y.exe", "Start": 4}),
+        "NoImage": FakeKey(values={"Start": 2}),
+        "Updater": FakeKey(values={"ImagePath": "C:\\Users\\Public\\upd.exe", "Start": 2}),
+    })
+    entries = autoruns._services(reg)
+    names = [e.where for e in entries]
+    assert names == ["Service (boot start): acpi", "Service (automatic start): Spooler",
+                     "Service (automatic start): Updater"]
+    assert entries[1].command == "C:\\Windows\\System32\\spoolsv.exe"
+    assert not entries[0].findings() and not entries[1].findings()
+    assert [f.severity for f in entries[2].findings()] == [4]
+    assert autoruns._services(FakeWinreg({})) == []

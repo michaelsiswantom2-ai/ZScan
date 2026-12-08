@@ -10,6 +10,7 @@ programs in Temp or AppData).
 from __future__ import annotations
 
 import glob
+import ntpath
 import os
 import re
 import shlex
@@ -39,11 +40,17 @@ class Entry:
             except OSError:
                 pass
             return out
+        if self.where.startswith("Service") and re.search(
+                r"\\(temp|appdata|users\\public|programdata\\[^\\]+\.(exe|sys|dll))\b|\\downloads\\", cmd, re.I):
+            # Services and drivers run as SYSTEM or in the kernel; installers put them in
+            # Program Files or System32, not in folders any user can write to.
+            out.append(Finding("autorun", "Service or driver started from a folder any user can write to", 4,
+                               cmd[:200]))
         interp = _INTERP.search(_first_word(cmd).replace('"', ""))
         if interp and RISKY_ARGS.search(cmd):
             out.append(Finding("autorun", f"Starts {interp.group(1).lower()} with a risky command line", 4,
                                cmd[:200]))
-        elif RISKY_ARGS.search(cmd) and re.search(r"temp|appdata|\\users\\public|/tmp/|/dev/shm/", cmd, re.I):
+        elif not out and RISKY_ARGS.search(cmd) and re.search(r"temp|appdata|\\users\\public|/tmp/|/dev/shm/", cmd, re.I):
             out.append(Finding("autorun", "Starts a program from a temporary or per-user folder", 3, cmd[:200]))
         out += [f for f in string_findings(cmd.encode("utf-8", "replace")) if f.severity >= 3]
         return out
@@ -113,10 +120,58 @@ def _windows() -> list:
         for p in sorted(glob.glob(os.path.join(folder, "*"))):
             if os.path.isfile(p) and not p.lower().endswith("desktop.ini"):
                 out.append(Entry(f"Startup folder: {os.path.basename(p)}", p, program=p))
+    out += _services(winreg)
     tasks = os.path.expandvars(r"%SystemRoot%\System32\Tasks")
     for p in sorted(glob.glob(os.path.join(tasks, "**", "*"), recursive=True)):
         if os.path.isfile(p):
             out += _task_entries(p, tasks)
+    return out
+
+
+SERVICE_START = {0: "boot", 1: "system", 2: "automatic"}
+
+
+def service_path(image: str) -> str:
+    """A service's ImagePath as a normal path: drivers are often written as \\SystemRoot\\...,
+    system32\\drivers\\... or \\??\\C:\\..."""
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    # %SystemRoot%-style variables (REG_EXPAND_SZ), expanded the Windows way on any platform.
+    p = re.sub(r"%([^%\s]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), image.strip())
+    low = p.lower()
+    if low.startswith("\\??\\"):
+        p = p[4:]
+    elif low.startswith("\\systemroot\\"):
+        p = root + p[len("\\SystemRoot"):]
+    elif low.startswith(("system32\\", "syswow64\\")):
+        p = ntpath.join(root, p)
+    return p
+
+
+def _services(winreg) -> list:
+    """Services and drivers that start with Windows (boot, system or automatic start)."""
+    out = []
+    base = r"SYSTEM\CurrentControlSet\Services"
+    try:
+        services = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
+    except OSError:
+        return out
+    with services:
+        i = 0
+        while True:
+            try:
+                name = winreg.EnumKey(services, i)
+            except OSError:
+                break
+            i += 1
+            try:
+                with winreg.OpenKey(services, name) as k:
+                    image = winreg.QueryValueEx(k, "ImagePath")[0]
+                    start = winreg.QueryValueEx(k, "Start")[0]
+            except OSError:
+                continue
+            if not isinstance(image, str) or start not in SERVICE_START:
+                continue
+            out.append(Entry(f"Service ({SERVICE_START[start]} start): {name}", service_path(image)))
     return out
 
 

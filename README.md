@@ -95,7 +95,9 @@ Malware that wants to survive a restart has to register somewhere. zscan reads, 
 anything:
 
 - Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
-  both Startup folders, and every scheduled task's command and arguments.
+  both Startup folders, every scheduled task's command and arguments, and services and drivers set
+  to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
+  resolved, so the driver files themselves are scanned and their signatures checked).
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
   autostart entries, shell start-up files and `/etc/ld.so.preload`.
 
@@ -104,7 +106,9 @@ defines the entry are scanned like any other file. Entries whose command line ha
 shape (PowerShell with hidden or encoded commands, script hosts fetching URLs, programs in Temp or
 AppData, pipe-to-shell downloads) are listed under "Starts automatically" with their findings, and
 a non-empty `/etc/ld.so.preload` (a classic rootkit trick) is MED. A risky entry makes the exit code
-at least 1. JSON has an `autoruns` list. Services and drivers are not listed yet.
+at least 1. JSON has an `autoruns` list. A
+service or driver started from a folder any user can write to (Temp, AppData, Users\Public,
+Downloads, loose files in ProgramData) is HIGH: those run as SYSTEM or in the kernel.
 
 ### Watching a folder (`--watch`)
 
