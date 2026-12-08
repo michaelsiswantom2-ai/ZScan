@@ -10,7 +10,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, intel
+from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
@@ -144,7 +144,11 @@ def main(argv=None) -> int:
                          "Only hashes are sent, never file contents.")
     ap.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
                     help="scan with N worker processes (0 = one per CPU core; default 1)")
-    ap.add_argument("--json", action="store_true", help="emit JSON report")
+    ap.add_argument("--json", action="store_true", help="emit JSON report (same as --format json)")
+    ap.add_argument("--format", choices=("text", "json", "sarif", "html"), default=None,
+                    help="report format: text (default), json (every file), sarif (SARIF 2.1.0 for "
+                         "code-scanning tools) or html (a page to open in a browser); sarif and html "
+                         "list only flagged, unreadable and not fully scanned files")
     ap.add_argument("-v", "--verbose", action="store_true", help="show details for clean files too")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print non-clean files")
     ap.add_argument("--max-size", type=int, default=64, help="skip files larger than N MiB (default 64)")
@@ -155,6 +159,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--version", action="version", version=f"zscan {__version__}")
     a = ap.parse_args(argv)
+    if a.json and a.format not in (None, "json"):
+        ap.error("--json and --format %s don't go together" % a.format)
+    a.format = "json" if a.json else (a.format or "text")
+    a.json = a.format != "text"     # every structured format keeps the screen free of notes
     _never_fail_on_odd_names()
     if a.files_from:
         try:
@@ -273,8 +281,12 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 print(f"progress: {sum(counts.values()):,} files in {_minutes(last - started)} "
                       f"({counts['malicious']} malicious, {counts['suspicious']} suspicious, "
                       f"{counts['error']} unreadable); now at {rep.path}", file=sys.stderr, flush=True)
-            if a.json:
+            if a.format == "json":
                 reports.append(rep)
+                continue
+            if a.json:      # sarif, html: keep only what the report will list
+                if report_formats.worth_listing(rep):
+                    reports.append(rep)
                 continue
             for node in rep.iter_tree():
                 if node is not rep and node.verdict == "clean" and not a.verbose and not node.unscanned:
@@ -299,10 +311,19 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped)
-        json.dump({"summary": summary, "files": [to_dict(r) for r in reports],
-                   "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
-                   "cloud_only_folders": dict(cloud.most_common())}, out, indent=2)
-        print(file=out)
+        extra = {"unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
+                 "cloud_only_folders": dict(cloud.most_common())}
+        if a.format == "sarif":
+            report_formats.write_sarif(reports, summary, out)
+        elif a.format == "html":
+            report_formats.write_html(reports, summary, extra, ", ".join(str(p) for p in paths),
+                                      _minutes(time.monotonic() - started), out)
+        else:
+            json.dump(dict({"summary": summary, "files": [to_dict(r) for r in reports]}, **extra), out, indent=2)
+            print(file=out)
+        if out is not sys.stdout:
+            print(f"{a.format} report written to {a.output}: " + ", ".join(f"{v} {k}" for k, v in counts.items()),
+                  file=sys.stderr)
     else:
         if unreadable:
             print(f"\nFolders that could not be opened ({len(unreadable)}), so the files in them were not scanned:",

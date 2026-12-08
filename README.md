@@ -39,6 +39,8 @@ pip install -e .            # needs yara-python and pefile, Python 3.10+
 zscan path/to/file_or_dir   # or: python -m zscan ...
 zscan -q -j 0 ~/Downloads   # only show non-clean files, one worker per CPU core
 zscan --json dir > report.json
+zscan -j 0 --format html -o report.html ~/Downloads   # a page to open in a browser
+zscan -j 0 --format sarif -o zscan.sarif .           # for GitHub code scanning and other SARIF tools
 zscan --files-from flagged.txt   # scan the paths listed in a file, one per line
 zscan -r my_rules/ dir      # use your own YARA rules instead of the bundled ones
 zscan --update              # fetch YARA-Forge rules + MalwareBazaar recent hashes
@@ -77,6 +79,27 @@ says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and 
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
+
+### Reports (`--format`)
+
+`--format text` (the default) prints one block per file. The other formats are meant for `-o FILE`:
+
+- `json` (same as `--json`): every scanned file, clean ones included, with all details.
+- `html`: one self-contained page for people. Malicious files first, then suspicious ones, files that
+  could not be read and files that were not fully scanned, each with its findings, followed by the
+  folders that could not be opened and files that crashed a worker. Clean files are only counted, so a
+  whole-drive report stays small. The page loads nothing and runs no script (its Content-Security-Policy
+  forbids both), and every file name and matched text in it is escaped, so a file named to look like
+  HTML stays plain text.
+- `sarif`: [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html), the format
+  code-scanning dashboards read (GitHub's `github/codeql-action/upload-sarif`, VS Code's SARIF viewer).
+  One result per finding (LOW and up), levels `error` for HIGH/CRIT, `warning` for MED and `note` for LOW.
+  A finding inside an archive points at the archive file, with the member as a logical location.
+  Findings left uncounted because of a valid signature are marked as suppressed, and gaps in coverage
+  are `zscan/not-fully-scanned` notes. The scan summary is in `invocations[0].properties.summary`.
+
+Like text reports, HTML and SARIF reports written with `-o` are remembered as zscan's own, so the
+next scan does not flag them for quoting a finding.
 
 ### Parallel scanning (`-j`)
 
