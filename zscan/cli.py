@@ -13,6 +13,7 @@ from pathlib import Path
 from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
+from .watch import Watcher
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
 from .yara_engine import FORGE_PACKS, YaraEngine, update_community
 
@@ -154,6 +155,13 @@ def main(argv=None) -> int:
     ap.add_argument("--max-size", type=int, default=64, help="skip files larger than N MiB (default 64)")
     ap.add_argument("-o", "--output", type=Path, metavar="FILE",
                     help="write the report to FILE (UTF-8) instead of the screen; the summary is shown too")
+    ap.add_argument("--watch", action="store_true",
+                    help="keep watching the given folders and scan each file that arrives or changes, "
+                         "once it has stopped changing (until Ctrl-C); for folders like Downloads")
+    ap.add_argument("--interval", type=float, default=5.0, metavar="SECONDS",
+                    help="with --watch: seconds between looks at the folders (default 5)")
+    ap.add_argument("--scan-existing", action="store_true",
+                    help="with --watch: scan the files already there too, not only new ones")
     ap.add_argument("--progress", action="store_true",
                     help=f"print a progress line to stderr every {PROGRESS_EVERY:g} seconds (for long scans)")
     ap.add_argument("--no-color", action="store_true")
@@ -179,6 +187,12 @@ def main(argv=None) -> int:
         return code
     if not a.paths:
         ap.error("give at least one file or directory to scan (or --update / --update-ml)")
+    if (a.interval != 5.0 or a.scan_existing) and not a.watch:
+        ap.error("--interval and --scan-existing only make sense together with --watch")
+    if a.watch and a.format in ("sarif", "html"):
+        ap.error("--watch writes text or JSON Lines (--json), not %s" % a.format)
+    if a.watch and not a.interval > 0:
+        ap.error("--interval must be more than 0 seconds")
     if a.ml_threshold is not None and not a.ml:
         ap.error("--ml-threshold only makes sense together with --ml")
 
@@ -227,6 +241,8 @@ def main(argv=None) -> int:
             print(f"error: cannot write {a.output}: {e.strerror or e}", file=sys.stderr)
             return 3
     try:
+        if a.watch:
+            return _watch(a, scanner, paths, out)
         return _scan_and_report(a, scanner, paths, missing, out)
     finally:
         if out is not sys.stdout:
@@ -378,6 +394,47 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
     if counts["suspicious"]:
         return 1
     return 3 if counts["error"] or unreadable else 0
+
+
+def _watch(a, scanner: Scanner, folders: list, out) -> int:
+    """Scan files as they arrive in `folders`, until Ctrl-C. Text, or one JSON object per line."""
+    color = out.isatty() and not a.no_color
+    report_path = os.path.normcase(os.path.abspath(a.output)) if a.output else None
+
+    def walk(folder):
+        for p in scanner.iter_paths(folder):
+            if report_path is None or os.path.normcase(os.path.abspath(p)) != report_path:
+                yield p
+
+    watcher = Watcher(folders, walk, scan_existing=a.scan_existing)
+    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s; press Ctrl-C to stop",
+          file=sys.stderr, flush=True)
+    found = {"malicious": 0, "suspicious": 0}
+    scanned = 0
+    try:
+        while True:
+            for path in watcher.poll():
+                rep = scanner.scan_file(path)
+                scanned += 1
+                if rep.verdict in found:
+                    found[rep.verdict] += 1
+                if a.json:
+                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")))
+                              + "\n")
+                else:
+                    stamp = time.strftime("%H:%M:%S")
+                    for node in rep.iter_tree():
+                        if node is not rep and node.verdict == "clean" and not a.verbose and not node.unscanned:
+                            continue
+                        if a.quiet and node.verdict in ("clean", "skipped") and not node.unscanned:
+                            continue
+                        print(f"[{stamp}] " + render_text(node, a.verbose, color), file=out)
+                out.flush()
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print(f"\nstopped watching: {scanned} file(s) scanned, {found['malicious']} malicious, "
+              f"{found['suspicious']} suspicious", file=sys.stderr)
+    return 2 if found["malicious"] else 1 if found["suspicious"] else 0
 
 
 def _top_folder(path: str, depth: int = 4) -> str:

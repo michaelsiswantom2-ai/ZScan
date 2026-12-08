@@ -42,6 +42,7 @@ zscan --json dir > report.json
 zscan -j 0 --format html -o report.html ~/Downloads   # a page to open in a browser
 zscan -j 0 --format sarif -o zscan.sarif .           # for GitHub code scanning and other SARIF tools
 zscan --files-from flagged.txt   # scan the paths listed in a file, one per line
+zscan --watch ~/Downloads   # keep scanning new downloads as they arrive (Ctrl-C to stop)
 zscan -r my_rules/ dir      # use your own YARA rules instead of the bundled ones
 zscan --update              # fetch YARA-Forge rules + MalwareBazaar recent hashes
 zscan --intel suspicious.exe   # also look the hash up online
@@ -79,6 +80,25 @@ says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and 
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
+
+### Watching a folder (`--watch`)
+
+```bash
+zscan --watch ~/Downloads                   # scan each new or changed file, until Ctrl-C
+zscan --watch --json -o watch.jsonl ~/Downloads "~/Mail attachments"   # one JSON object per file
+```
+
+zscan looks at the folders every `--interval` seconds (default 5) and scans a file once it has
+stopped changing for one round, so a download in progress is scanned when it is complete. Files
+already there are left alone unless you add `--scan-existing`. Each result is printed with the time;
+with `--json` each file is one line of JSON (JSON Lines) with a `scanned_at` time. Ctrl-C stops it
+and prints how many files were scanned and flagged; the exit code is then 2 if anything malicious
+turned up, 1 if only suspicious, 0 otherwise. It never deletes or moves anything.
+
+It polls rather than hooking into the operating system, so it needs nothing extra and also sees
+files arriving over network shares, but each round walks the whole watched folder: use it on
+folders where files land, not on a whole drive. It is not real-time protection: a file can be
+opened in the seconds before it is scanned.
 
 ### Reports (`--format`)
 
