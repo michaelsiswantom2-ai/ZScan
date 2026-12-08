@@ -328,6 +328,12 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   OneNote, shortcut or PDF file is scanned as a member (`invoice.html!smuggled-1.zip!Invoice.pdf.com`).
   A page that both carries one and saves it (`createObjectURL`, `a.download`, `msSaveOrOpenBlob`)
   is HIGH; one that only carries it is LOW. Images, fonts and other web assets are left alone.
+- **Obfuscated scripts**: JavaScript, VBScript and PowerShell droppers hide their text. Heavy use of
+  one trick is MED: 20 or more `_0x1a2b`-style names (javascript-obfuscator), `fromCharCode` used
+  throughout a small script that also evals, 50+ `Chr()` calls, 30+ PowerShell `[char]` casts,
+  keywords broken up with backticks (``I`E`X``), or strings reassembled from `"{2}{0}{1}" -f` pieces.
+  A script counts as obfuscated once, however many tricks it uses. Big minified libraries
+  (TypeScript, pdf.js) stay quiet.
 - **Phishing pages sent as attachments**: an `.html`/`.svg` file that asks for a password and sends
   it to another site (a form posting to a full `https://` address, or `fetch`/`XMLHttpRequest`/
   `$.post` to one) is MED; sending it to Telegram's bot API, a Discord webhook or a form-collector

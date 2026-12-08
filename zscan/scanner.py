@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, motw, msi, phishing, pyinstaller, signature, smuggling
+from . import analysis, documents, lnk, motw, msi, obfuscation, phishing, pyinstaller, signature, smuggling
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -331,6 +331,8 @@ class Scanner:
             for s in strings:
                 s.severity = max(1, s.severity - 1)
         f += strings
+        if rep.file_type in ("text", "script") and not skip_strings:
+            f += obfuscation.findings(data)
         macros = None
         if rep.file_type == "ole":
             macros = documents.extract_vba(data)
