@@ -155,6 +155,10 @@ def main(argv=None) -> int:
     ap.add_argument("--max-size", type=int, default=64, help="skip files larger than N MiB (default 64)")
     ap.add_argument("-o", "--output", type=Path, metavar="FILE",
                     help="write the report to FILE (UTF-8) instead of the screen; the summary is shown too")
+    ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
+                    help="leave out files and folders matching PATTERN (repeatable). Without a slash "
+                         "it matches a name anywhere (node_modules, *.iso); with one, the whole path "
+                         "(*/build/*, C:\\Games\\*). Everything left out is counted in the summary")
     ap.add_argument("--watch", action="store_true",
                     help="keep watching the given folders and scan each file that arrives or changes, "
                          "once it has stopped changing (until Ctrl-C); for folders like Downloads")
@@ -225,6 +229,7 @@ def main(argv=None) -> int:
     scanner = Scanner(engine, max_bytes=a.max_size * 1024 * 1024, unpack=not a.no_unpack,
                       hash_list=hash_list, online=online, ml=scorer, signatures=not a.no_signatures)
 
+    scanner.exclude = a.exclude
     paths, missing = [], 0
     for target in a.paths:
         if not target.exists():
@@ -326,9 +331,11 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
     if a.json:
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
                        signed_not_flagged=signed_quiet,
-                       unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped)
+                       unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
+                       excluded=len(scanner.excluded))
         extra = {"unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
-                 "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders}
+                 "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders,
+                 "excluded": scanner.excluded}
         if a.format == "sarif":
             report_formats.write_sarif(reports, summary, out)
         elif a.format == "html":
@@ -365,6 +372,12 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 print(f"    {folder} ({n:,})", file=out)
             if len(cloud) > 10:
                 print(f"    ... and {len(cloud) - 10} more folders", file=out)
+        if scanner.excluded:
+            print(f"\nLeft out by --exclude ({len(scanner.excluded)}; folders end with {os.sep}):", file=out)
+            for path in scanner.excluded[:20]:
+                print(f"    {path}", file=out)
+            if len(scanner.excluded) > 20:
+                print(f"    ... and {len(scanner.excluded) - 20} more", file=out)
         if scanner.system_folders:
             print("\nLeft out as Linux system folders with no stored files (kernel views such as /proc):\n    "
                   + ", ".join(scanner.system_folders), file=out)
@@ -378,6 +391,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                    if skipped_why else "")
                 + (f"; {signed_quiet} validly signed program(s) with only general warning signs "
                    "not flagged" if signed_quiet else "")
+                + (f"; {len(scanner.excluded)} left out by --exclude" if scanner.excluded else "")
                 + (f"; {len(unreadable)} folder(s) could not be opened" if unreadable else "")
                 + (f"; {len(crashed)} file(s) crashed a scan worker" if crashed else "")
                 + ("; STOPPED EARLY" if stopped else ""))

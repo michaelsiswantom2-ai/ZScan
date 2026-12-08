@@ -1,6 +1,7 @@
 """Ties the analysers together for one file or a directory tree."""
 from __future__ import annotations
 
+import fnmatch
 import multiprocessing
 import os
 import re
@@ -194,6 +195,8 @@ class Scanner:
         self.own_hashes = own_file_hashes(self.yara) if own_hashes is None else frozenset(own_hashes)
         self.signatures = signatures   # check Windows signatures of programs on disk
         self.system_folders: list = []  # Linux /proc, /sys, /dev ... left out of folder walks
+        self.exclude: list = []         # --exclude patterns (see excluded())
+        self.excluded: list = []        # files and folders left out because of them
 
     # ------------------------------------------------------------ phase 1: analyse
 
@@ -443,7 +446,10 @@ class Scanner:
         folder that could not be opened (for example no permission), so the caller can
         report it rather than let that part of the tree go missing silently."""
         if target.is_file():
-            yield target
+            if self.is_excluded(str(target)):
+                self.excluded.append(str(target))
+            else:
+                yield target
             return
         pseudo = pseudo_mounts() - {os.path.abspath(target)}   # unless asked for one by name
         for root, dirs, files in os.walk(target, followlinks=follow_symlinks, onerror=on_error):
@@ -451,6 +457,17 @@ class Scanner:
                 for d in [d for d in dirs if os.path.abspath(os.path.join(root, d)) in pseudo]:
                     dirs.remove(d)
                     self.system_folders.append(os.path.join(root, d))
+            if self.exclude:
+                for d in [d for d in dirs if self.is_excluded(os.path.join(root, d))]:
+                    dirs.remove(d)
+                    self.excluded.append(os.path.join(root, d) + os.sep)
+                keep = []
+                for f in files:
+                    if self.is_excluded(os.path.join(root, f)):
+                        self.excluded.append(os.path.join(root, f))
+                    else:
+                        keep.append(f)
+                files = keep
             if not follow_symlinks:
                 # os.walk leaves symlinked folders alone but enters Windows junctions, which
                 # can repeat whole trees or loop (C:\Users\Default User, Application Data).
@@ -462,6 +479,22 @@ class Scanner:
                     continue
                 if p.is_file():
                     yield p
+
+    def is_excluded(self, path: str) -> bool:
+        """--exclude: a pattern without a folder separator matches a file or folder name anywhere
+        (`node_modules`, `*.iso`); one with a separator matches the whole path (`*/cache/*`,
+        `C:\\Games\\*`). Letter case is ignored on Windows only, as there."""
+        if not self.exclude:
+            return False
+        full = os.path.normcase(os.path.abspath(path))
+        name = os.path.normcase(os.path.basename(path.rstrip("/\\")))
+        for pat in self.exclude:
+            if any(sep in pat for sep in "/\\"):
+                if fnmatch.fnmatchcase(full, os.path.normcase(pat)):
+                    return True
+            elif fnmatch.fnmatchcase(name, os.path.normcase(pat)):
+                return True
+        return False
 
     def scan(self, target: Path) -> Iterator[FileReport]:
         """Yield top-level reports. Archive members hang off .children."""

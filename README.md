@@ -170,6 +170,12 @@ starting with `#` are ignored). On a whole drive zscan also:
   the cache folder is trusted: the downloaded rule files (`rules/yara-forge.yar`, `.yarc`, `.json`)
   and the report list. Every file skipped this way is listed, so none of it is hidden.
 - sums up cloud-only files by folder, so you can see which sync folder they belong to.
+- leaves out what you ask it to with `--exclude PATTERN` (repeatable). A pattern without a slash
+  matches a file or folder name anywhere (`--exclude node_modules --exclude "*.iso"`); one with a
+  slash matches the whole path, so start it with `*` to match anywhere (`--exclude "*/build/*"`,
+  `--exclude "C:\Games\*"`). Folders that match are not entered at all. Everything left out is
+  counted in the summary and listed under "Left out by --exclude" (`excluded` in JSON), because
+  malware likes to hide in exactly the folders people exclude.
 - on Linux, leaves out the kernel's own file systems (`/proc`, `/sys`, `/dev`, cgroups and the
   like), so `zscan /` works: they hold no stored files, and some never stop (`/proc/kmsg` waits for
   the next kernel message, which used to stall a scan of `/` for good). They are listed under
