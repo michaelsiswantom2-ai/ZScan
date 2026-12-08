@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, msi, pyinstaller, signature
+from . import analysis, documents, lnk, msi, pyinstaller, signature, smuggling
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -376,12 +376,25 @@ class Scanner:
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
                 rep.findings += msi.action_findings(msi.custom_actions(data))
                 self._unpack(rep, data, budget, depth, kind="msi")
+            if rep.file_type in ("text", "script") and smuggling.has_script(data):
+                self._smuggled(rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
                     rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
                                                            budget, depth + 1))
         return rep
+
+    def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """Files a web page carries as base64 for its script to save (HTML smuggling)."""
+        found = smuggling.payloads(data)
+        rep.findings += smuggling.findings(data, found)
+        for i, (kind, raw) in enumerate(found, 1):
+            name = f"{rep.path}{ARCHIVE_SEP}{smuggling.member_name(i, kind)}"
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{smuggling.member_name(i, kind)}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, name, budget, depth + 1))
 
     def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
                   depth: int) -> None:
