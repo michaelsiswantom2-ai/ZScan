@@ -299,7 +299,7 @@ def ovba_compress(data: bytes) -> bytes:
     return bytes(out)
 
 
-def build_cfb(tree: dict) -> bytes:
+def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
     """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages).
     Streams must be 4096 bytes or more, so no mini stream is needed."""
     SECT, END, FREE, FATSECT, NONE = 512, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
@@ -341,7 +341,7 @@ def build_cfb(tree: dict) -> bytes:
         start = starts.get(i, END if typ != 2 else 0)
         size = len(data) if data else 0
         dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
-        dirs += b"\0" * 16 + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
+        dirs += (root_clsid if i == 0 else b"\0" * 16) + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
     dirs += b"\0" * (-len(dirs) % SECT)
     dir_start = len(sectors)
     nd = len(dirs) // SECT
@@ -550,3 +550,49 @@ def build_nsis(files, method="zlib", solid=False, wide=False, extra_blocks=()) -
         body = struct.pack("<I", len(h) | 0x80000000) + h + rest
     first = struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + struct.pack("<II", len(header), 28 + len(body))
     return first + body
+
+
+def build_cab(files: dict) -> bytes:
+    """A Microsoft cabinet with one uncompressed folder holding the files ({name: data})."""
+    names = list(files)
+    data = b"".join(files.values())
+    entries, off = b"", 0
+    for n in names:
+        entries += struct.pack("<IIHHHH", len(files[n]), off, 0, 0x5A21, 0, 0x20) + n.encode() + b"\0"
+        off += len(files[n])
+    head_size, folder_size = 36, 8
+    files_at = head_size + folder_size
+    data_at = files_at + len(entries)
+    block = struct.pack("<IHH", 0, len(data), len(data)) + data       # one CFDATA block (<32 KiB)
+    total = data_at + len(block)
+    header = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, files_at, 0, 3, 1, 1, len(names), 0, 0, 0)
+    folder = struct.pack("<IHH", data_at, 1, 0)                         # stored, no compression
+    return header + folder + entries + block
+
+
+_MSI_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+MSI_CLSID = bytes.fromhex("8410 0c00 0000 0000 c000 0000 0000 0046".replace(" ", ""))
+
+
+def msi_stream_name(name: str, table: bool = False) -> str:
+    """A stream name in the MSI encoding: two name characters per UTF-16 code unit."""
+    out = [chr(0x4840)] if table else []
+    i = 0
+    while i < len(name):
+        a = _MSI_ALPHABET.index(name[i])
+        if i + 1 < len(name):
+            out.append(chr(0x3800 + a + (_MSI_ALPHABET.index(name[i + 1]) << 6)))
+            i += 2
+        else:
+            out.append(chr(0x4800 + a))
+            i += 1
+    return "".join(out)
+
+
+def build_msi(streams: dict, tables: dict | None = None) -> bytes:
+    """An installer package: an OLE file with the MSI class id, given data streams and table
+    streams (names without the "!"). Streams are padded to the 4096 bytes build_cfb needs."""
+    tree = {msi_stream_name(n): d.ljust(4096, b"\0") for n, d in streams.items()}
+    tree.update({msi_stream_name(n, table=True): d.ljust(4096, b"\0") for n, d in (tables or {}).items()})
+    tree["\x05SummaryInformation"] = b"\xfe\xff".ljust(4096, b"\0")
+    return build_cfb(tree, root_clsid=MSI_CLSID)

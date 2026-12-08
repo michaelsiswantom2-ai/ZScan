@@ -18,10 +18,10 @@ import zipfile
 from dataclasses import dataclass
 from typing import Iterator
 
-ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote"}
+ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab"}
 # Recognised, but zscan cannot open them; reported as "not fully scanned". (None at the moment.)
 UNSUPPORTED_ARCHIVES: dict[str, str] = {"udf": "UDF disk image"}
-LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image"}
+LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image", "cab": "Windows cabinet"}
 # Finding group for zip-bomb signs: an archive with many bomb-like members is one trait, counted once.
 ZIP_BOMB = "zip-bomb"
 
@@ -75,11 +75,14 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type == "rar":
             from . import rar
             yield from rar.members(data, budget)
-        elif file_type in ("7z", "iso"):
+        elif file_type in ("7z", "iso", "cab"):
             yield from libarchive_members(data, file_type, budget)
         elif file_type == "onenote":
             from . import onenote
             yield from onenote.members(data, budget)
+        elif file_type == "msi":
+            from . import msi
+            yield from msi.members(data, budget)
         elif file_type == "nsis":
             from . import nsis
             inst = nsis.find(data)

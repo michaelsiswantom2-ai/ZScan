@@ -135,6 +135,7 @@ MAGIC = [
     (b"Rar!\x1a\x07", "rar"),
     (b"7z\xbc\xaf\x27\x1c", "7z"),
     (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"MSCF\0\0\0\0", "cab"),
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
 

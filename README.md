@@ -11,7 +11,7 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers and Windows Installer packages (`.msi`), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
@@ -291,6 +291,12 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
   compressed bundle no longer counts as "very high file entropy" for the program, since its files
   are checked one by one; the same goes for self-extracting archives.
+- **Windows Installer packages** (`.msi`, `.msp`, `.mst`): every stream that isn't a database table
+  is scanned: the cabinets with the files to install (unpacked, `setup.msi!product.cab!app.exe`) and
+  the Binary and Icon streams, where custom actions keep the DLLs, programs and VBScript or JScript
+  they run during installation. Stream names are decoded from MSI's compact encoding. The tables
+  themselves aren't interpreted, but their text (custom-action command lines live in the string
+  pool) gets the usual string checks.
 - **NSIS installers** (Nullsoft, behind many free tools' `setup.exe`): ZScan reads the installer's
   data block in memory (zlib or LZMA, solid or not, ANSI or Unicode), takes each file's name and
   destination from the install script (`setup.exe!$INSTDIR\bin\tool.dll`) and scans every file it

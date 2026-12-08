@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, pyinstaller, signature
+from . import analysis, documents, lnk, msi, pyinstaller, signature
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -370,6 +370,10 @@ class Scanner:
                                      "contents not scanned (format not supported)")
             elif extra is not None:
                 self._appended(rep, data, extra, budget, depth)
+            if rep.file_type == "ole" and msi.is_msi(data):
+                # Installer package: its cabinets and the scripts and programs of its custom actions.
+                rep.findings.append(Finding("document", "Windows Installer package", 1))
+                self._unpack(rep, data, budget, depth, kind="msi")
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
