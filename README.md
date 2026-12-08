@@ -326,6 +326,13 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   scans the files stored uncompressed; files in the LZX-compressed section are listed by name only,
   so the help file is reported as not fully scanned. A help file that carries programs or scripts
   (`.exe`, `.dll`, `.ps1`, `.vbs`, `.js`, `.hta`, `.bat`, `.lnk` ...) is HIGH.
+- **Shell files that reach another computer** (`.url`, `.scf`, `desktop.ini`, `.library-ms`,
+  `.searchConnector-ms`): small text files Explorer acts on by itself, mailed because they carry no
+  program. An Internet shortcut whose URL is a file on another computer (`file://server/share/x.exe`,
+  the SmartScreen bypass CVE-2024-21412) or a handler scheme such as `search-ms:` is HIGH, and so is a
+  library or search connector that shows a remote share or WebDAV folder. An icon path on another
+  computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
+  shown and sends the Windows sign-in hash. Web links and paths on this computer are left alone.
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
