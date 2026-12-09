@@ -18,10 +18,10 @@ import zipfile
 from dataclasses import dataclass
 from typing import Iterator
 
-ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab"}
+ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm"}
 # Recognised, but zscan cannot open them; reported as "not fully scanned". (None at the moment.)
 UNSUPPORTED_ARCHIVES: dict[str, str] = {"udf": "UDF disk image"}
-LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image", "cab": "Windows cabinet"}
+LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image", "cab": "Windows cabinet", "chm": "Compiled HTML Help"}
 # Finding group for zip-bomb signs: an archive with many bomb-like members is one trait, counted once.
 ZIP_BOMB = "zip-bomb"
 
@@ -80,6 +80,9 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type == "onenote":
             from . import onenote
             yield from onenote.members(data, budget)
+        elif file_type == "chm":
+            from . import chm
+            yield from chm.members(data, budget)
         elif file_type == "msi":
             from . import msi
             yield from msi.members(data, budget)
