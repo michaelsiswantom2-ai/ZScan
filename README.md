@@ -346,7 +346,8 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
   shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
   `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
-  ClickOnce shortcut (`.appref-ms`), which downloads an app from a web server and starts it. Web
+  ClickOnce shortcut (`.appref-ms`) or deployment manifest (`.application`), which downloads an
+  app from a web server and starts it (the detail says when the manifest is not signed). Web
   links and paths on this computer are left alone.
 - **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
   tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
