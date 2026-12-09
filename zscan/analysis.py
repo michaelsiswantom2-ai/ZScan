@@ -5,8 +5,10 @@ Nothing here executes the scanned file. Files are only read as bytes.
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import re
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -50,6 +52,8 @@ class FileReport:
     unscanned: list = field(default_factory=list)  # what could not be checked, in plain words
     ml: dict | None = None                         # ML check result: {"model": ..., "score": ...}
     signature: dict | None = None                  # Windows signature check: {"status", "kind", "signer", "reason"}
+    script_kind: str = ""                          # for unpacked text: "HTA", "batch file" ... if it is one
+    origin: dict | None = None                     # Windows Mark of the Web of a flagged file: zone, URLs
 
     def iter_tree(self):
         """This report, then every nested archive member, depth first."""
@@ -121,6 +125,9 @@ MAGIC = [
     (b"PK\x03\x04", "zip"),
     (b"%PDF", "pdf"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole"),
+    (b"{\\rtf", "rtf"),
+    (b"L\x00\x00\x00\x01\x14\x02\x00", "lnk"),
+    (b"\xe4R\\{\x8c\xd8\xa7M\xae\xb1Sx\xd0)\x96\xd3", "onenote"),
     (b"#!", "script"),
     (b"\xca\xfe\xba\xbe", "macho-fat"),
     (b"\xcf\xfa\xed\xfe", "macho"),
@@ -129,6 +136,9 @@ MAGIC = [
     (b"Rar!\x1a\x07", "rar"),
     (b"7z\xbc\xaf\x27\x1c", "7z"),
     (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"MSCF\0\0\0\0", "cab"),
+    (b"ITSF\x03\0\0\0", "chm"),
+    (b"ITSF\x02\0\0\0", "chm"),
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
 
@@ -147,11 +157,33 @@ def detect_type(data: bytes) -> str:
             return name
     if data[:3] == b"BZh" and data[3:4] in _BZIP2_LEVELS and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):
         return "bzip2"
+    # Disk images: ISO 9660 names its volume descriptors "CD001" from sector 16 (byte 0x8001) on;
+    # UDF-only images carry "NSR02"/"NSR03" there instead.
+    descriptors = [data[off:off + 5] for off in (0x8001, 0x8801, 0x9001, 0x9801)]
+    if b"CD001" in descriptors:
+        return "iso"
+    if b"BEA01" in descriptors and any(d in (b"NSR02", b"NSR03") for d in descriptors):
+        return "udf"
     if data[257:262] == b"ustar":
         return "tar"
     if _looks_like_text(data):
         return "text"
     return "data"
+
+
+_SCRIPT_MARKERS = [(b"<hta:application", "HTA"), (b"<script", "HTML/HTA with script"),
+                   (b"@echo off", "batch file"), (b"wscript.", "Windows script"),
+                   (b"createobject(", "Windows script"), (b"powershell", "PowerShell command"),
+                   (b"invoke-expression", "PowerShell")]
+
+
+def script_kind(data: bytes) -> str:
+    """What kind of script a text file is, if it is one a user could start with a double click."""
+    head = data[:65536].lower()
+    for marker, kind in _SCRIPT_MARKERS:
+        if marker in head:
+            return kind
+    return ""
 
 
 def _has_pe_signature(data: bytes) -> bool:
@@ -291,6 +323,59 @@ def certificate_table(data: bytes) -> tuple[int, int] | None:
     return offset, size
 
 
+# What programs carry after their last section: self-extracting archives, whose members ZScan
+# unpacks, NSIS installers, which it unpacks too, and installers in formats it can't unpack yet.
+APPENDED_ARCHIVES = [(b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"), (b"PK\x03\x04", "zip")]
+NSIS = "NSIS installer"
+APPENDED_INSTALLERS = [(b"\xef\xbe\xad\xdeNullsoftInst", NSIS),
+                       (b"Inno Setup Setup Data (", "Inno Setup installer")]
+_APPENDED_LOOK = 1 << 20        # how far into the appended data to look for one of them
+PACKED_APPENDED_BYTES = 1 << 20  # unrecognised appended data this big and this dense is noted
+PACKED_ENTROPY = 7.9
+
+
+@dataclass
+class Appended:
+    """Data appended to a program after its last section, leaving out its signature."""
+    start: int                 # where the archive or installer data starts, or the appended data
+    end: int
+    kind: str = ""             # "7z", "rar", "zip", an installer's name, "packed" or "" (nothing to say)
+    signed: bool = False       # it comes before the signature, so the signature covers it
+
+
+def appended_data(data: bytes) -> Appended | None:
+    """The archive or installer appended to a program, or other densely packed appended data."""
+    if pefile is None or data[:2] != b"MZ":
+        return None
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+        start = pe.get_overlay_data_start_offset()
+        pe.close()
+    except Exception:  # noqa: BLE001 - hostile headers: the full PE check reports them
+        return None
+    if start is None:
+        return None
+    cert = certificate_table(data)
+    if cert and cert[0] >= start:
+        # Before the signature, then anything added after signing (which it doesn't cover).
+        regions = [(start, cert[0], True), (cert[0] + cert[1], len(data), False)]
+    else:
+        regions = [(start, len(data), False)]
+    for a, b, signed in regions:
+        if b - a < 64:
+            continue
+        head = data[a:min(b, a + _APPENDED_LOOK)]
+        hits = [(head.find(sig), kind) for sig, kind in APPENDED_ARCHIVES + APPENDED_INSTALLERS]
+        hits = sorted((at, kind) for at, kind in hits if at >= 0)
+        for at, kind in hits:
+            if kind == "zip" and not zipfile.is_zipfile(io.BytesIO(data[a + at:b])):
+                continue        # those four bytes by chance, or a zip that isn't one
+            return Appended(a + at, b, kind, signed)
+        if b - a >= PACKED_APPENDED_BYTES and shannon_entropy(data[a:a + (256 << 10)]) > PACKED_ENTROPY:
+            return Appended(a, b, "packed", signed)
+    return None
+
+
 def pe_findings(data: bytes) -> list[Finding]:
     if pefile is None:
         return [Finding("pe", "pefile not installed; PE checks skipped", 1)]
@@ -323,7 +408,13 @@ def _pe_findings(data: bytes) -> list[Finding]:
             out.append(Finding("pe", f"High-entropy code section '{name}'", 3,
                                f"entropy {ent:.2f} (packed or encrypted code?)", group=PACKING))
         if writable and executable:
-            out.append(Finding("pe", f"Section '{name}' is writable and executable", 3, group=PACKING))
+            if name == "INIT" and chars & 0x02000000 and pe.OPTIONAL_HEADER.Subsystem == 1:
+                # Drivers built with older tools mark the section of their start-up code (which
+                # Windows discards once the driver has started) writable too: not a packing sign.
+                out.append(Finding("pe", "Driver's start-up section is writable and executable", 1,
+                                   "the INIT section, as drivers built with older tools have it"))
+            else:
+                out.append(Finding("pe", f"Section '{name}' is writable and executable", 3, group=PACKING))
         if s.SizeOfRawData == 0 and s.Misc_VirtualSize > 0x10000 and executable:
             out.append(Finding("pe", f"Empty-on-disk executable section '{name}'", 2,
                                "typical of unpack-at-runtime stubs", group=PACKING))
@@ -363,6 +454,17 @@ def _pe_findings(data: bytes) -> list[Finding]:
             sev = 2
         out.append(Finding("pe", f"Imports suggest {behaviour}", sev, ", ".join(hit),
                            group=INJECTION if behaviour == "process injection" else ""))
+
+    # Office add-ins: a DLL that Excel loads and calls when the file is opened, so mailing one is a
+    # way to run code with one double-click (and, before 2023, past the macro warnings).
+    exported = set()
+    if pe.FILE_HEADER.Characteristics & 0x2000:
+        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []:
+            if sym.name:
+                exported.add(sym.name.decode("latin-1", "replace"))
+    if exported & {"xlAutoOpen", "xlAutoClose", "xlAddInManagerInfo", "xlAddInManagerInfo12"}:
+        out.append(Finding("pe", "Excel add-in (XLL): Excel runs its code when the file is opened", 3,
+                           "exports " + ", ".join(sorted(e for e in exported if e.startswith("xl"))[:6])))
 
     # Timestamp sanity
     ts = pe.FILE_HEADER.TimeDateStamp
