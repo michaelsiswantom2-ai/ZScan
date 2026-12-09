@@ -455,6 +455,17 @@ def _pe_findings(data: bytes) -> list[Finding]:
         out.append(Finding("pe", f"Imports suggest {behaviour}", sev, ", ".join(hit),
                            group=INJECTION if behaviour == "process injection" else ""))
 
+    # Office add-ins: a DLL that Excel loads and calls when the file is opened, so mailing one is a
+    # way to run code with one double-click (and, before 2023, past the macro warnings).
+    exported = set()
+    if pe.FILE_HEADER.Characteristics & 0x2000:
+        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []:
+            if sym.name:
+                exported.add(sym.name.decode("latin-1", "replace"))
+    if exported & {"xlAutoOpen", "xlAutoClose", "xlAddInManagerInfo", "xlAddInManagerInfo12"}:
+        out.append(Finding("pe", "Excel add-in (XLL): Excel runs its code when the file is opened", 3,
+                           "exports " + ", ".join(sorted(e for e in exported if e.startswith("xl"))[:6])))
+
     # Timestamp sanity
     ts = pe.FILE_HEADER.TimeDateStamp
     if ts == 0 or ts > 0x7FFFFFFF:
