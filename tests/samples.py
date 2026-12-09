@@ -16,7 +16,7 @@ EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$"
 
 
 def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, overlay=b"",
-             certificate=None, subsystem=2):
+             certificate=None, subsystem=2, exports=None, dll=False):
     """Build a tiny, non-runnable PE32 image for parser tests.
 
     sections:    list of (name: bytes, data: bytes, characteristics: int)
@@ -25,6 +25,8 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     certificate: bytes for a certificate table (where an Authenticode signature lives) at the
                  very end; only its place in the file is real, not the signature
     subsystem:   2 for a Windows program, 1 (native) for a driver
+    exports:     ["FunctionName", ...], added as an .edata section, all pointing at entry_rva
+    dll:         mark the image as a DLL
     """
     file_align, sect_align = 0x200, 0x1000
     import_dir = (0, 0)
@@ -33,6 +35,12 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         idata = _idata(imports, idata_va)
         sections = list(sections) + [(b".idata", idata, 0xC0000040)]
         import_dir = (idata_va, len(idata))
+    export_dir = (0, 0)
+    if exports:
+        edata_va = sect_align * (len(sections) + 1)
+        edata = _edata(exports, edata_va, entry_rva)
+        sections = list(sections) + [(b".edata", edata, 0x40000040)]
+        export_dir = (edata_va, len(edata))
     n = len(sections)
     headers_size = 0x40 + 4 + 20 + 224 + 40 * n
     headers_size = (headers_size + file_align - 1) // file_align * file_align
@@ -41,7 +49,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
 
-    file_hdr = struct.pack("<HHIIIHH", 0x14C, n, timestamp, 0, 0, 224, 0x0102)
+    file_hdr = struct.pack("<HHIIIHH", 0x14C, n, timestamp, 0, 0, 224, 0x0102 | (0x2000 if dll else 0))
 
     sect_hdrs, raw = b"", b""
     va, ptr = sect_align, headers_size
@@ -60,6 +68,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
                       size_of_image, headers_size, 0, subsystem, 0,
                       0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     dirs = bytearray(16 * 8)
+    struct.pack_into("<II", dirs, 0, *export_dir)     # data directory 0: the export table
     struct.pack_into("<II", dirs, 8, *import_dir)     # data directory 1: the import table
     opt += bytes(dirs)
 
@@ -72,6 +81,22 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         image += entry + b"\x00" * (-len(entry) % 8)
         struct.pack_into("<II", image, 0x40 + 4 + 20 + 96 + 4 * 8, offset, len(image) - offset)
     return bytes(image)
+
+
+def _edata(names: list, va: int, target: int) -> bytes:
+    """An export directory at RVA `va`: every name exported, all pointing at `target`."""
+    names = sorted(names)
+    n = len(names)
+    funcs_at, names_at, ords_at = 40, 40 + 4 * n, 40 + 8 * n
+    strings_at = ords_at + 2 * n
+    strings, name_rvas = bytearray(b"addin.dll\0"), []
+    for nm in names:
+        name_rvas.append(va + strings_at + len(strings))
+        strings += nm.encode() + b"\0"
+    head = struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, va + strings_at, 1, n, n,
+                       va + funcs_at, va + names_at, va + ords_at)
+    return (head + struct.pack(f"<{n}I", *([target] * n)) + struct.pack(f"<{n}I", *name_rvas)
+            + struct.pack(f"<{n}H", *range(n)) + bytes(strings))
 
 
 def _idata(imports: dict, va: int) -> bytes:
@@ -299,7 +324,7 @@ def ovba_compress(data: bytes) -> bytes:
     return bytes(out)
 
 
-def build_cfb(tree: dict) -> bytes:
+def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
     """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages).
     Streams must be 4096 bytes or more, so no mini stream is needed."""
     SECT, END, FREE, FATSECT, NONE = 512, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
@@ -341,7 +366,7 @@ def build_cfb(tree: dict) -> bytes:
         start = starts.get(i, END if typ != 2 else 0)
         size = len(data) if data else 0
         dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
-        dirs += b"\0" * 16 + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
+        dirs += (root_clsid if i == 0 else b"\0" * 16) + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
     dirs += b"\0" * (-len(dirs) % SECT)
     dir_start = len(sectors)
     nd = len(dirs) // SECT
@@ -458,3 +483,224 @@ def build_iso(files: dict, udf: bool = False) -> bytes:
     iso.write_fp(out)
     iso.close()
     return out.getvalue()
+
+
+def build_onenote(files) -> bytes:
+    """A OneNote section file reduced to what matters here: its header GUID and FileDataStoreObjects
+    ([MS-ONESTORE] 2.6.13) holding `files`, padded to 8 bytes as OneNote does."""
+    import uuid
+    magic = uuid.UUID("7B5C52E4-D88C-4DA7-AEB1-5378D02996D3").bytes_le
+    start = uuid.UUID("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC").bytes_le
+    end = uuid.UUID("71FBA722-0F79-4A0B-BB13-899256426B24").bytes_le
+    out = magic + b"\0" * 1008
+    for data in files:
+        out += start + struct.pack("<QIQ", len(data), 0, 0) + data + b"\0" * (-len(data) % 8) + end
+    return out + b"\0" * 64
+
+
+def _nsis_str(s: str, wide: bool) -> bytes:
+    """An NSIS 3 string: $INSTDIR, $OUTDIR and $TEMP become variable codes, as makensis writes them."""
+    import re as _re
+    out = b""
+    for part in _re.split(r"(\$INSTDIR|\$OUTDIR|\$TEMP)", s):
+        if part in ("$INSTDIR", "$OUTDIR", "$TEMP"):
+            n = {"$INSTDIR": 21, "$OUTDIR": 22, "$TEMP": 25}[part]
+            lo, hi = (n & 0x7F) | 0x80, (n >> 7) | 0x80
+            out += struct.pack("<HBB", 3, lo, hi) if wide else bytes([3, lo, hi])
+        elif part:
+            out += part.encode("utf-16-le" if wide else "latin-1")
+    return out + (b"\0\0" if wide else b"\0")
+
+
+def build_nsis(files, method="zlib", solid=False, wide=False, extra_blocks=()) -> bytes:
+    """An NSIS installer's data block (first header onwards), as makensis lays it out, holding
+    the given {outdir: {name: data}} files plus unnamed `extra_blocks`. Put it after a program."""
+    import lzma as _lzma
+    strings = [b"\0\0" if wide else b"\0"]
+    pos = len(strings[0])
+
+    def add(s):
+        nonlocal pos
+        enc = _nsis_str(s, wide)
+        at = pos // 2 if wide else pos
+        strings.append(enc)
+        pos += len(enc)
+        return at
+    blocks, entries = [], []
+    off = 0
+    for outdir, members in files.items():
+        entries.append((11, add(outdir), 1, 0, 0, 0, 0))
+        for name, data in members.items():
+            entries.append((20, 0, add(name), off, 0, 0, 0))
+            blocks.append(data)
+            off += 4 + len(data)        # solid offsets; non-solid ones are set below
+    blocks += list(extra_blocks)
+    table = b"".join(strings)
+    ent = b"".join(struct.pack("<7i", *e) for e in entries)
+    hdr_fixed = 4 + 8 * 8
+    sections = [(0, 0), (0, 0), (hdr_fixed, len(entries)), (hdr_fixed + len(ent), 0)] + [(0, 0)] * 4
+    header = struct.pack("<I", 0) + b"".join(struct.pack("<II", *s) for s in sections) + ent + table
+
+    def pack(raw):
+        if method == "lzma":
+            dict_size = 1 << 16
+            body = _lzma.compress(raw, format=_lzma.FORMAT_RAW, filters=[
+                {"id": _lzma.FILTER_LZMA1, "dict_size": dict_size, "lc": 3, "lp": 0, "pb": 2}])
+            return b"\x5d" + struct.pack("<I", dict_size) + body
+        c = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return c.compress(raw) + c.flush()
+    if solid:
+        stream = struct.pack("<I", len(header)) + header
+        stream += b"".join(struct.pack("<I", len(b)) + b for b in blocks)
+        body = pack(stream)
+    else:
+        body = b""
+        offsets = []
+        rest = b""
+        for b in blocks:
+            offsets.append(len(rest))
+            c = pack(b)
+            rest += struct.pack("<I", len(c) | 0x80000000) + c
+        # the script's offsets point into the data that follows the header block
+        k = 0
+        new = []
+        for e in entries:
+            if e[0] == 20:
+                e = e[:3] + (offsets[k],) + e[4:]
+                k += 1
+            new.append(e)
+        ent = b"".join(struct.pack("<7i", *e) for e in new)
+        header = struct.pack("<I", 0) + b"".join(struct.pack("<II", *s) for s in sections) + ent + table
+        h = pack(header)
+        body = struct.pack("<I", len(h) | 0x80000000) + h + rest
+    first = struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + struct.pack("<II", len(header), 28 + len(body))
+    return first + body
+
+
+def build_cab(files: dict) -> bytes:
+    """A Microsoft cabinet with one uncompressed folder holding the files ({name: data})."""
+    names = list(files)
+    data = b"".join(files.values())
+    entries, off = b"", 0
+    for n in names:
+        entries += struct.pack("<IIHHHH", len(files[n]), off, 0, 0x5A21, 0, 0x20) + n.encode() + b"\0"
+        off += len(files[n])
+    head_size, folder_size = 36, 8
+    files_at = head_size + folder_size
+    data_at = files_at + len(entries)
+    block = struct.pack("<IHH", 0, len(data), len(data)) + data       # one CFDATA block (<32 KiB)
+    total = data_at + len(block)
+    header = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, files_at, 0, 3, 1, 1, len(names), 0, 0, 0)
+    folder = struct.pack("<IHH", data_at, 1, 0)                         # stored, no compression
+    return header + folder + entries + block
+
+
+_MSI_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+MSI_CLSID = bytes.fromhex("8410 0c00 0000 0000 c000 0000 0000 0046".replace(" ", ""))
+
+
+def msi_stream_name(name: str, table: bool = False) -> str:
+    """A stream name in the MSI encoding: two name characters per UTF-16 code unit."""
+    out = [chr(0x4840)] if table else []
+    i = 0
+    while i < len(name):
+        a = _MSI_ALPHABET.index(name[i])
+        if i + 1 < len(name):
+            out.append(chr(0x3800 + a + (_MSI_ALPHABET.index(name[i + 1]) << 6)))
+            i += 2
+        else:
+            out.append(chr(0x4800 + a))
+            i += 1
+    return "".join(out)
+
+
+def build_msi(streams: dict, tables: dict | None = None) -> bytes:
+    """An installer package: an OLE file with the MSI class id, given data streams and table
+    streams (names without the "!"). Streams are padded to the 4096 bytes build_cfb needs."""
+    tree = {msi_stream_name(n): d.ljust(4096, b"\0") for n, d in streams.items()}
+    tree.update({msi_stream_name(n, table=True): d.ljust(4096, b"\0") for n, d in (tables or {}).items()})
+    tree["\x05SummaryInformation"] = b"\xfe\xff".ljust(4096, b"\0")
+    return build_cfb(tree, root_clsid=MSI_CLSID)
+
+
+def build_msi_tables(actions, streams=None) -> bytes:
+    """An installer package whose CustomAction table holds `actions`: (name, type, source, target).
+    Tables are laid out column by column with 2-byte string references, padded with empty rows
+    to 4096 bytes (512 rows of 8 bytes), as build_cfb needs."""
+    strings, index = [], {}
+
+    def ref(s):
+        if not s:
+            return 0
+        if s not in index:
+            strings.append(s.encode())
+            index[s] = len(strings)
+        return index[s]
+
+    def table(rows, kinds):         # kinds: "s" string ref or "i" 2-byte integer
+        rows = rows + [None] * (512 - len(rows))
+        out = b""
+        for c, k in enumerate(kinds):
+            for r in rows:
+                v = 0 if r is None else (ref(r[c]) if k == "s" else (r[c] + 0x8000 if r[c] is not None else 0))
+                out += struct.pack("<H", v)
+        return out
+    S, I = 0x0D48, 0x1502
+    columns = [("CustomAction", 1, "Action", S), ("CustomAction", 2, "Type", I),
+               ("CustomAction", 3, "Source", S), ("CustomAction", 4, "Target", S)]
+    tables = {"_Columns": table(columns, "sisi"), "CustomAction": table(list(actions), "siss")}
+    pool = struct.pack("<I", 1252) + b"".join(struct.pack("<HH", len(s), 1) for s in strings)
+    tables.update({"_StringPool": pool, "_StringData": b"".join(strings)})
+    return build_msi(streams or {}, tables=tables)
+
+
+def biff_record(rtype: int, body: bytes) -> bytes:
+    return struct.pack("<HH", rtype, len(body)) + body
+
+
+def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
+    """An .xls (OLE + BIFF8 Workbook stream) with BoundSheet8 records for [(name, state, kind)]
+    (state 0 visible, 1 hidden, 2 very hidden; kind 0 worksheet, 1 macro sheet), an optional
+    built-in Auto_Open name, and `formulas` as an opaque record (string constants in formulas)."""
+    wb = biff_record(0x0809, struct.pack("<HHHHII", 0x600, 5, 0, 0, 0, 0))     # BOF, workbook globals
+    for name, state, kind in sheets:
+        wb += biff_record(0x0085, struct.pack("<IBBBB", 0, state, kind, len(name), 0) + name.encode("latin-1"))
+    if auto_open:
+        wb += biff_record(0x0018, struct.pack("<HBBHHHBBBB", 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0) + b"\x00\x01")
+    if formulas:
+        wb += biff_record(0x0006, formulas)                                     # Formula record
+    wb += biff_record(0x000A, b"")                                              # EOF
+    return build_cfb({"Workbook": wb.ljust(4096, b"\0")})
+
+
+def _encint(n: int) -> bytes:
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append(0x80 | (n & 0x7F))
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def build_chm(files: dict, chunk_size: int = 4096) -> bytes:
+    """A CHM file (ITSF v3) with one PMGL directory chunk. files: {"/name": (section, data)};
+    section 0 data is stored, section 1 entries only point at a (fake) compressed section."""
+    entries, content, offsets = b"", b"", {}
+    for name, (section, data) in files.items():
+        off = len(content) if section == 0 else 0
+        if section == 0:
+            content += data
+        raw = name.encode()
+        entries += _encint(len(raw)) + raw + _encint(section) + _encint(off) + _encint(len(data))
+    assert 0x14 + len(entries) <= chunk_size
+    pmgl = b"PMGL" + struct.pack("<IIii", chunk_size - 0x14 - len(entries), 0, -1, -1) + entries
+    pmgl = pmgl.ljust(chunk_size, b"\0")
+    itsp = (b"ITSP" + struct.pack("<IIIIIIiiiiI", 1, 0x54, 10, chunk_size, 2, 1, -1, 0, 0, -1, 1)
+            + struct.pack("<I", 0x409) + b"\0" * 16 + struct.pack("<I", 0x54) + b"\0" * 12)
+    itsp = itsp.ljust(0x54, b"\0")
+    dir_off = 0x60 + 0x18                          # header, then the (unused) header section 0
+    dir_len = len(itsp) + len(pmgl)
+    content_off = dir_off + dir_len
+    head = (b"ITSF" + struct.pack("<IIIII", 3, 0x60, 1, 0, 0x409) + b"\0" * 32
+            + struct.pack("<QQQQQ", 0x60, 0x18, dir_off, dir_len, content_off))
+    return head + b"\0" * 0x18 + itsp + pmgl + content

@@ -139,3 +139,43 @@ def test_module_offsets_handles_project_version_quirk():
     body = (struct.pack("<HIIH", 0x0009, 4, 1, 2) + struct.pack("<HI", 0x001A, 2) + b"M1"
             + struct.pack("<HI", 0x0031, 4) + struct.pack("<I", 77) + struct.pack("<HI", 0x0010, 0))
     assert documents.module_offsets(body) == {"M1": 77}
+
+
+# ---------------------------------------------------------------- Excel 4.0 macros
+
+def test_xls_very_hidden_auto_open_xlm(scanner, tmp_path):
+    from samples import build_xls
+    xls = build_xls([("Sheet1", 0, 0), ("Macro1", 2, 1)], auto_open=True,
+                    formulas=b"\x17\x12\x00URLDownloadToFileA(")
+    rep = scan(scanner, tmp_path, "invoice.xls", xls)
+    t = titles(rep)
+    assert "Workbook contains Excel 4.0 (XLM) macro sheets" in t
+    assert "Excel 4.0 macro sheet is hidden" in t
+    assert "Excel 4.0 macros run when the workbook opens (Auto_Open)" in t
+    assert rep.verdict != "clean"
+
+
+def test_xls_without_macro_sheets_is_quiet(scanner, tmp_path):
+    from samples import build_xls
+    rep = scan(scanner, tmp_path, "budget.xls", build_xls([("Sheet1", 0, 0), ("Old", 1, 0)]))
+    assert not [f for f in rep.findings if f.source == "macro"] and rep.verdict == "clean"
+
+
+def test_xlsm_macro_sheet(scanner, tmp_path):
+    wb = (b'<workbook xmlns:r="r"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>'
+          b'<sheet name="Nothing" sheetId="2" state="veryHidden" r:id="rId2"/></sheets>'
+          b'<definedNames><definedName name="_xlnm.Auto_Open">Nothing!$A$1</definedName></definedNames></workbook>')
+    rels = (b'<Relationships><Relationship Id="rId1" Type="http://x/worksheet" Target="worksheets/sheet1.xml"/>'
+            b'<Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet" '
+            b'Target="macrosheets/sheet1.xml"/></Relationships>')
+    sheet = b'<xm:macrosheet><c><f>EXEC("cmd /c calc")</f></c><c><f>HALT()</f></c></xm:macrosheet>'
+    xlsm = build_ooxml({"xl/workbook.xml": wb, "xl/_rels/workbook.xml.rels": rels,
+                        "xl/worksheets/sheet1.xml": b"<worksheet/>", "xl/macrosheets/sheet1.xml": sheet})
+    rep = scan(scanner, tmp_path, "report.xlsm", xlsm)
+    found = {f.title: f.detail for f in rep.findings if f.source == "macro"}
+    assert found["Workbook contains Excel 4.0 (XLM) macro sheets"] == "Nothing (very hidden)"
+    assert found["Excel 4.0 macro sheet is hidden"].startswith("Nothing:")
+    assert "Excel 4.0 macros run when the workbook opens (Auto_Open)" in found
+    assert found["Excel 4.0 macros call programs, DLLs or downloads"] == "EXEC"
+    plain = build_ooxml({"xl/workbook.xml": b"<workbook/>", "xl/worksheets/sheet1.xml": b"<worksheet/>"})
+    assert not [f for f in scan(scanner, tmp_path, "plain.xlsx", plain).findings if f.source == "macro"]

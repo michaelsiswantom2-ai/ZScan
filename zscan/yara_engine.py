@@ -82,6 +82,17 @@ class YaraEngine:
         if community:
             self._load_community()
 
+    def community_age_days(self) -> int | None:
+        """Days since the community rules were downloaded, or None if unknown or not loaded."""
+        if self.community is None:
+            return None
+        stamp = self.community_info.get("downloaded", "")
+        try:
+            then = time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return None
+        return max(0, int((time.time() - then) // 86400))
+
     def _load_community(self) -> None:
         compiled = community_dir() / "yara-forge.yarc"
         if not compiled.exists():

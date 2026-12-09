@@ -262,7 +262,112 @@ def ooxml_findings(data: bytes) -> list:
                     low.startswith(("http:", "https:", "ftp:")) or low.startswith(BAD_SCHEMES[4:])):
                 out.append(Finding("document", f"Document fetches a remote {kind} when opened", 4,
                                    f"{target[:120]} (remote template injection, CVE-2017-0199 style)"))
+    return out + ooxml_xlm_findings(zf, names)
+
+
+# ---------------------------------------------------------------- Excel 4.0 (XLM) macros
+
+# Excel 4.0 macros live in "macro sheets", not in a VBA project, so VBA checks don't see them.
+# They came back as a malware favourite in 2020-2022 because many filters only looked for VBA:
+# a very hidden macro sheet whose Auto_Open cell runs EXEC or downloads with URLDownloadToFile.
+SHEET_STATES = {0: "visible", 1: "hidden", 2: "very hidden"}
+XLM_CALLS = re.compile(rb"\b(EXEC|CALL|REGISTER|URLDownloadToFile[AW]?|ShellExecute[AW]?|WinExec|"
+                       rb"FOPEN|FWRITE|FORMULA\.FILL|SET\.NAME)\s*\(", re.I)
+
+
+def _xlm_verdict(macro_sheets: list, auto_open: bool, calls: set) -> list:
+    """macro_sheets: [(name, state)]."""
+    if not macro_sheets:
+        return []
+    hidden = [n for n, st in macro_sheets if st != "visible"]
+    shown = ", ".join(f"{n} ({st})" for n, st in macro_sheets[:5])
+    out = [Finding("macro", "Workbook contains Excel 4.0 (XLM) macro sheets", 3, shown, group=MACRO)]
+    if hidden:
+        out.append(Finding("macro", "Excel 4.0 macro sheet is hidden", 4,
+                           f"{', '.join(hidden[:5])}: hidden macro sheets are a classic malware layout",
+                           group=MACRO))
+    if auto_open:
+        out.append(Finding("macro", "Excel 4.0 macros run when the workbook opens (Auto_Open)", 4,
+                           shown, group=MACRO))
+    if calls:
+        out.append(Finding("macro", "Excel 4.0 macros call programs, DLLs or downloads", 4,
+                           ", ".join(sorted(calls))[:120], group=MACRO))
     return out
+
+
+def biff_xlm_findings(workbook: bytes) -> list:
+    """XLM macro sheets in a BIFF8 Workbook stream (.xls)."""
+    sheets, auto_open, pos = [], False, 0
+    while pos + 4 <= len(workbook):
+        rtype, size = struct.unpack_from("<HH", workbook, pos)
+        body = workbook[pos + 4:pos + 4 + size]
+        pos += 4 + size
+        if rtype == 0x0085 and len(body) >= 8:         # BoundSheet8
+            state, kind = body[4] & 3, body[5]
+            cch, high = body[6], body[7] & 1
+            raw = body[8:8 + cch * (2 if high else 1)]
+            name = raw.decode("utf-16-le" if high else "latin-1", "replace")
+            if kind == 1:                              # 1: macro sheet (0 worksheet, 2 chart, 6 VBA module)
+                sheets.append((name, SHEET_STATES.get(state, "hidden")))
+        elif rtype == 0x0018 and len(body) >= 16:      # Lbl (defined name)
+            builtin = struct.unpack_from("<H", body, 0)[0] & 0x20
+            if builtin and body[15:16] == b"\x01":       # built-in name 1: Auto_Open
+                auto_open = True
+            elif not builtin and body[15:15 + 9].lower() == b"auto_open":
+                auto_open = True
+    calls = {m.group(1).decode().upper() for m in XLM_CALLS.finditer(workbook)}
+    return _xlm_verdict(sheets, auto_open, calls)
+
+
+def xls_xlm_findings(data: bytes) -> list:
+    if olefile is None:
+        return []
+    try:
+        with olefile.OleFileIO(io.BytesIO(data)) as ole:
+            for name in ("Workbook", "Book"):
+                if ole.exists(name):
+                    return biff_xlm_findings(ole.openstream(name).read())
+    except Exception:  # noqa: BLE001 - damaged OLE: the macro check notes it
+        pass
+    return []
+
+
+_SHEET = re.compile(rb"<(?:\w+:)?sheet\b[^>]*>", re.I)
+
+
+def ooxml_xlm_findings(zf: zipfile.ZipFile, names: list) -> list:
+    macro_parts = [n for n in names if n.lower().startswith(("xl/macrosheets/", "xl/intlmacrosheets/"))
+                   and n.lower().endswith(".xml")]
+    if not macro_parts:
+        return []
+    try:
+        workbook = zf.read("xl/workbook.xml") if "xl/workbook.xml" in names else b""
+        rels = zf.read("xl/_rels/workbook.xml.rels") if "xl/_rels/workbook.xml.rels" in names else b""
+    except Exception:  # noqa: BLE001
+        workbook = rels = b""
+    macro_ids = set()
+    for rel in _REL.findall(rels):
+        attrs = {k.lower(): v for k, v in _ATTR.findall(rel)}
+        if b"macrosheet" in attrs.get(b"type", b"").lower() or b"macrosheets/" in attrs.get(b"target", b"").lower():
+            macro_ids.add(attrs.get(b"id", b""))
+    sheets = []
+    for tag in _SHEET.findall(workbook):
+        attrs = {k.lower().split(b":")[-1]: v for k, v in _ATTR.findall(tag)}
+        if attrs.get(b"id") in macro_ids:
+            state = attrs.get(b"state", b"visible").decode("utf-8", "replace")
+            sheets.append((attrs.get(b"name", b"?").decode("utf-8", "replace"),
+                           {"veryhidden": "very hidden"}.get(state.lower(), state)))
+    if not sheets:
+        sheets = [(n.rsplit("/", 1)[-1], "visible") for n in macro_parts]
+    auto_open = bool(re.search(rb'name="_xlnm\.Auto_Open|name="Auto_Open', workbook, re.I))
+    calls = set()
+    for n in macro_parts[:20]:
+        if zf.getinfo(n).file_size <= 8 << 20:
+            try:
+                calls |= {m.group(1).decode().upper() for m in XLM_CALLS.finditer(zf.read(n))}
+            except Exception:  # noqa: BLE001
+                pass
+    return _xlm_verdict(sheets, auto_open, calls)
 
 
 # ---------------------------------------------------------------- RTF
