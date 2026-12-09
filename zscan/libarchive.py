@@ -23,6 +23,7 @@ FORMATS = {
     "rar": (["archive_read_support_format_rar"], ["archive_read_support_format_rar5"]),
     "7z": (["archive_read_support_format_7zip"], []),
     "iso": (["archive_read_support_format_iso9660"], []),
+    "cab": (["archive_read_support_format_cab"], []),
     # A bare compressed stream: the "raw" format hands out the decompressed bytes as one entry.
     "zstd": (["archive_read_support_format_raw", "archive_read_support_filter_zstd"], []),
 }
