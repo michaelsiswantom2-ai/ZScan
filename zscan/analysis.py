@@ -53,6 +53,7 @@ class FileReport:
     ml: dict | None = None                         # ML check result: {"model": ..., "score": ...}
     signature: dict | None = None                  # Windows signature check: {"status", "kind", "signer", "reason"}
     script_kind: str = ""                          # for unpacked text: "HTA", "batch file" ... if it is one
+    origin: dict | None = None                     # Windows Mark of the Web of a flagged file: zone, URLs
 
     def iter_tree(self):
         """This report, then every nested archive member, depth first."""
@@ -135,6 +136,9 @@ MAGIC = [
     (b"Rar!\x1a\x07", "rar"),
     (b"7z\xbc\xaf\x27\x1c", "7z"),
     (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"MSCF\0\0\0\0", "cab"),
+    (b"ITSF\x03\0\0\0", "chm"),
+    (b"ITSF\x02\0\0\0", "chm"),
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
 
@@ -450,6 +454,17 @@ def _pe_findings(data: bytes) -> list[Finding]:
             sev = 2
         out.append(Finding("pe", f"Imports suggest {behaviour}", sev, ", ".join(hit),
                            group=INJECTION if behaviour == "process injection" else ""))
+
+    # Office add-ins: a DLL that Excel loads and calls when the file is opened, so mailing one is a
+    # way to run code with one double-click (and, before 2023, past the macro warnings).
+    exported = set()
+    if pe.FILE_HEADER.Characteristics & 0x2000:
+        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []:
+            if sym.name:
+                exported.add(sym.name.decode("latin-1", "replace"))
+    if exported & {"xlAutoOpen", "xlAutoClose", "xlAddInManagerInfo", "xlAddInManagerInfo12"}:
+        out.append(Finding("pe", "Excel add-in (XLL): Excel runs its code when the file is opened", 3,
+                           "exports " + ", ".join(sorted(e for e in exported if e.startswith("xl"))[:6])))
 
     # Timestamp sanity
     ts = pe.FILE_HEADER.TimeDateStamp
