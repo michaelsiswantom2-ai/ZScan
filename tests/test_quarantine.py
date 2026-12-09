@@ -101,3 +101,23 @@ def test_json_report_lists_quarantine(tmp_path, capsys):
 def test_option_combinations(capsys):
     with pytest.raises(SystemExit):
         main(["--restore-to", "x"])
+
+
+def test_watch_quarantines_arrivals(tmp_path, monkeypatch, capsys):
+    from zscan import cli
+    watched = tmp_path / "Downloads"
+    watched.mkdir()
+    rounds = iter([lambda: (watched / "eicar.com").write_bytes(EICAR),
+                   lambda: (watched / "notes.txt").write_text("fine"), lambda: None, lambda: None])
+
+    def fake_sleep(_seconds):
+        step = next(rounds, None)
+        if step is None:
+            raise KeyboardInterrupt
+        step()
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+    assert main(["--no-community", "--watch", "--quarantine", "--json", str(watched)]) == 2
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[0]["quarantine"]["moved"] and "quarantine" not in lines[1]
+    assert not (watched / "eicar.com").exists() and (watched / "notes.txt").exists()
+    assert [n["original_path"] for n in quarantine.entries()] == [str(watched / "eicar.com")]

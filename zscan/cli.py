@@ -26,6 +26,9 @@ RESET = "\033[0m"
 PROGRESS_EVERY = 30.0       # seconds between --progress lines
 
 
+RULES_STALE_DAYS = 30     # YARA-Forge publishes new rules every week or so
+
+
 def render_text(rep, verbose: bool, color: bool) -> str:
     v = rep.verdict
     tag = f"{COLORS[v]}{v.upper():10}{RESET}" if color else f"{v.upper():10}"
@@ -43,6 +46,10 @@ def render_text(rep, verbose: bool, color: bool) -> str:
             signed = f" signature={sig['status']}" + (f" ({sig['signer']})" if sig.get("signer") else "")
         lines.append(f"    type={rep.file_type} size={rep.size} entropy={rep.entropy} "
                      f"sha256={rep.hashes.get('sha256', '')}{signed}")
+        if rep.origin:
+            o = rep.origin
+            lines.append("    from the " + o.get("zone", "internet") + (f": {o['downloaded_from']}" if o.get("downloaded_from") else "")
+                         + (f"  (page {o['page']})" if o.get("page") else ""))
         for f in rep.findings:
             if f.severity == 1 and not verbose:
                 continue
@@ -204,9 +211,6 @@ def main(argv=None) -> int:
         ap.error("--restore-to only makes sense together with --restore")
     if a.quarantine_list or a.restore or a.quarantine_delete:
         return _quarantine_command(a)
-    if a.quarantine and a.watch:
-        ap.error("--quarantine and --watch don't go together yet")
-
     code = 0
     if a.update:
         code = run_update(a.rule_pack)
@@ -239,6 +243,12 @@ def main(argv=None) -> int:
     if engine.community is None and not a.no_community and not a.json:
         print("note: community YARA rules not installed; run `zscan --update` to add them",
               file=sys.stderr)
+
+    age = engine.community_age_days()
+    if age is not None and age > RULES_STALE_DAYS and not a.json:
+        print(f"note: the community YARA rules are {age} days old; run `zscan --update` for the latest",
+              file=sys.stderr)
+    a.rules_age = age
 
     hash_list = None
     lists = a.hashlist + intel.default_hash_lists()
@@ -400,7 +410,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
-                       excluded=len(scanner.excluded), unchanged_not_read=unchanged)
+                       excluded=len(scanner.excluded), unchanged_not_read=unchanged,
+                       community_rules_age_days=getattr(a, "rules_age", None))
         extra = {"autoruns": [dict(where=e.where, command=e.command, program=e.program,
                                    findings=[asdict(f) for f in e.findings()]) for e in a.autorun_entries],
                  "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
@@ -511,7 +522,8 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                 yield p
 
     watcher = Watcher(folders, walk, scan_existing=a.scan_existing)
-    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s; press Ctrl-C to stop",
+    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s"
+          + ("; malicious files go to quarantine" if a.quarantine else "") + "; press Ctrl-C to stop",
           file=sys.stderr, flush=True)
     found = {"malicious": 0, "suspicious": 0}
     scanned = 0
@@ -522,9 +534,15 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                 scanned += 1
                 if rep.verdict in found:
                     found[rep.verdict] += 1
+                moved = None
+                if a.quarantine and rep.verdict == "malicious" and not rep.skipped and rep.hashes.get("sha256"):
+                    [moved] = _quarantine_files([(rep.path, rep.hashes["sha256"],
+                                                  [f for n in rep.iter_tree() for f in n.findings
+                                                   if f.severity >= 4 and not f.not_counted])]) or [None]
                 if a.json:
-                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")))
-                              + "\n")
+                    extra = {"quarantine": dict(moved=moved.moved, detail=moved.detail)} if moved else {}
+                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                              **extra)) + "\n")
                 else:
                     stamp = time.strftime("%H:%M:%S")
                     for node in rep.iter_tree():
@@ -533,6 +551,9 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                         if a.quiet and node.verdict in ("clean", "skipped") and not node.unscanned:
                             continue
                         print(f"[{stamp}] " + render_text(node, a.verbose, color), file=out)
+                    if moved:
+                        print(f"[{stamp}] quarantine: {'moved' if moved.moved else 'NOT moved'}: {rep.path}  "
+                              f"[{moved.detail}]", file=out)
                 out.flush()
             time.sleep(a.interval)
     except KeyboardInterrupt:
