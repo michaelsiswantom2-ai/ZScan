@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zscan"
-version = "0.9.1"
+version = "0.32.3"
 description = "Prototype static malware scanner: YARA rules plus file heuristics"
 requires-python = ">=3.10"
-dependencies = ["yara-python>=4.3", "pefile>=2023.2.7", "rarfile>=4.1"]
+dependencies = ["yara-python>=4.3", "pefile>=2023.2.7", "rarfile>=4.1", "olefile>=0.46"]
 
 [project.optional-dependencies]
-test = ["pytest", "py7zr>=0.20"]   # py7zr only builds 7-Zip samples
+test = ["pytest", "py7zr>=0.20", "pycdlib>=1.14"]   # py7zr and pycdlib only build samples
 ml = ["numpy>=1.26", "lightgbm>=4.0"]
 
 [project.scripts]

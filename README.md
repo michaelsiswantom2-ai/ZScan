@@ -11,8 +11,8 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip and RAR, inside self-extracting 7-Zip, RAR and zip programs, and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
-| Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers and Windows Installer packages (`.msi`), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
@@ -20,6 +20,9 @@ opened in memory, never extracted to disk.
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
+| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
+| OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
+| Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
 | Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
 
 Each finding has a severity (INFO, LOW, MED, HIGH, CRIT). Findings add up to a 0 to 100 score:
@@ -42,6 +45,7 @@ zscan --json dir > report.json
 zscan -j 0 --format html -o report.html ~/Downloads   # a page to open in a browser
 zscan -j 0 --format sarif -o zscan.sarif .           # for GitHub code scanning and other SARIF tools
 zscan --files-from flagged.txt   # scan the paths listed in a file, one per line
+zscan --watch ~/Downloads   # keep scanning new downloads as they arrive (Ctrl-C to stop)
 zscan -r my_rules/ dir      # use your own YARA rules instead of the bundled ones
 zscan --update              # fetch YARA-Forge rules + MalwareBazaar recent hashes
 zscan --intel suspicious.exe   # also look the hash up online
@@ -79,6 +83,93 @@ says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and 
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
 them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
+
+### Where a flagged file came from
+
+On Windows, browsers, mail programs and chat apps mark files they save from the internet with a
+hidden `Zone.Identifier` stream (the "Mark of the Web"). For every suspicious or malicious file,
+ZScan reads it and shows where the file came from, e.g.
+`from the internet: https://dl.example.net/invoice.zip  (page https://mail.example.com/)`, and JSON
+reports carry it as `origin`. That points at the site or mail to look at next. Nothing is changed,
+and clean files aren't looked up.
+
+### Quarantine (`--quarantine`)
+
+```
+zscan ~/Downloads --quarantine     # scan, then move every file found malicious into quarantine
+zscan --watch ~/Downloads --quarantine   # check new downloads as they arrive; move malicious ones
+zscan --quarantine-list            # what is in quarantine, from where, and why
+zscan --restore 3f2a9c1b77e0       # put one back exactly where it was (id, or its last 8+ characters)
+zscan --restore ID --restore-to ~/x.exe
+zscan --quarantine-delete ID       # remove it for good
+```
+
+Quarantined files go to `quarantine/` in ZScan's cache folder (`$ZSCAN_HOME`), XOR-scrambled so they
+can't be opened or run by accident and other scanners don't keep finding them, each with a JSON note
+of its original path, permissions, SHA-256 and the findings that got it moved. Only **malicious**
+files are moved, never suspicious ones, and never files in the operating system's own folders
+(Windows, Program Files; `/usr`, `/etc`, `/opt` and the like), where moving a wrongly flagged file
+could stop the computer from working: those are listed as "NOT moved" for you to decide. A file is
+moved only if it still has the content that was scanned, and the original is removed only after the
+scrambled copy is safely on disk. A restore checks the SHA-256 and never overwrites an existing file.
+An archive with a malicious member is moved as a whole.
+
+### What starts by itself (`--autoruns`)
+
+```bash
+zscan --autoruns -q          # list auto-start entries, flag risky ones, scan the files they start
+zscan --autoruns -v          # show every entry, not only the risky ones
+```
+
+Malware that wants to survive a restart has to register somewhere. zscan reads, without changing
+anything:
+
+- Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
+  both Startup folders, every scheduled task's command and arguments, and services and drivers set
+  to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
+  resolved, so the driver files themselves are scanned and their signatures checked). Also
+  start-up values that Windows sets itself and malware changes (Winlogon Shell and Userinit,
+  AppInit_DLLs, Command Processor AutoRun, the logon-script value), listed and MED only when they
+  differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
+  named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
+  which are scanned but not a warning by themselves.
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+  listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
+  can read every site and use cookies, web requests, scripting, the debugger or a native helper is
+  MED: that is how infostealers and ad injectors sideload themselves.
+- Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
+  autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
+  root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
+  when a device appears), `command="..."` options on SSH keys (run at each login with that key, for
+  you and root) and `/etc/ld.so.preload`.
+
+The program each entry starts (for a shell or script host, the script it runs) and the file that
+defines the entry are scanned like any other file. Entries whose command line has a first-stage
+shape (PowerShell with hidden or encoded commands, script hosts fetching URLs, programs in Temp or
+AppData, pipe-to-shell downloads) are listed under "Starts automatically" with their findings, and
+a non-empty `/etc/ld.so.preload` (a classic rootkit trick) is MED. A risky entry makes the exit code
+at least 1. JSON has an `autoruns` list. A
+service or driver started from a folder any user can write to (Temp, AppData, Users\Public,
+Downloads, loose files in ProgramData) is HIGH: those run as SYSTEM or in the kernel.
+
+### Watching a folder (`--watch`)
+
+```bash
+zscan --watch ~/Downloads                   # scan each new or changed file, until Ctrl-C
+zscan --watch --json -o watch.jsonl ~/Downloads "~/Mail attachments"   # one JSON object per file
+```
+
+zscan looks at the folders every `--interval` seconds (default 5) and scans a file once it has
+stopped changing for one round, so a download in progress is scanned when it is complete. Files
+already there are left alone unless you add `--scan-existing`. Each result is printed with the time;
+with `--json` each file is one line of JSON (JSON Lines) with a `scanned_at` time. Ctrl-C stops it
+and prints how many files were scanned and flagged; the exit code is then 2 if anything malicious
+turned up, 1 if only suspicious, 0 otherwise. It never deletes or moves anything.
+
+It polls rather than hooking into the operating system, so it needs nothing extra and also sees
+files arriving over network shares, but each round walks the whole watched folder: use it on
+folders where files land, not on a whole drive. It is not real-time protection: a file can be
+opened in the seconds before it is scanned.
 
 ### Reports (`--format`)
 
@@ -150,6 +241,22 @@ starting with `#` are ignored). On a whole drive zscan also:
   the cache folder is trusted: the downloaded rule files (`rules/yara-forge.yar`, `.yarc`, `.json`)
   and the report list. Every file skipped this way is listed, so none of it is hidden.
 - sums up cloud-only files by folder, so you can see which sync folder they belong to.
+- with `--skip-unchanged`, doesn't read files again that scanned clean last time and have not
+  changed since. On this project's test box a repeat scan of `/usr` and `/opt` (149,000 files)
+  went from 225 s to 21 s. zscan keeps, in `seen.sqlite` in its cache folder, each clean file's
+  size, modification time, file id and, on Linux and macOS, its change time (ctime, which no
+  program can set back). Anything flagged, unreadable or not fully scanned is read every time, and
+  everything is read again when the rules, hash lists, zscan version or scan options change, or
+  after 30 days. It is off with `--intel`, since online answers can change for any file. On Windows
+  Python cannot see the change time, so a program that rewrites a file keeping its size and then
+  puts its modification time back would go unnoticed until the 30 days are up: run a scan without
+  the option now and then.
+- leaves out what you ask it to with `--exclude PATTERN` (repeatable). A pattern without a slash
+  matches a file or folder name anywhere (`--exclude node_modules --exclude "*.iso"`); one with a
+  slash matches the whole path, so start it with `*` to match anywhere (`--exclude "*/build/*"`,
+  `--exclude "C:\Games\*"`). Folders that match are not entered at all. Everything left out is
+  counted in the summary and listed under "Left out by --exclude" (`excluded` in JSON), because
+  malware likes to hide in exactly the folders people exclude.
 - on Linux, leaves out the kernel's own file systems (`/proc`, `/sys`, `/dev`, cgroups and the
   like), so `zscan /` works: they hold no stored files, and some never stop (`/proc/kmsg` waits for
   the next kernel message, which used to stall a scan of `/` for good). They are listed under
@@ -226,7 +333,88 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
   compressed bundle no longer counts as "very high file entropy" for the program, since its files
   are checked one by one; the same goes for self-extracting archives.
-- **Installers ZScan can't unpack yet**, NSIS and Inno Setup, are reported as not fully scanned, and
+- **Compiled HTML Help (`.chm`)**: help files open in a viewer that runs their scripts and ActiveX
+  with full rights, an old mail-delivery trick that is still used. ZScan reads the CHM directory and
+  scans the files stored uncompressed; files in the LZX-compressed section are listed by name only,
+  so the help file is reported as not fully scanned. A help file that carries programs or scripts
+  (`.exe`, `.dll`, `.ps1`, `.vbs`, `.js`, `.hta`, `.bat`, `.lnk` ...) is HIGH.
+- **Shell files that reach another computer** (`.url`, `.scf`, `desktop.ini`, `.library-ms`,
+  `.searchConnector-ms`): small text files Explorer acts on by itself, mailed because they carry no
+  program. An Internet shortcut whose URL is a file on another computer (`file://server/share/x.exe`,
+  the SmartScreen bypass CVE-2024-21412) or a handler scheme such as `search-ms:` is HIGH, and so is a
+  library or search connector that shows a remote share or WebDAV folder. An icon path on another
+  computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
+  shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
+  `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
+  ClickOnce shortcut (`.appref-ms`) or deployment manifest (`.application`), which downloads an
+  app from a web server and starts it (the detail says when the manifest is not signed). Web
+  links and paths on this computer are left alone.
+- **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
+  tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
+  that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /
+  `vbscript:` link is HIGH; a taskpad task that starts PowerShell, cmd or another interpreter is MED,
+  and HIGH with a risky command line. Other console files are noted as INFO.
+- **Code packages that run something when installed** (npm `package.json`, Python `setup.py` and
+  `.pth` start-up files): malicious packages carry a line, not a program. An npm
+  preinstall/install/postinstall script that downloads and runs code (`curl ... | sh`,
+  `iwr ... | iex`, `powershell -enc`, `base64 -d | sh`) is HIGH; one that only downloads, or runs
+  inline `node -e` code that evals or starts processes, is MED. A setup.py or .pth file that
+  `exec`s decoded data (base64, zlib, marshal, hex), or downloads and then runs something, is HIGH;
+  a .pth start-up line that starts processes or connects out is MED. Checked on every
+  package.json, setup.py and .pth file on a development machine (1,059 files): none flagged.
+- **Registry files (`.reg`)**: one double-click (and one prompt) writes every value in them.
+  ZScan parses them as text (REGEDIT4 or 5.00, ANSI or UTF-16, `hex(2):` values decoded) and
+  reports auto-start values (Run keys, Winlogon Shell/Userinit, Image File Execution Options
+  Debugger, AppInit_DLLs, Command Processor AutoRun, Active Setup, service ImagePath, the
+  ms-settings open command used to bypass UAC) as MED, HIGH when the command has a first-stage
+  shape; turning Windows Defender off is HIGH; Defender exclusions and turning UAC off are MED. In
+  a large export (a hive backup, over 100 keys) ordinary auto-start entries are only INFO.
+- **Script components and AutoRun** (`.sct`, `.wsc`, `autorun.inf`): `regsvr32 /i:URL scrobj.dll`
+  runs a scriptlet's registration script through a signed Windows program ("Squiblydoo"). A
+  scriptlet is LOW and its script blocks are scanned as members (`update.sct!script-1.js`); one
+  whose script starts programs or downloads (WScript.Shell Run, XMLHTTP, ADODB.Stream, PowerShell)
+  is HIGH. An `autorun.inf` that offers a program in AutoPlay (discs and disk images) is LOW, and
+  HIGH when it starts a script or an interpreter with a risky command line.
+- **Excel add-ins and WMI subscriptions** (`.xll`, `.mof`): an XLL is a DLL that Excel loads and
+  calls (`xlAutoOpen`) when the file is opened, so a mailed one runs code with one double-click; a
+  DLL exporting Excel's add-in entry points is MED. A MOF file that binds a WMI event filter to a
+  command-line or script consumer sets up a permanent subscription that runs as SYSTEM whenever
+  the event fires, a favourite of fileless malware: HIGH, or MED when the binding is not in the
+  same file. A script consumer's script is scanned as a member (`x.mof!wmi-consumer-1.vbs`).
+- **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
+  a long base64 string and save it from inside the browser, so mail filters and proxies only ever
+  see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
+  pieces) in pages with script, and any that turns out to be a program, archive, disk image, Office,
+  OneNote, shortcut or PDF file is scanned as a member (`invoice.html!smuggled-1.zip!Invoice.pdf.com`).
+  A page that both carries one and saves it (`createObjectURL`, `a.download`, `msSaveOrOpenBlob`)
+  is HIGH; one that only carries it is LOW. Images, fonts and other web assets are left alone.
+- **Obfuscated scripts**: JavaScript, VBScript and PowerShell droppers hide their text. Heavy use of
+  one trick is MED: 20 or more `_0x1a2b`-style names (javascript-obfuscator), `fromCharCode` used
+  throughout a small script that also evals, 50+ `Chr()` calls, 30+ PowerShell `[char]` casts,
+  keywords broken up with backticks (``I`E`X``), or strings reassembled from `"{2}{0}{1}" -f` pieces.
+  A script counts as obfuscated once, however many tricks it uses. Big minified libraries
+  (TypeScript, pdf.js) stay quiet.
+- **Phishing pages sent as attachments**: an `.html`/`.svg` file that asks for a password and sends
+  it to another site (a form posting to a full `https://` address, or `fetch`/`XMLHttpRequest`/
+  `$.post` to one) is MED; sending it to Telegram's bot API, a Discord webhook or a form-collector
+  service is HIGH. The detail names the brand the page imitates when it says so (Microsoft,
+  DocuSign, DHL ...). Saved copies of real sign-in pages post to their own relative address and stay quiet.
+- **Windows Installer packages** (`.msi`, `.msp`, `.mst`): every stream that isn't a database table
+  is scanned: the cabinets with the files to install (unpacked, `setup.msi!product.cab!app.exe`) and
+  the Binary and Icon streams, where custom actions keep the DLLs, programs and VBScript or JScript
+  they run during installation. Stream names are decoded from MSI's compact encoding. The
+  CustomAction table is read too: inline JScript and VBScript actions are scanned as scripts
+  (`setup.msi!CustomAction/Name.vbs`, plus a LOW note), and an action that starts PowerShell, cmd,
+  mshta and the like with a risky command line (download, hidden window, encoded command) is HIGH.
+  Other tables aren't interpreted, but their text gets the usual string checks.
+- **NSIS installers** (Nullsoft, behind many free tools' `setup.exe`): ZScan reads the installer's
+  data block in memory (zlib or LZMA, solid or not, ANSI or Unicode), takes each file's name and
+  destination from the install script (`setup.exe!$INSTDIR\bin\tool.dll`) and scans every file it
+  carries, plus the blocks no instruction names (uninstaller, icons). Nothing is run and the script
+  is not otherwise interpreted. An installer that puts files in the Startup folder (`$SMSTARTUP`) is
+  MED: installers make Start-menu shortcuts, not start-up entries. NSIS's own bzip2 variant is not
+  read; those installers are listed as not fully scanned.
+- **Installers ZScan can't unpack yet**, such as Inno Setup, are reported as not fully scanned, and
   so is any other appended data of 1 MiB or more that is densely packed (compressed or encrypted),
   since what a program unpacks from it was not checked.
 
@@ -379,8 +567,8 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
-  be opened. NSIS and Inno Setup installers, and other installers that pack their files, are not
-  unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
+  be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
+  that pack their files, are not unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
   its accuracy through zscan is not yet measured, see "ML check".
 - Heuristics are tuned on one Linux machine and one Windows PC. Expect some noise on other kinds of
