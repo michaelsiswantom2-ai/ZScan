@@ -133,6 +133,9 @@ def _ini_findings(text: str) -> list:
             h = remote_host(value)
             if h:
                 out.append(_hash_leak("Folder settings file (desktop.ini)", key, value, h))
+    autorun = sections.get("autorun")
+    if autorun is not None:
+        out += _autorun_findings(autorun)
     if "theme" in sections:
         for section, items in sections.items():
             for key, value in items.items():
@@ -144,6 +147,27 @@ def _ini_findings(text: str) -> list:
                                        group=GROUP + "-icon"))
                     return out
     return out
+
+
+_AUTORUN_SCRIPT = re.compile(r"\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|lnk|scr|pif|com)\b", re.I)
+
+
+def _autorun_findings(autorun: dict) -> list:
+    """autorun.inf on a disc or disk image: what AutoPlay offers to start when it is opened."""
+    from .lnk import RISKY_ARGS, _INTERP
+    for key in ("open", "shellexecute", "shell\\open\\command", "shell\\explore\\command"):
+        cmd = autorun.get(key, "").strip()
+        if not cmd:
+            continue
+        first = cmd.strip('"').split('"')[0].split(" ")[0]
+        interp = _INTERP.search(first)
+        if (interp and RISKY_ARGS.search(cmd)) or _AUTORUN_SCRIPT.search(first):
+            return [Finding("shellfile", "AutoRun file starts a script or interpreter when the disc is opened", 4,
+                            f"{key}={cmd[:200]}", group=GROUP)]
+        return [Finding("shellfile", "AutoRun file starts a program when the disc is opened", 2,
+                        f"{key}={cmd[:200]}: Windows offers it in AutoPlay for discs and disk images",
+                        group=GROUP)]
+    return []
 
 
 # ClickOnce application reference (.appref-ms): one line, URL of the deployment manifest then its identity.
@@ -158,6 +182,26 @@ def _appref_findings(text: str) -> list:
     host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
     return [Finding("shellfile", "ClickOnce shortcut installs and runs an app from a web server", 3,
                     f"{url[:200]} (server {host}): opening it downloads the app and starts it", group=GROUP)]
+
+
+# ClickOnce deployment manifest (.application): where Windows downloads the app from.
+_DEPLOY = re.compile(r"<deployment\b", re.I)
+_CODEBASE = re.compile(r"<(deploymentProvider|dependentAssembly)\b[^>]*\bcodebase\s*=\s*\"([^\"]+)\"", re.I)
+
+
+def _application_findings(text: str) -> list:
+    if not (_DEPLOY.search(text) and "urn:schemas-microsoft-com:asm" in text):
+        return []
+    for _tag, url in _CODEBASE.findall(text):
+        host = remote_host(url)
+        if not host and re.match(r"https?://", url, re.I):
+            host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
+        if host and host not in _LOCAL_HOSTS:
+            signed = "<Signature" in text or "<ds:Signature" in text
+            return [Finding("shellfile", "ClickOnce deployment manifest installs and runs an app from another server",
+                            3, f"{url[:200]} (server {host}){'' if signed else '; the manifest is not signed'}",
+                            group=GROUP)]
+    return []
 
 
 _XML_KIND = re.compile(r"<(libraryDescription|searchConnectorDescription)\b", re.I)
@@ -200,10 +244,13 @@ def findings(data: bytes) -> list:
     if not text:
         return []
     low = text[:4096].lower()
-    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low or "[theme]" in low:
+    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low or "[theme]" in low \
+            or "[autorun]" in low:
         return _ini_findings(text)
     if ".application#" in low:
         return _appref_findings(text)
     if "librarydescription" in low or "searchconnectordescription" in low:
         return _xml_findings(text)
+    if "<deployment" in text[:65536].lower():
+        return _application_findings(text[:1 << 20])
     return []
