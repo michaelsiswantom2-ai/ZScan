@@ -114,7 +114,7 @@ margin:.8rem 0;padding:.6rem .8rem} .path{font-family:ui-monospace,monospace;wor
 .error{background:#efe3f7;color:#5d2a7e} .clean{background:#e3f4e4;color:#1c6b26}
 .skipped{background:#eee;color:#555} .sev{font-family:ui-monospace,monospace;font-weight:600}
 .s5,.s4{color:#a40e0b} .s3{color:#7a5500} .s2,.s1{color:#666} .nc{color:#888}
-.gap{color:#5d2a7e} small{color:#666}
+.gap{color:#5d2a7e} small{color:#666} table[style]{width:calc(100% - 1.2rem)}
 @media (prefers-color-scheme:dark){body{background:#161618;color:#e8e8ea}td,th{border-color:#333}
 .file{border-color:#333}.meta,small{color:#999}}
 """
@@ -199,6 +199,9 @@ def to_html(reports: list, summary: dict, extra: dict, scanned: str, took: str) 
         _list_section("Folders that could not be opened", extra.get("unreadable_folders", [])),
         _list_section("Files that crashed a scan worker", extra.get("crashed_files", [])),
         _list_section("Skipped as zscan's own files", extra.get("own_files", [])),
+        _list_section("Left out by --exclude", extra.get("excluded", [])),
+        _list_section("Linux system folders left out (kernel views, no stored files)",
+                      extra.get("system_folders", [])),
         _list_section("Folders with cloud-only files (not downloaded, not scanned)",
                       [f"{k} ({v:,})" for k, v in extra.get("cloud_only_folders", {}).items()]),
         "</body></html>",
