@@ -1,4 +1,5 @@
-"""Windows shell files that reach out to another computer: .url, .scf, .library-ms, .searchConnector-ms.
+"""Windows shell files that reach out to another computer: .url, .scf, .library-ms, .searchConnector-ms,
+.theme and .appref-ms.
 
 These are small text files Explorer acts on by itself. Attackers mail them (often in a zip) because
 they carry no program at all:
@@ -12,6 +13,12 @@ they carry no program at all:
 - A library (.library-ms) or search connector (.searchConnector-ms) that points at a remote share
   or a WebDAV address shows the attacker's files as if they were a local folder; opening the
   file itself is also enough to leak the sign-in hash (CVE-2025-24054).
+
+- A Windows theme (.theme, also inside a .themepack cabinet) whose wallpaper, visual style or
+  other path is on another computer leaks the sign-in hash when opened or merely previewed
+  (CVE-2024-21320, CVE-2024-38030).
+- A ClickOnce shortcut (.appref-ms) downloads an app from a web server and starts it, which
+  some malware uses as a one-click installer.
 
 Only the file's text is read. A remote location is a UNC path (`\\\\server\\share`) or a WebDAV
 address on any server but this computer. File links to this computer and web links are left alone.
@@ -126,7 +133,75 @@ def _ini_findings(text: str) -> list:
             h = remote_host(value)
             if h:
                 out.append(_hash_leak("Folder settings file (desktop.ini)", key, value, h))
+    autorun = sections.get("autorun")
+    if autorun is not None:
+        out += _autorun_findings(autorun)
+    if "theme" in sections:
+        for section, items in sections.items():
+            for key, value in items.items():
+                h = remote_host(value)
+                if h:
+                    out.append(Finding("shellfile", "Windows theme file loads a file from another computer", 3,
+                                       f"[{section}] {key}={value[:200]}: Windows connects to {h} when the theme "
+                                       "is opened or previewed and sends the sign-in hash (CVE-2024-21320)",
+                                       group=GROUP + "-icon"))
+                    return out
     return out
+
+
+_AUTORUN_SCRIPT = re.compile(r"\.(vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|lnk|scr|pif|com)\b", re.I)
+
+
+def _autorun_findings(autorun: dict) -> list:
+    """autorun.inf on a disc or disk image: what AutoPlay offers to start when it is opened."""
+    from .lnk import RISKY_ARGS, _INTERP
+    for key in ("open", "shellexecute", "shell\\open\\command", "shell\\explore\\command"):
+        cmd = autorun.get(key, "").strip()
+        if not cmd:
+            continue
+        first = cmd.strip('"').split('"')[0].split(" ")[0]
+        interp = _INTERP.search(first)
+        if (interp and RISKY_ARGS.search(cmd)) or _AUTORUN_SCRIPT.search(first):
+            return [Finding("shellfile", "AutoRun file starts a script or interpreter when the disc is opened", 4,
+                            f"{key}={cmd[:200]}", group=GROUP)]
+        return [Finding("shellfile", "AutoRun file starts a program when the disc is opened", 2,
+                        f"{key}={cmd[:200]}: Windows offers it in AutoPlay for discs and disk images",
+                        group=GROUP)]
+    return []
+
+
+# ClickOnce application reference (.appref-ms): one line, URL of the deployment manifest then its identity.
+_APPREF = re.compile(r"^\s*(https?://[^\s#]+?\.application)#[^,\n]+,\s*Culture=", re.I)
+
+
+def _appref_findings(text: str) -> list:
+    m = _APPREF.match(text)
+    if not m:
+        return []
+    url = m.group(1)
+    host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
+    return [Finding("shellfile", "ClickOnce shortcut installs and runs an app from a web server", 3,
+                    f"{url[:200]} (server {host}): opening it downloads the app and starts it", group=GROUP)]
+
+
+# ClickOnce deployment manifest (.application): where Windows downloads the app from.
+_DEPLOY = re.compile(r"<deployment\b", re.I)
+_CODEBASE = re.compile(r"<(deploymentProvider|dependentAssembly)\b[^>]*\bcodebase\s*=\s*\"([^\"]+)\"", re.I)
+
+
+def _application_findings(text: str) -> list:
+    if not (_DEPLOY.search(text) and "urn:schemas-microsoft-com:asm" in text):
+        return []
+    for _tag, url in _CODEBASE.findall(text):
+        host = remote_host(url)
+        if not host and re.match(r"https?://", url, re.I):
+            host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
+        if host and host not in _LOCAL_HOSTS:
+            signed = "<Signature" in text or "<ds:Signature" in text
+            return [Finding("shellfile", "ClickOnce deployment manifest installs and runs an app from another server",
+                            3, f"{url[:200]} (server {host}){'' if signed else '; the manifest is not signed'}",
+                            group=GROUP)]
+    return []
 
 
 _XML_KIND = re.compile(r"<(libraryDescription|searchConnectorDescription)\b", re.I)
@@ -163,14 +238,19 @@ def _xml_findings(text: str) -> list:
 
 def findings(data: bytes) -> list:
     head = data[:4096]
-    if not (b"[" in head or b"<" in head or head[:2] in (b"\xff\xfe", b"\xfe\xff")):
+    if not (b"[" in head or b"<" in head or head[:2] in (b"\xff\xfe", b"\xfe\xff") or b".application#" in head):
         return []
     text = decode(data)
     if not text:
         return []
     low = text[:4096].lower()
-    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low:
+    if "[internetshortcut]" in low or "[shell]" in low or "[.shellclassinfo]" in low or "[theme]" in low \
+            or "[autorun]" in low:
         return _ini_findings(text)
+    if ".application#" in low:
+        return _appref_findings(text)
     if "librarydescription" in low or "searchconnectordescription" in low:
         return _xml_findings(text)
+    if "<deployment" in text[:65536].lower():
+        return _application_findings(text[:1 << 20])
     return []
