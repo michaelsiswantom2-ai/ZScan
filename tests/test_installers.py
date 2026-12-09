@@ -10,7 +10,7 @@ from zscan.scanner import Scanner
 from zscan.signature import Signature
 from zscan.yara_engine import YaraEngine
 
-from samples import CODE_RX, DATA_RW, EICAR, build_pe, build_rar5, make_zip, packed_like_pe
+from samples import CODE_RX, DATA_RW, EICAR, build_nsis, build_pe, build_rar5, make_zip, packed_like_pe
 
 
 @pytest.fixture(scope="module")
@@ -86,7 +86,7 @@ def test_text_in_the_archive_is_not_counted_twice(engine, tmp_path):
 # ------------------------------------------------------------------ installers ZScan can't unpack
 
 @pytest.mark.parametrize("overlay, note", [
-    (b"\0\0\0\0\xef\xbe\xad\xdeNullsoftInst" + bytes(range(256)) * 64, "NSIS installer: the"),
+    (b"\0\0\0\0\xef\xbe\xad\xdeNullsoftInst" + bytes(range(256)) * 64, "NSIS installer: the first header"),
     (b"Inno Setup Setup Data (6.2.2)" + bytes(32) + bytes(range(256)) * 64, "Inno Setup installer: the"),
     (os.urandom(3 << 20), "of compressed or encrypted data after the program"),
 ])
@@ -159,3 +159,44 @@ def test_the_writable_start_up_section_of_old_drivers_does_not_count(engine, tmp
 def test_the_same_section_in_a_program_still_counts(engine, tmp_path):
     rep = scan(engine, tmp_path, driver(subsystem=2), name="app.exe")
     assert "Section 'INIT' is writable and executable" in titles(rep) and rep.verdict == "suspicious"
+
+
+# ------------------------------------------------------------------ NSIS installers
+
+NSIS_FILES = {"$INSTDIR": {"readme.txt": b"hello", "eicar.com": EICAR}, "$INSTDIR\\bin": {"tool.cmd": b"@echo hi"}}
+
+
+@pytest.mark.parametrize("method", ["zlib", "lzma"])
+@pytest.mark.parametrize("solid", [False, True])
+@pytest.mark.parametrize("wide", [False, True])
+def test_nsis_installer_files_are_scanned(engine, tmp_path, method, solid, wide):
+    inst = build_nsis(NSIS_FILES, method=method, solid=solid, wide=wide, extra_blocks=[b"icon bytes"])
+    rep = scan(engine, tmp_path, program(inst))
+    assert members(rep)[:3] == ["$INSTDIR\\readme.txt", "$INSTDIR\\eicar.com", "$INSTDIR\\bin\\tool.cmd"]
+    assert members(rep)[3].startswith("[installer data at ")
+    assert rep.verdict == "malicious" and "NSIS installer" in titles(rep)
+    assert not rep.unscanned
+
+
+def test_nsis_file_into_the_startup_folder(engine, tmp_path):
+    from zscan import nsis
+    assert nsis._special(nsis.SHELL, 0, 0x07, 0x80) == "$SMSTARTUP"
+    # The output folder is $SMSTARTUP: shell-folder code 2, then CSIDL 7, as makensis writes it.
+    inst = build_nsis({"\x02\x07\x80": {"run.vbs": b"MsgBox 1"}})
+    rep = scan(engine, tmp_path, program(inst))
+    assert members(rep) == ["$SMSTARTUP\\run.vbs"]
+    assert "Installer puts files in the Startup folder" in titles(rep)
+
+
+def test_damaged_nsis_data_is_noted(engine, tmp_path):
+    inst = build_nsis(NSIS_FILES)
+    rep = scan(engine, tmp_path, program(inst[:60] + b"\xff" * 200))
+    assert rep.partly_scanned and any("NSIS installer" in u for u in rep.unscanned), rep.unscanned
+
+
+def test_nsis_size_limits_hold(engine, tmp_path):
+    from zscan import nsis
+    from zscan.archives import Budget, Limits
+    data = program(build_nsis({"$INSTDIR": {"big.bin": b"\0" * 100000}}, method="lzma", solid=True))
+    out = list(nsis.members(data, nsis.find(data), Budget(Limits(max_member_bytes=50000))))
+    assert out[0].data is None and "larger than" in out[0].note
