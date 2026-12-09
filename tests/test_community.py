@@ -75,3 +75,28 @@ def test_forge_severity(score, sev):
 ])
 def test_noisy_kinds_of_community_rule_are_capped_at_med(rule, score, sev):
     assert yara_engine.forge_severity(score, rule) == sev
+
+
+def test_stale_community_rules_are_mentioned(tmp_path, monkeypatch, capsys):
+    import json as _json
+    import time as _time
+    from zscan import yara_engine
+    from zscan.cli import main
+    engine = yara_engine.YaraEngine(community=False)
+    assert engine.community_age_days() is None
+    engine.community = object()
+    engine.community_info = {"downloaded": _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(_time.time() - 45 * 86400))}
+    assert engine.community_age_days() == 45
+    engine.community_info = {"downloaded": "garbled"}
+    assert engine.community_age_days() is None
+
+    class Old(yara_engine.YaraEngine):
+        def community_age_days(self):
+            return 45
+    monkeypatch.setattr("zscan.cli.YaraEngine", Old)
+    f = tmp_path / "a.txt"
+    f.write_text("hello")
+    main([str(f)])
+    assert "community YARA rules are 45 days old" in capsys.readouterr().err
+    main([str(f), "--json"])
+    assert _json.loads(capsys.readouterr().out)["summary"]["community_rules_age_days"] == 45

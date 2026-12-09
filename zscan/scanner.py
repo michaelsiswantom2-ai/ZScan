@@ -1,16 +1,21 @@
 """Ties the analysers together for one file or a directory tree."""
 from __future__ import annotations
 
+import fnmatch
 import multiprocessing
 import os
+import re
+import stat
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis
+from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
+               regfile, scriptlet, shellfiles, signature, smuggling, wmi)
+from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
-from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members
+from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
 from .config import cache_dir
 from .elf import elf_findings
 from .ml.model import MODEL_LABELS, MlScorer
@@ -21,7 +26,7 @@ BINARY_TYPES = {"pe", "dos", "elf", "macho", "macho-fat"}
 # File types worth spending a slow VirusTotal lookup on even when they look clean.
 VT_TYPES = BINARY_TYPES | {"script", "ole", "pdf"} | ARCHIVE_TYPES | set(UNSUPPORTED_ARCHIVES)
 ARCHIVE_SEP = "!"   # shown as outer.zip!inner/file.exe
-CONTAINER_TYPES = {"zip", "gzip", "bzip2", "xz", "tar"}   # members get their own scan once unpacked
+CONTAINER_TYPES = ARCHIVE_TYPES     # members get their own scan once unpacked
 
 # Windows marks files whose contents live elsewhere, such as OneDrive "online-only" files.
 # Reading one makes Windows download it, so a whole-drive scan could pull an entire cloud
@@ -56,6 +61,53 @@ def is_junction(path: str) -> bool:
         return getattr(os.lstat(path), "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
     except OSError:
         return False
+
+
+# Linux file systems that hold no stored files, only views of the kernel. Reading them can block
+# forever (/proc/kmsg waits for the next kernel message) or return endless data, so a scan of "/"
+# does not go into them.
+PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "debugfs", "tracefs",
+             "securityfs", "pstore", "bpf", "configfs", "fusectl", "mqueue", "hugetlbfs",
+             "binfmt_misc", "autofs", "efivarfs", "selinuxfs", "rpc_pipefs", "nsfs"}
+SYSTEM_FOLDER = "system folder with no stored files"
+
+
+def pseudo_mounts(mounts: str = "/proc/self/mounts") -> set:
+    """Mount points of Linux pseudo file systems (/proc, /sys, /dev ...). Empty elsewhere."""
+    found = set()
+    try:
+        with open(mounts, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] in PSEUDO_FS:
+                    # /proc/self/mounts writes spaces and tabs in paths as octal escapes.
+                    found.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1]))
+    except OSError:
+        pass
+    return found
+
+
+def read_regular_file(path: Path, limit: int) -> bytes:
+    """The file's bytes, refusing anything that is not a plain file. On Linux and macOS the file is
+    opened without waiting, so a device or a FIFO put in its place cannot stall the scan."""
+    if os.name == "nt":
+        return path.read_bytes()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(0, "not a regular file")
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise OSError(0, "grew past the size limit while being read")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def reports_registry() -> Path:
@@ -122,6 +174,41 @@ def own_file_hashes(engine: YaraEngine | None) -> frozenset:
     return frozenset(out)
 
 
+SCRIPT_LIKE = (".lnk", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta", ".bat", ".cmd", ".ps1", ".url", ".scr")
+PROGRAM_LIKE = (".exe", ".dll", ".msi", ".cpl", ".com", ".pif")
+SMALL_IMAGE = 50 << 20
+
+
+def disk_image_findings(rep: FileReport, size: int) -> list:
+    """Mailed and downloaded disk images were the usual way around Windows' "from the internet"
+    warning (files inside an ISO did not inherit it before the November 2022 update). A small
+    image holding a shortcut or script is that pattern; installers and OS images are big."""
+    names = [c.path.rsplit(ARCHIVE_SEP, 1)[-1].lower() for c in rep.children]
+    if size > SMALL_IMAGE or not names or len(names) > 20:
+        return []
+    scripts = [n for n in names if n.endswith(SCRIPT_LIKE)]
+    programs = [n for n in names if n.endswith(PROGRAM_LIKE)]
+    if scripts:
+        return [Finding("archive", "Small disk image carrying a shortcut or script", 3,
+                        ", ".join(scripts[:3]), heuristic=True)]
+    if programs:
+        return [Finding("archive", "Small disk image carrying a program", 2, ", ".join(programs[:3]),
+                        heuristic=True)]
+    return []
+
+
+def onenote_findings(rep: FileReport) -> list:
+    """Notebooks embed pictures and documents all the time; programs and scripts almost never."""
+    risky = []
+    for c in rep.children:
+        kind = c.file_type if c.file_type in ("pe", "dos", "lnk", "script") else c.script_kind
+        if kind:
+            risky.append(f"{c.path.rsplit(ARCHIVE_SEP, 1)[-1]} ({kind})")
+    if risky:
+        return [Finding("archive", "OneNote notebook embeds a program or script", 4, ", ".join(risky[:3]))]
+    return []
+
+
 class Scanner:
     """Two phases, so the slow part can run in worker processes:
 
@@ -133,7 +220,8 @@ class Scanner:
 
     def __init__(self, yara_engine: YaraEngine | None = None, max_bytes: int = MAX_BYTES_DEFAULT,
                  unpack: bool = True, limits: Limits | None = None,
-                 hash_list=None, online=None, ml: MlScorer | None = None, own_hashes=None):
+                 hash_list=None, online=None, ml: MlScorer | None = None, own_hashes=None,
+                 signatures: bool = True):
         self.yara = yara_engine or YaraEngine()
         self.max_bytes = max_bytes
         self.unpack = unpack
@@ -142,6 +230,10 @@ class Scanner:
         self.online = online         # intel.OnlineIntel or None
         self.ml = ml                 # ml.model.MlScorer or None (opt-in --ml)
         self.own_hashes = own_file_hashes(self.yara) if own_hashes is None else frozenset(own_hashes)
+        self.signatures = signatures   # check Windows signatures of programs on disk
+        self.system_folders: list = []  # Linux /proc, /sys, /dev ... left out of folder walks
+        self.exclude: list = []         # --exclude patterns (see excluded())
+        self.excluded: list = []        # files and folders left out because of them
 
     # ------------------------------------------------------------ phase 1: analyse
 
@@ -156,11 +248,56 @@ class Scanner:
             if rep.size > self.max_bytes:
                 rep.skipped = f"larger than {self.max_bytes // (1024 * 1024)} MiB"
                 return rep
-            data = path.read_bytes()
+            data = read_regular_file(path, self.max_bytes)
         except OSError as e:
             rep.error = f"cannot read: {e.strerror or e}"
             return rep
-        return self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
+            self._signature_check(rep, path, data)
+        return rep
+
+    def _signature_check(self, rep: FileReport, path: Path, data: bytes = b"") -> None:
+        """Windows signatures (see signature.py). Every program is checked, so that one changed
+        after it was signed (patched, cracked or infected) is caught even when nothing else about
+        it stands out. On one PC that took 26 ms of CPU time per program on average, about 3%
+        more time for a whole-drive scan. Other files are checked when flagged: installer
+        packages, and the driver files, manifests and firmware that Windows signs through its
+        catalogs. On a validly signed file ZScan's own general warning signs are listed but not
+        counted: they describe what plenty of legitimate software does. Malware rules, hash lists
+        and the ML check still count in full. The members of a self-extracting archive count as
+        part of the program when the archive comes before the signature, which then covers it;
+        an archive added after signing does not."""
+        nodes = [rep]
+        if rep.children:
+            extra = analysis.appended_data(data)
+            if extra is not None and extra.signed:
+                nodes = list(rep.iter_tree())
+        flagged = any(f.severity >= 2 for n in nodes for f in n.findings)
+        if not flagged and rep.file_type != "pe":
+            return
+        warnings = [f for n in nodes for f in n.findings if f.heuristic and f.severity >= 2]
+        sig = signature.check(path)
+        if sig is None:
+            return
+        rep.signature = sig.as_dict()
+        signer = sig.signer or "an unnamed signer"
+        if sig.status == signature.MISMATCH:
+            rep.findings.append(Finding("signature", "Changed after it was signed", 3,
+                                        f"the file no longer matches the signature of {signer}: "
+                                        "patched, cracked or infected?"))
+        elif sig.status == signature.DISTRUSTED:
+            rep.findings.append(Finding("signature", "Signed with a certificate Windows distrusts", 4, signer))
+        elif not flagged:
+            return      # nothing to weigh up; the result is kept in rep.signature
+        elif sig.status == signature.VALID:
+            for f in warnings:
+                f.not_counted = f"validly signed by {signer}"
+            rep.findings.append(Finding("signature", f"Validly signed by {signer}", 1, f"{sig.kind} signature"))
+        elif sig.status == signature.UNTRUSTED:
+            rep.findings.append(Finding("signature", "Signature not valid", 1, f"{sig.reason} ({signer})"))
+        else:
+            rep.findings.append(Finding("signature", "Not signed", 1))
 
     def analyze_bytes(self, data: bytes, display: str, budget: Budget, depth: int) -> FileReport:
         rep = FileReport(path=display, size=len(data))
@@ -170,31 +307,67 @@ class Scanner:
             return rep
         rep.entropy = round(analysis.shannon_entropy(data), 3)
         rep.file_type = analysis.detect_type(data)
+        if rep.file_type == "text" and depth > 0:
+            rep.script_kind = analysis.script_kind(data)
 
         f = rep.findings
         found, notes = self.yara.scan(data)
         f += found
         rep.unscanned += notes
+        extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
+        bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf") else None
+        if bundle is not None:
+            extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
+                                      signed=extra is not None and extra.signed and bundle.start >= extra.start)
+        sfx = extra is not None and (extra.kind in ARCHIVE_TYPES or extra.kind in ("pyinstaller", NSIS))
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
-        # are scanned on their own once unpacked.
+        # are scanned on their own once unpacked (for a self-extracting archive, that part).
         skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (self.unpack and rep.file_type in CONTAINER_TYPES)
-        strings = [] if skip_strings else analysis.string_findings(data)
-        if rep.file_type in BINARY_TYPES:
-            # Compiled programs embed lots of harmless text (help strings, docs,
-            # e.g. Go tools mention Invoke-Expression), so string hits count less.
+        strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
+        if rep.file_type in BINARY_TYPES or rep.file_type == "data":
+            # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
+            # mention Invoke-Expression), and so do binary data files such as databases and
+            # caches (Windows' WMI repository names the Run key), so string hits count less.
             for s in strings:
                 s.severity = max(1, s.severity - 1)
         f += strings
+        if rep.file_type in ("text", "script") and not skip_strings:
+            f += obfuscation.findings(data)
+        macros = None
+        if rep.file_type == "ole":
+            macros = documents.extract_vba(data)
+            f += documents.macro_findings(macros.modules)
+            f += documents.xls_xlm_findings(data)
+            rep.unscanned += macros.notes
+        elif rep.file_type == "zip":
+            f += documents.ooxml_findings(data)
+        elif rep.file_type == "rtf":
+            f += documents.rtf_findings(data)
+        elif rep.file_type == "lnk":
+            f += lnk.lnk_findings(data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= shellfiles.MAX_SIZE:
+            f += shellfiles.findings(data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= msc.MAX_SIZE:
+            f += msc.findings(data)
+        if rep.file_type in ("text", "script"):
+            f += packages.findings(rep.path, data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= regfile.MAX_SIZE:
+            f += regfile.findings(data)
+        if rep.file_type in ("text", "script") and phishing.is_page(data):
+            f += phishing.findings(data)
         if rep.file_type == "pe":
             f += analysis.pe_findings(data)
         elif rep.file_type == "elf":
             f += elf_findings(data)
         # Whole-file entropy matters mostly for executables; compressed formats
         # (zip, gzip, pdf streams) are naturally near 8.0.
-        if rep.entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "data", "script"):
+        # A self-extracting archive or PyInstaller bundle is compressed by design and its files are
+        # scanned one by one, so only the program in front of it counts here.
+        entropy = round(analysis.shannon_entropy(data[:extra.start]), 3) if sfx else rep.entropy
+        if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "data", "script"):
             f.append(Finding("entropy", "Very high file entropy", 2,
-                             f"{rep.entropy} bits/byte (encrypted or packed content?)", group=PACKING))
+                             f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
 
         if self.ml is not None:
             self._ml_check(rep, data)
@@ -202,10 +375,97 @@ class Scanner:
         if self.unpack:
             if rep.file_type in ARCHIVE_TYPES:
                 self._unpack(rep, data, budget, depth)
+                if rep.file_type == "iso":
+                    rep.findings += disk_image_findings(rep, len(data))
+                elif rep.file_type == "onenote":
+                    rep.findings += onenote_findings(rep)
+                elif rep.file_type == "chm":
+                    rep.findings += chm.chm_findings(data)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
+            elif extra is not None:
+                self._appended(rep, data, extra, budget, depth)
+            if rep.file_type == "ole" and msi.is_msi(data):
+                # Installer package: its cabinets and the scripts and programs of its custom actions.
+                rep.findings.append(Finding("document", "Windows Installer package", 1))
+                rep.findings += msi.action_findings(msi.custom_actions(data))
+                self._unpack(rep, data, budget, depth, kind="msi")
+            if rep.file_type in ("text", "script") and smuggling.has_script(data):
+                self._smuggled(rep, data, budget, depth)
+            if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
+                self._scriptlet(rep, data, budget, depth)
+            if rep.file_type in ("text", "script", "data") and rep.size <= wmi.MAX_SIZE:
+                self._mof(rep, data, budget, depth)
+            if macros is not None:
+                # The macro source, decompressed, gets the same checks as any script.
+                for name, source in macros.modules:
+                    rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
+                                                           budget, depth + 1))
         return rep
+
+    def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """Files a web page carries as base64 for its script to save (HTML smuggling)."""
+        found = smuggling.payloads(data)
+        rep.findings += smuggling.findings(data, found)
+        for i, (kind, raw) in enumerate(found, 1):
+            name = f"{rep.path}{ARCHIVE_SEP}{smuggling.member_name(i, kind)}"
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{smuggling.member_name(i, kind)}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, name, budget, depth + 1))
+
+    def _scriptlet(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """A Windows Script Component: its script blocks are scanned as scripts."""
+        found = scriptlet.scripts(data)
+        rep.findings += scriptlet.findings(data, found)
+        for i, (lang, code) in enumerate(found, 1):
+            raw = code.encode("utf-8")
+            name = scriptlet.member_name(i, lang)
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
+
+    def _mof(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """WMI subscriptions in a MOF file; a script consumer's script is scanned as a script."""
+        found, scripts = wmi.analyse(data)
+        rep.findings += found
+        for name, raw in scripts:
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
+
+    def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
+                  depth: int) -> None:
+        """What a program carries after its last section. A self-extracting archive's members are
+        scanned like any archive's; installers ZScan can't unpack yet are said to be unscanned."""
+        n = extra.end - extra.start
+        size = f"{n / 2**20:.1f} MiB" if n >= 2**20 else f"{-(-n // 1024)} KiB"
+        if extra.kind == "pyinstaller":
+            rep.findings.append(Finding("pe" if rep.file_type == "pe" else "elf",
+                                        "Python program bundled by PyInstaller", 1,
+                                        f"{size} of bundled files, scanned one by one"))
+            self._unpack(rep, data, budget, depth, kind="pyinstaller")
+        elif extra.kind == NSIS:
+            rep.findings.append(Finding("pe", "NSIS installer", 1, f"{size} of installer data"))
+            self._unpack(rep, data, budget, depth, kind="nsis")
+            startup = [c.path.rsplit(ARCHIVE_SEP, 1)[-1] for c in rep.children if "$SMSTARTUP" in c.path]
+            if startup:
+                # Installers make Start-menu shortcuts, not files in the Startup folder.
+                rep.findings.append(Finding("pe", "Installer puts files in the Startup folder", 3,
+                                            ", ".join(startup[:3])))
+        elif extra.kind in ARCHIVE_TYPES:
+            label = {"7z": "7-Zip", "rar": "RAR"}.get(extra.kind, extra.kind)
+            rep.findings.append(Finding("pe", f"Self-extracting {label} archive", 1,
+                                        f"{size} appended to the program"))
+            self._unpack(rep, data[extra.start:extra.end], budget, depth, kind=extra.kind)
+        elif extra.kind == "packed":
+            rep.unscanned.append(f"{size} of compressed or encrypted data after the program "
+                                 "(an installer's files?): not unpacked")
+        else:
+            rep.unscanned.append(f"{extra.kind}: the {size} of files it carries are not unpacked")
 
     def _ml_check(self, rep: FileReport, data: bytes) -> None:
         """Score ELF, PDF and APK files with the EMBER2024 model for that type."""
@@ -229,31 +489,39 @@ class Scanner:
         title = "ML model: resembles known malware" if sev > 1 else f"ML model score {result.score:.3f}"
         rep.findings.append(Finding("ml", title, sev, f"score {result.score:.3f}, EMBER2024 {label} model"))
 
-    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "") -> None:
         if depth >= self.limits.max_depth:
             rep.findings.append(Finding("archive", "Archive nested too deep, not unpacked", 2,
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, skipped = [], []
-        for m in iter_members(data, rep.file_type, budget):
+        encrypted, skipped, names = [], [], []
+        for m in iter_members(data, kind or rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
+            if m.name:
+                names.append(m.name)
             if m.encrypted:
                 encrypted.append(m.name)
             elif m.bomb:
                 rep.findings.append(Finding("archive", "Possible zip bomb", m.bomb, label, group=ZIP_BOMB))
                 skipped.append(label)
             elif m.data is None:
-                skipped.append(label)
+                if m.note:          # no note: only the name is known, and an earlier note says why
+                    skipped.append(label)
             else:
                 rep.children.append(
                     self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth + 1))
         if encrypted:
             # Password-protected archives are a classic way to slip malware past
             # mail gateways, since nobody can look inside without the password.
+            named = [n for n in encrypted if n]
             rep.findings.append(Finding("archive", "Password-protected archive members", 3,
-                                        f"{len(encrypted)} encrypted, e.g. {encrypted[0]}"))
-            rep.unscanned.append(f"{len(encrypted)} password-protected member(s) could not be opened")
+                                        f"{len(named)} encrypted, e.g. {named[0]}" if named
+                                        else "even the member names are encrypted"))
+            rep.unscanned.append(f"{len(named)} password-protected member(s) could not be opened" if named
+                                 else "password-protected: not even the member names could be read")
+        for severity, title, detail in name_tricks(names):
+            rep.findings.append(Finding("archive", title, severity, detail))
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:
             rep.unscanned.append(f"... and {len(skipped) - 10} more archive members not scanned")
@@ -295,7 +563,14 @@ class Scanner:
                                         5 if c.verdict == "malicious" else 3, c.path[len(rep.path) + 1:]))
 
     def scan_file(self, path: Path) -> FileReport:
-        return self.finalize(self.analyze_file(path))
+        return self._with_origin(self.finalize(self.analyze_file(path)))
+
+    @staticmethod
+    def _with_origin(rep: FileReport) -> FileReport:
+        """For a flagged file, where it was downloaded from (Windows' Mark of the Web)."""
+        if rep.verdict in ("suspicious", "malicious") and not rep.skipped:
+            rep.origin = motw.read(rep.path)
+        return rep
 
     # ------------------------------------------------------------ trees
 
@@ -304,9 +579,28 @@ class Scanner:
         folder that could not be opened (for example no permission), so the caller can
         report it rather than let that part of the tree go missing silently."""
         if target.is_file():
-            yield target
+            if self.is_excluded(str(target)):
+                self.excluded.append(str(target))
+            else:
+                yield target
             return
+        pseudo = pseudo_mounts() - {os.path.abspath(target)}   # unless asked for one by name
         for root, dirs, files in os.walk(target, followlinks=follow_symlinks, onerror=on_error):
+            if pseudo:
+                for d in [d for d in dirs if os.path.abspath(os.path.join(root, d)) in pseudo]:
+                    dirs.remove(d)
+                    self.system_folders.append(os.path.join(root, d))
+            if self.exclude:
+                for d in [d for d in dirs if self.is_excluded(os.path.join(root, d))]:
+                    dirs.remove(d)
+                    self.excluded.append(os.path.join(root, d) + os.sep)
+                keep = []
+                for f in files:
+                    if self.is_excluded(os.path.join(root, f)):
+                        self.excluded.append(os.path.join(root, f))
+                    else:
+                        keep.append(f)
+                files = keep
             if not follow_symlinks:
                 # os.walk leaves symlinked folders alone but enters Windows junctions, which
                 # can repeat whole trees or loop (C:\Users\Default User, Application Data).
@@ -318,6 +612,22 @@ class Scanner:
                     continue
                 if p.is_file():
                     yield p
+
+    def is_excluded(self, path: str) -> bool:
+        """--exclude: a pattern without a folder separator matches a file or folder name anywhere
+        (`node_modules`, `*.iso`); one with a separator matches the whole path (`*/cache/*`,
+        `C:\\Games\\*`). Letter case is ignored on Windows only, as there."""
+        if not self.exclude:
+            return False
+        full = os.path.normcase(os.path.abspath(path))
+        name = os.path.normcase(os.path.basename(path.rstrip("/\\")))
+        for pat in self.exclude:
+            if any(sep in pat for sep in "/\\"):
+                if fnmatch.fnmatchcase(full, os.path.normcase(pat)):
+                    return True
+            elif fnmatch.fnmatchcase(name, os.path.normcase(pat)):
+                return True
+        return False
 
     def scan(self, target: Path) -> Iterator[FileReport]:
         """Yield top-level reports. Archive members hang off .children."""
@@ -337,7 +647,7 @@ class Scanner:
         config = {"rule_paths": getattr(self.yara, "rule_paths", None),
                   "community": getattr(self.yara, "use_community", True),
                   "max_bytes": self.max_bytes, "unpack": self.unpack, "limits": self.limits,
-                  "own_hashes": self.own_hashes,
+                  "own_hashes": self.own_hashes, "signatures": self.signatures,
                   "ml": ({"threshold": self.ml.threshold, "directory": str(self.ml.directory)}
                          if self.ml is not None else None)}
         pool = _new_pool(jobs, config)
@@ -390,7 +700,7 @@ class Scanner:
                         ready[pos] = rep
                     pool = _new_pool(jobs, config)
                 while next_out in ready:       # hand results out in input order
-                    yield self.finalize(ready.pop(next_out))
+                    yield self._with_origin(self.finalize(ready.pop(next_out)))
                     next_out += 1
         finally:
             pool.shutdown(wait=True, cancel_futures=True)   # also runs if the caller stops early (Ctrl-C)
@@ -483,7 +793,7 @@ def _worker_init(config: dict) -> None:
     scorer = MlScorer(ml["threshold"], Path(ml["directory"])) if ml else None
     _WORKER = Scanner(YaraEngine(config["rule_paths"], community=config["community"]),
                       max_bytes=config["max_bytes"], unpack=config["unpack"], limits=config["limits"],
-                      ml=scorer, own_hashes=config["own_hashes"])
+                      ml=scorer, own_hashes=config["own_hashes"], signatures=config["signatures"])
 
 
 def _worker_probe() -> bool:

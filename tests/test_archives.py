@@ -66,11 +66,25 @@ def test_depth_limit(engine, tmp_path):
     assert rep.verdict != "malicious"  # EICAR was never reached
 
 
+# A real bomb expands to gigabytes; the tests lower that limit instead of building one.
+BOMB_LIMITS = Limits(bomb_bytes=8 * 1024 * 1024)
+
+
 def test_zip_bomb_not_unpacked(engine, tmp_path):
-    rep = scan(engine, tmp_path, "bomb.zip", make_zip({"zeros.bin": b"\0" * (20 * 1024 * 1024)}))
+    rep = scan(engine, tmp_path, "bomb.zip", make_zip({"zeros.bin": b"\0" * (20 * 1024 * 1024)}),
+               limits=BOMB_LIMITS)
     assert rep.children == []
     assert any(f.title == "Possible zip bomb" for f in rep.findings)
     assert rep.verdict == "suspicious"
+
+
+def test_extreme_compression_that_fits_the_limits_is_read(engine, tmp_path):
+    # Empty terrain tiles in game packs compress at about 1030:1, like a bomb, but they are small.
+    tile = b"\0" * (4 * 1024 * 1024) + b"vssadmin delete shadows /all /quiet & wbadmin delete catalog -quiet"
+    rep = scan(engine, tmp_path, "terraintexture.pak", make_zip({"tile0_0.raw": tile}))
+    assert "Possible zip bomb" not in [f.title for f in rep.findings]
+    assert [c.path.split("!")[-1] for c in rep.children] == ["tile0_0.raw"]
+    assert rep.children[0].verdict != "clean"      # it was read, so what it hides is found
 
 
 def test_encrypted_member_flagged(engine, tmp_path):
@@ -146,21 +160,21 @@ def test_archive_of_a_packed_program_is_only_suspicious(engine, tmp_path):
 @pytest.mark.parametrize("magic,kind,label", [
     (b"Rar!\x1a\x07\x01\x00", "rar", "RAR"),
     (b"7z\xbc\xaf\x27\x1c\x00\x04", "7z", "7-Zip"),
-    (b"\x28\xb5\x2f\xfd\x04\x58", "zstd", "Zstandard"),
+    (b"\x28\xb5\x2f\xfd\x04\x58", "zstd", "zstd"),
 ])
-def test_unsupported_formats_are_reported_not_called_clean(engine, tmp_path, capsys, magic, kind, label):
+def test_damaged_archives_are_reported_not_called_clean(engine, tmp_path, capsys, magic, kind, label):
     p = tmp_path / "x.bin"
     p.write_bytes(magic + bytes(range(256)))
     rep = Scanner(engine).scan_file(p)
     assert rep.file_type == kind
     assert rep.verdict == "clean"
-    assert rep.partly_scanned and f"{label} archive" in rep.unscanned[0]
+    assert rep.partly_scanned and label in rep.unscanned[0], rep.unscanned
     assert Scanner(engine, unpack=False).scan_file(p).partly_scanned is False
     # shown even with --quiet, and counted in the summary
     code = main([str(p), "-q", "--no-color", "--no-community"])
     out = capsys.readouterr().out
     assert code == 0
-    assert f"not fully scanned: {label} archive" in out and "1 not fully scanned" in out
+    assert "not fully scanned: " in out and label in out and "1 not fully scanned" in out
 
 
 def test_gaps_in_coverage_are_recorded(engine, tmp_path):
@@ -171,5 +185,6 @@ def test_gaps_in_coverage_are_recorded(engine, tmp_path):
     assert rep.partly_scanned
     assert any("nested more than 2 levels" in n for node in rep.iter_tree() for n in node.unscanned)
 
-    bomb = scan(engine, tmp_path, "bomb.zip", make_zip({"zeros.bin": b"\0" * (20 * 1024 * 1024)}))
+    bomb = scan(engine, tmp_path, "bomb.zip", make_zip({"zeros.bin": b"\0" * (20 * 1024 * 1024)}),
+                limits=BOMB_LIMITS)
     assert bomb.partly_scanned
