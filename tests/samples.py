@@ -16,7 +16,7 @@ EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$"
 
 
 def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, overlay=b"",
-             certificate=None, subsystem=2):
+             certificate=None, subsystem=2, exports=None, dll=False):
     """Build a tiny, non-runnable PE32 image for parser tests.
 
     sections:    list of (name: bytes, data: bytes, characteristics: int)
@@ -25,6 +25,8 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     certificate: bytes for a certificate table (where an Authenticode signature lives) at the
                  very end; only its place in the file is real, not the signature
     subsystem:   2 for a Windows program, 1 (native) for a driver
+    exports:     ["FunctionName", ...], added as an .edata section, all pointing at entry_rva
+    dll:         mark the image as a DLL
     """
     file_align, sect_align = 0x200, 0x1000
     import_dir = (0, 0)
@@ -33,6 +35,12 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         idata = _idata(imports, idata_va)
         sections = list(sections) + [(b".idata", idata, 0xC0000040)]
         import_dir = (idata_va, len(idata))
+    export_dir = (0, 0)
+    if exports:
+        edata_va = sect_align * (len(sections) + 1)
+        edata = _edata(exports, edata_va, entry_rva)
+        sections = list(sections) + [(b".edata", edata, 0x40000040)]
+        export_dir = (edata_va, len(edata))
     n = len(sections)
     headers_size = 0x40 + 4 + 20 + 224 + 40 * n
     headers_size = (headers_size + file_align - 1) // file_align * file_align
@@ -41,7 +49,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
 
-    file_hdr = struct.pack("<HHIIIHH", 0x14C, n, timestamp, 0, 0, 224, 0x0102)
+    file_hdr = struct.pack("<HHIIIHH", 0x14C, n, timestamp, 0, 0, 224, 0x0102 | (0x2000 if dll else 0))
 
     sect_hdrs, raw = b"", b""
     va, ptr = sect_align, headers_size
@@ -60,6 +68,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
                       size_of_image, headers_size, 0, subsystem, 0,
                       0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     dirs = bytearray(16 * 8)
+    struct.pack_into("<II", dirs, 0, *export_dir)     # data directory 0: the export table
     struct.pack_into("<II", dirs, 8, *import_dir)     # data directory 1: the import table
     opt += bytes(dirs)
 
@@ -72,6 +81,22 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         image += entry + b"\x00" * (-len(entry) % 8)
         struct.pack_into("<II", image, 0x40 + 4 + 20 + 96 + 4 * 8, offset, len(image) - offset)
     return bytes(image)
+
+
+def _edata(names: list, va: int, target: int) -> bytes:
+    """An export directory at RVA `va`: every name exported, all pointing at `target`."""
+    names = sorted(names)
+    n = len(names)
+    funcs_at, names_at, ords_at = 40, 40 + 4 * n, 40 + 8 * n
+    strings_at = ords_at + 2 * n
+    strings, name_rvas = bytearray(b"addin.dll\0"), []
+    for nm in names:
+        name_rvas.append(va + strings_at + len(strings))
+        strings += nm.encode() + b"\0"
+    head = struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, va + strings_at, 1, n, n,
+                       va + funcs_at, va + names_at, va + ords_at)
+    return (head + struct.pack(f"<{n}I", *([target] * n)) + struct.pack(f"<{n}I", *name_rvas)
+            + struct.pack(f"<{n}H", *range(n)) + bytes(strings))
 
 
 def _idata(imports: dict, va: int) -> bytes:
@@ -627,3 +652,55 @@ def build_msi_tables(actions, streams=None) -> bytes:
     pool = struct.pack("<I", 1252) + b"".join(struct.pack("<HH", len(s), 1) for s in strings)
     tables.update({"_StringPool": pool, "_StringData": b"".join(strings)})
     return build_msi(streams or {}, tables=tables)
+
+
+def biff_record(rtype: int, body: bytes) -> bytes:
+    return struct.pack("<HH", rtype, len(body)) + body
+
+
+def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
+    """An .xls (OLE + BIFF8 Workbook stream) with BoundSheet8 records for [(name, state, kind)]
+    (state 0 visible, 1 hidden, 2 very hidden; kind 0 worksheet, 1 macro sheet), an optional
+    built-in Auto_Open name, and `formulas` as an opaque record (string constants in formulas)."""
+    wb = biff_record(0x0809, struct.pack("<HHHHII", 0x600, 5, 0, 0, 0, 0))     # BOF, workbook globals
+    for name, state, kind in sheets:
+        wb += biff_record(0x0085, struct.pack("<IBBBB", 0, state, kind, len(name), 0) + name.encode("latin-1"))
+    if auto_open:
+        wb += biff_record(0x0018, struct.pack("<HBBHHHBBBB", 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0) + b"\x00\x01")
+    if formulas:
+        wb += biff_record(0x0006, formulas)                                     # Formula record
+    wb += biff_record(0x000A, b"")                                              # EOF
+    return build_cfb({"Workbook": wb.ljust(4096, b"\0")})
+
+
+def _encint(n: int) -> bytes:
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append(0x80 | (n & 0x7F))
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def build_chm(files: dict, chunk_size: int = 4096) -> bytes:
+    """A CHM file (ITSF v3) with one PMGL directory chunk. files: {"/name": (section, data)};
+    section 0 data is stored, section 1 entries only point at a (fake) compressed section."""
+    entries, content, offsets = b"", b"", {}
+    for name, (section, data) in files.items():
+        off = len(content) if section == 0 else 0
+        if section == 0:
+            content += data
+        raw = name.encode()
+        entries += _encint(len(raw)) + raw + _encint(section) + _encint(off) + _encint(len(data))
+    assert 0x14 + len(entries) <= chunk_size
+    pmgl = b"PMGL" + struct.pack("<IIii", chunk_size - 0x14 - len(entries), 0, -1, -1) + entries
+    pmgl = pmgl.ljust(chunk_size, b"\0")
+    itsp = (b"ITSP" + struct.pack("<IIIIIIiiiiI", 1, 0x54, 10, chunk_size, 2, 1, -1, 0, 0, -1, 1)
+            + struct.pack("<I", 0x409) + b"\0" * 16 + struct.pack("<I", 0x54) + b"\0" * 12)
+    itsp = itsp.ljust(0x54, b"\0")
+    dir_off = 0x60 + 0x18                          # header, then the (unused) header section 0
+    dir_len = len(itsp) + len(pmgl)
+    content_off = dir_off + dir_len
+    head = (b"ITSF" + struct.pack("<IIIII", 3, 0x60, 1, 0, 0x409) + b"\0" * 32
+            + struct.pack("<QQQQQ", 0x60, 0x18, dir_off, dir_len, content_off))
+    return head + b"\0" * 0x18 + itsp + pmgl + content
