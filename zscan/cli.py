@@ -26,6 +26,9 @@ RESET = "\033[0m"
 PROGRESS_EVERY = 30.0       # seconds between --progress lines
 
 
+RULES_STALE_DAYS = 30     # YARA-Forge publishes new rules every week or so
+
+
 def render_text(rep, verbose: bool, color: bool) -> str:
     v = rep.verdict
     tag = f"{COLORS[v]}{v.upper():10}{RESET}" if color else f"{v.upper():10}"
@@ -241,6 +244,12 @@ def main(argv=None) -> int:
         print("note: community YARA rules not installed; run `zscan --update` to add them",
               file=sys.stderr)
 
+    age = engine.community_age_days()
+    if age is not None and age > RULES_STALE_DAYS and not a.json:
+        print(f"note: the community YARA rules are {age} days old; run `zscan --update` for the latest",
+              file=sys.stderr)
+    a.rules_age = age
+
     hash_list = None
     lists = a.hashlist + intel.default_hash_lists()
     if lists:
@@ -401,7 +410,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
                        signed_not_flagged=signed_quiet,
                        unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
-                       excluded=len(scanner.excluded), unchanged_not_read=unchanged)
+                       excluded=len(scanner.excluded), unchanged_not_read=unchanged,
+                       community_rules_age_days=getattr(a, "rules_age", None))
         extra = {"autoruns": [dict(where=e.where, command=e.command, program=e.program,
                                    findings=[asdict(f) for f in e.findings()]) for e in a.autorun_entries],
                  "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,

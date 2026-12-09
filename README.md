@@ -12,7 +12,7 @@ opened in memory, never extracted to disk.
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
 | Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers and Windows Installer packages (`.msi`), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
-| Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on |
+| Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
@@ -127,9 +127,21 @@ anything:
 - Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
   both Startup folders, every scheduled task's command and arguments, and services and drivers set
   to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
-  resolved, so the driver files themselves are scanned and their signatures checked).
+  resolved, so the driver files themselves are scanned and their signatures checked). Also
+  start-up values that Windows sets itself and malware changes (Winlogon Shell and Userinit,
+  AppInit_DLLs, Command Processor AutoRun, the logon-script value), listed and MED only when they
+  differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
+  named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
+  which are scanned but not a warning by themselves.
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+  listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
+  can read every site and use cookies, web requests, scripting, the debugger or a native helper is
+  MED: that is how infostealers and ad injectors sideload themselves.
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
-  autostart entries, shell start-up files and `/etc/ld.so.preload`.
+  autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
+  root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
+  when a device appears), `command="..."` options on SSH keys (run at each login with that key, for
+  you and root) and `/etc/ld.so.preload`.
 
 The program each entry starts (for a shell or script host, the script it runs) and the file that
 defines the entry are scanned like any other file. Entries whose command line has a first-stage
@@ -321,6 +333,54 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   files encrypted with PyInstaller's old `--key` option are reported as not fully scanned. The
   compressed bundle no longer counts as "very high file entropy" for the program, since its files
   are checked one by one; the same goes for self-extracting archives.
+- **Compiled HTML Help (`.chm`)**: help files open in a viewer that runs their scripts and ActiveX
+  with full rights, an old mail-delivery trick that is still used. ZScan reads the CHM directory and
+  scans the files stored uncompressed; files in the LZX-compressed section are listed by name only,
+  so the help file is reported as not fully scanned. A help file that carries programs or scripts
+  (`.exe`, `.dll`, `.ps1`, `.vbs`, `.js`, `.hta`, `.bat`, `.lnk` ...) is HIGH.
+- **Shell files that reach another computer** (`.url`, `.scf`, `desktop.ini`, `.library-ms`,
+  `.searchConnector-ms`): small text files Explorer acts on by itself, mailed because they carry no
+  program. An Internet shortcut whose URL is a file on another computer (`file://server/share/x.exe`,
+  the SmartScreen bypass CVE-2024-21412) or a handler scheme such as `search-ms:` is HIGH, and so is a
+  library or search connector that shows a remote share or WebDAV folder. An icon path on another
+  computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
+  shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
+  `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
+  ClickOnce shortcut (`.appref-ms`) or deployment manifest (`.application`), which downloads an
+  app from a web server and starts it (the detail says when the manifest is not signed). Web
+  links and paths on this computer are left alone.
+- **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
+  tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
+  that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /
+  `vbscript:` link is HIGH; a taskpad task that starts PowerShell, cmd or another interpreter is MED,
+  and HIGH with a risky command line. Other console files are noted as INFO.
+- **Code packages that run something when installed** (npm `package.json`, Python `setup.py` and
+  `.pth` start-up files): malicious packages carry a line, not a program. An npm
+  preinstall/install/postinstall script that downloads and runs code (`curl ... | sh`,
+  `iwr ... | iex`, `powershell -enc`, `base64 -d | sh`) is HIGH; one that only downloads, or runs
+  inline `node -e` code that evals or starts processes, is MED. A setup.py or .pth file that
+  `exec`s decoded data (base64, zlib, marshal, hex), or downloads and then runs something, is HIGH;
+  a .pth start-up line that starts processes or connects out is MED. Checked on every
+  package.json, setup.py and .pth file on a development machine (1,059 files): none flagged.
+- **Registry files (`.reg`)**: one double-click (and one prompt) writes every value in them.
+  ZScan parses them as text (REGEDIT4 or 5.00, ANSI or UTF-16, `hex(2):` values decoded) and
+  reports auto-start values (Run keys, Winlogon Shell/Userinit, Image File Execution Options
+  Debugger, AppInit_DLLs, Command Processor AutoRun, Active Setup, service ImagePath, the
+  ms-settings open command used to bypass UAC) as MED, HIGH when the command has a first-stage
+  shape; turning Windows Defender off is HIGH; Defender exclusions and turning UAC off are MED. In
+  a large export (a hive backup, over 100 keys) ordinary auto-start entries are only INFO.
+- **Script components and AutoRun** (`.sct`, `.wsc`, `autorun.inf`): `regsvr32 /i:URL scrobj.dll`
+  runs a scriptlet's registration script through a signed Windows program ("Squiblydoo"). A
+  scriptlet is LOW and its script blocks are scanned as members (`update.sct!script-1.js`); one
+  whose script starts programs or downloads (WScript.Shell Run, XMLHTTP, ADODB.Stream, PowerShell)
+  is HIGH. An `autorun.inf` that offers a program in AutoPlay (discs and disk images) is LOW, and
+  HIGH when it starts a script or an interpreter with a risky command line.
+- **Excel add-ins and WMI subscriptions** (`.xll`, `.mof`): an XLL is a DLL that Excel loads and
+  calls (`xlAutoOpen`) when the file is opened, so a mailed one runs code with one double-click; a
+  DLL exporting Excel's add-in entry points is MED. A MOF file that binds a WMI event filter to a
+  command-line or script consumer sets up a permanent subscription that runs as SYSTEM whenever
+  the event fires, a favourite of fileless malware: HIGH, or MED when the binding is not in the
+  same file. A script consumer's script is scanned as a member (`x.mof!wmi-consumer-1.vbs`).
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
@@ -328,6 +388,12 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   OneNote, shortcut or PDF file is scanned as a member (`invoice.html!smuggled-1.zip!Invoice.pdf.com`).
   A page that both carries one and saves it (`createObjectURL`, `a.download`, `msSaveOrOpenBlob`)
   is HIGH; one that only carries it is LOW. Images, fonts and other web assets are left alone.
+- **Obfuscated scripts**: JavaScript, VBScript and PowerShell droppers hide their text. Heavy use of
+  one trick is MED: 20 or more `_0x1a2b`-style names (javascript-obfuscator), `fromCharCode` used
+  throughout a small script that also evals, 50+ `Chr()` calls, 30+ PowerShell `[char]` casts,
+  keywords broken up with backticks (``I`E`X``), or strings reassembled from `"{2}{0}{1}" -f` pieces.
+  A script counts as obfuscated once, however many tricks it uses. Big minified libraries
+  (TypeScript, pdf.js) stay quiet.
 - **Phishing pages sent as attachments**: an `.html`/`.svg` file that asks for a password and sends
   it to another site (a form posting to a full `https://` address, or `fetch`/`XMLHttpRequest`/
   `$.post` to one) is MED; sending it to Telegram's bot API, a Discord webhook or a form-collector
