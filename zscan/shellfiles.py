@@ -184,6 +184,26 @@ def _appref_findings(text: str) -> list:
                     f"{url[:200]} (server {host}): opening it downloads the app and starts it", group=GROUP)]
 
 
+# ClickOnce deployment manifest (.application): where Windows downloads the app from.
+_DEPLOY = re.compile(r"<deployment\b", re.I)
+_CODEBASE = re.compile(r"<(deploymentProvider|dependentAssembly)\b[^>]*\bcodebase\s*=\s*\"([^\"]+)\"", re.I)
+
+
+def _application_findings(text: str) -> list:
+    if not (_DEPLOY.search(text) and "urn:schemas-microsoft-com:asm" in text):
+        return []
+    for _tag, url in _CODEBASE.findall(text):
+        host = remote_host(url)
+        if not host and re.match(r"https?://", url, re.I):
+            host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
+        if host and host not in _LOCAL_HOSTS:
+            signed = "<Signature" in text or "<ds:Signature" in text
+            return [Finding("shellfile", "ClickOnce deployment manifest installs and runs an app from another server",
+                            3, f"{url[:200]} (server {host}){'' if signed else '; the manifest is not signed'}",
+                            group=GROUP)]
+    return []
+
+
 _XML_KIND = re.compile(r"<(libraryDescription|searchConnectorDescription)\b", re.I)
 _XML_URL = re.compile(r"<(url|simpleLocation)>\s*(?:<url>)?\s*([^<]+?)\s*<", re.I)
 _XML_ICON = re.compile(r"<iconReference>\s*([^<]+?)\s*<", re.I)
@@ -231,4 +251,6 @@ def findings(data: bytes) -> list:
         return _appref_findings(text)
     if "librarydescription" in low or "searchconnectordescription" in low:
         return _xml_findings(text)
+    if "<deployment" in text[:65536].lower():
+        return _application_findings(text[:1 << 20])
     return []

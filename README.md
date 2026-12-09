@@ -133,6 +133,10 @@ anything:
   differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
   named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
   which are scanned but not a warning by themselves.
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+  listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
+  can read every site and use cookies, web requests, scripting, the debugger or a native helper is
+  MED: that is how infostealers and ad injectors sideload themselves.
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
   autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
   root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
@@ -342,7 +346,8 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
   shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
   `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
-  ClickOnce shortcut (`.appref-ms`), which downloads an app from a web server and starts it. Web
+  ClickOnce shortcut (`.appref-ms`) or deployment manifest (`.application`), which downloads an
+  app from a web server and starts it (the detail says when the manifest is not signed). Web
   links and paths on this computer are left alone.
 - **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
   tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string

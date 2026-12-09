@@ -127,6 +127,7 @@ def _windows() -> list:
     out += _services(winreg)
     out += _hijacks(winreg)
     out += _start_files(os.path.expandvars)
+    out += _browser_extensions(browser_profiles(os.path.expanduser("~"), os.environ.get("LOCALAPPDATA", "")))
     tasks = os.path.expandvars(r"%SystemRoot%\System32\Tasks")
     for p in sorted(glob.glob(os.path.join(tasks, "**", "*"), recursive=True)):
         if os.path.isfile(p):
@@ -210,6 +211,67 @@ def _start_files(expand) -> list:
         for p in sorted(glob.glob(os.path.join(folder, "*"))):
             if os.path.isfile(p):
                 out.append(Entry(f"{label}: {os.path.basename(p)}", p, program=p, loaded=True))
+    return out
+
+
+# ---------------------------------------------------------------- browser extensions
+
+STORE_UPDATE_URLS = ("https://clients2.google.com/service/update2/crx",
+                     "https://edge.microsoft.com/extensionwebstorebase/", "https://extensionwebstorebase.edgesvc.net/")
+# Permissions that let an extension read or steer everything the person does on the web.
+POWERFUL = {"cookies", "webRequest", "webRequestBlocking", "declarativeNetRequestWithHostAccess", "debugger",
+            "nativeMessaging", "scripting", "proxy", "clipboardRead", "history", "tabs", "management"}
+ALL_SITES = ("<all_urls>", "*://*/*", "http://*/*", "https://*/*")
+
+
+def browser_profiles(home: str, local_appdata: str = "") -> list:
+    """(browser name, profile folder) for Chrome-family browsers on Linux and Windows."""
+    roots = [("Chrome", os.path.join(home, ".config", "google-chrome")),
+             ("Chromium", os.path.join(home, ".config", "chromium")),
+             ("Edge", os.path.join(home, ".config", "microsoft-edge")),
+             ("Brave", os.path.join(home, ".config", "BraveSoftware", "Brave-Browser"))]
+    if local_appdata:
+        roots += [("Chrome", os.path.join(local_appdata, "Google", "Chrome", "User Data")),
+                  ("Edge", os.path.join(local_appdata, "Microsoft", "Edge", "User Data")),
+                  ("Brave", os.path.join(local_appdata, "BraveSoftware", "Brave-Browser", "User Data"))]
+    out = []
+    for name, root in roots:
+        for profile in sorted(glob.glob(os.path.join(root, "Default")) + glob.glob(os.path.join(root, "Profile *"))):
+            out.append((name, profile))
+    return out
+
+
+def _browser_extensions(profiles: list) -> list:
+    """Installed extensions of each profile. One from outside the browsers' web stores that can
+    read every site and use cookies, web requests, the debugger or a native helper is how
+    infostealers and ad injectors sideload themselves, so it is MED; the others are only listed."""
+    import json
+    out = []
+    for browser, profile in profiles:
+        for manifest in sorted(glob.glob(os.path.join(profile, "Extensions", "*", "*", "manifest.json"))):
+            try:
+                with open(manifest, encoding="utf-8-sig") as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            ext_id = os.path.basename(os.path.dirname(os.path.dirname(manifest)))
+            name = str(doc.get("name", ext_id))[:80]
+            perms = [p for p in (doc.get("permissions") or []) + (doc.get("host_permissions") or [])
+                     + (doc.get("optional_permissions") or []) if isinstance(p, str)]
+            for cs in doc.get("content_scripts") or []:
+                if isinstance(cs, dict):
+                    perms += [m for m in cs.get("matches") or [] if isinstance(m, str)]
+            store = str(doc.get("update_url", "")).startswith(STORE_UPDATE_URLS)
+            broad = any(p in ALL_SITES for p in perms)
+            powerful = sorted(set(perms) & POWERFUL)
+            unusual = ""
+            if not store and broad and powerful:
+                unusual = (f"Browser extension from outside the web store can read every site "
+                           f"({', '.join(powerful[:4])})")
+            out.append(Entry(f"Browser extension ({browser}, {os.path.basename(profile)}): {name} [{ext_id}]",
+                             manifest, source=manifest, unusual=unusual, loaded=True))
     return out
 
 
@@ -344,6 +406,7 @@ def _linux(home: str, root: str = "/") -> list:
         if os.path.isfile(p):
             out.append(Entry(f"system start-up: {p}", p, source=p))
     out += _udev_entries(sorted(glob.glob(r("/etc/udev/rules.d/*.rules"))))
+    out += _browser_extensions(browser_profiles(home))
     out += _ssh_forced_commands(os.path.join(home, ".ssh/authorized_keys"))
     if os.path.abspath(home) != os.path.abspath(r("/root")):
         out += _ssh_forced_commands(r("/root/.ssh/authorized_keys"))
