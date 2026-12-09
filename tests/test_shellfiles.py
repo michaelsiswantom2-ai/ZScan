@@ -154,3 +154,32 @@ def test_clickonce_shortcut_is_med(scanner, tmp_path):
             "PublicKeyToken=0000000000000000, processorArchitecture=msil")
     rep = scan(scanner, tmp_path, "Viewer.appref-ms", b"\xff\xfe" + text.encode("utf-16-le"))
     assert shell(rep) == [("ClickOnce shortcut installs and runs an app from a web server", 3)]
+
+
+APPLICATION = """<?xml version="1.0" encoding="utf-8"?>
+<asmv1:assembly xsi:schemaLocation="urn:schemas-microsoft-com:asm.v1 assembly.adaptive.xsd" manifestVersion="1.0"
+  xmlns:asmv1="urn:schemas-microsoft-com:asm.v1" xmlns="urn:schemas-microsoft-com:asm.v2"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <assemblyIdentity name="Viewer.application" version="1.0.0.0" publicKeyToken="0000000000000000" language="neutral"
+    processorArchitecture="msil" xmlns="urn:schemas-microsoft-com:asm.v1" />
+  <deployment install="true" mapFileExtensions="true">
+    <deploymentProvider codebase="%s" />
+  </deployment>
+  <dependency><dependentAssembly dependencyType="install"
+    codebase="Application Files\\Viewer_1_0_0_0\\Viewer.exe.manifest" size="1234">
+    <assemblyIdentity name="Viewer.exe" version="1.0.0.0" /></dependentAssembly></dependency>
+</asmv1:assembly>
+"""
+
+
+def test_clickonce_manifest_from_a_server(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, "Viewer.application",
+               (APPLICATION % "https://files.example.net/Viewer.application").encode())
+    [(title, sev)] = shell(rep)
+    assert sev == 3 and title.startswith("ClickOnce deployment manifest")
+    assert "not signed" in [f for f in rep.findings if f.source == "shellfile"][0].detail
+
+
+def test_clickonce_manifest_on_this_computer_is_quiet(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, "Viewer.application", (APPLICATION % "file:///C:/Apps/Viewer.application").encode())
+    assert shell(rep) == []
