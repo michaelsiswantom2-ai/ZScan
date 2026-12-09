@@ -62,3 +62,41 @@ def test_not_a_zip():
 @pytest.mark.parametrize("score,sev", [(95, 5), (85, 5), (75, 4), (65, 3), (40, 2), (None, 3)])
 def test_forge_severity(score, sev):
     assert yara_engine.forge_severity(score) == sev
+
+
+@pytest.mark.parametrize("rule,score,sev", [
+    ("MALPEDIA_Win_Redpepper_Auto", 75, 3),        # code-similarity rule: fired on OpenSSL
+    ("MALPEDIA_Win_Yokai_Auto", 75, 3),            # ... and on Microsoft's ucrtbased.dll
+    ("SIGNATURE_BASE_Brooxml_Hunting", 70, 3),     # a hunting rule, on a browser cache file
+    ("SIGNATURE_BASE_APT_MAL_LUA_Hunting_SKIPJACK_1", 90, 3),
+    ("MALPEDIA_Win_Example_Auto", 40, 2),          # never raised, only capped
+    ("CAPE_Risepro", 75, 4),                       # ordinary family rules keep their weight
+    ("SIGNATURE_BASE_Mimikatz_Strings", 90, 5),
+])
+def test_noisy_kinds_of_community_rule_are_capped_at_med(rule, score, sev):
+    assert yara_engine.forge_severity(score, rule) == sev
+
+
+def test_stale_community_rules_are_mentioned(tmp_path, monkeypatch, capsys):
+    import json as _json
+    import time as _time
+    from zscan import yara_engine
+    from zscan.cli import main
+    engine = yara_engine.YaraEngine(community=False)
+    assert engine.community_age_days() is None
+    engine.community = object()
+    engine.community_info = {"downloaded": _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(_time.time() - 45 * 86400))}
+    assert engine.community_age_days() == 45
+    engine.community_info = {"downloaded": "garbled"}
+    assert engine.community_age_days() is None
+
+    class Old(yara_engine.YaraEngine):
+        def community_age_days(self):
+            return 45
+    monkeypatch.setattr("zscan.cli.YaraEngine", Old)
+    f = tmp_path / "a.txt"
+    f.write_text("hello")
+    main([str(f)])
+    assert "community YARA rules are 45 days old" in capsys.readouterr().err
+    main([str(f), "--json"])
+    assert _json.loads(capsys.readouterr().out)["summary"]["community_rules_age_days"] == 45

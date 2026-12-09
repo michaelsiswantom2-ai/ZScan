@@ -3,18 +3,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, intel
+from . import __version__, intel, reports as report_formats
 from .config import cache_dir
-from .scanner import Scanner
+from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
+from . import autoruns as autoruns_mod
+from . import quarantine as quarantine_mod
+from . import seen as seen_files
+from .watch import Watcher
+from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
 from .yara_engine import FORGE_PACKS, YaraEngine, update_community
 
 SEV_LABEL = {1: "INFO", 2: "LOW", 3: "MED", 4: "HIGH", 5: "CRIT"}
 COLORS = {"clean": "\033[32m", "suspicious": "\033[33m", "malicious": "\033[31m", "error": "\033[35m", "skipped": "\033[90m"}
 RESET = "\033[0m"
+PROGRESS_EVERY = 30.0       # seconds between --progress lines
+
+
+RULES_STALE_DAYS = 30     # YARA-Forge publishes new rules every week or so
 
 
 def render_text(rep, verbose: bool, color: bool) -> str:
@@ -28,13 +40,27 @@ def render_text(rep, verbose: bool, color: bool) -> str:
         lines.append(f"    - skipped: {rep.skipped}")
         return "\n".join(lines)
     if verbose or v != "clean":
+        sig = rep.signature
+        signed = ""
+        if sig:
+            signed = f" signature={sig['status']}" + (f" ({sig['signer']})" if sig.get("signer") else "")
         lines.append(f"    type={rep.file_type} size={rep.size} entropy={rep.entropy} "
-                     f"sha256={rep.hashes.get('sha256', '')}")
+                     f"sha256={rep.hashes.get('sha256', '')}{signed}")
+        if rep.origin:
+            o = rep.origin
+            lines.append("    from the " + o.get("zone", "internet") + (f": {o['downloaded_from']}" if o.get("downloaded_from") else "")
+                         + (f"  (page {o['page']})" if o.get("page") else ""))
         for f in rep.findings:
             if f.severity == 1 and not verbose:
                 continue
             detail = f"  ({f.detail})" if f.detail else ""
-            lines.append(f"    [{SEV_LABEL[f.severity]:4}] {f.title}{detail}")
+            uncounted = f"  [not counted: {f.not_counted}]" if f.not_counted else ""
+            lines.append(f"    [{SEV_LABEL[f.severity]:4}] {f.title}{detail}{uncounted}")
+    if rep.unscanned:
+        # Say so even for "clean" files: a gap in coverage should never be silent.
+        shown = rep.unscanned[:3]
+        more = len(rep.unscanned) - len(shown)
+        lines.append("    ~ not fully scanned: " + "; ".join(shown) + (f" (+{more} more)" if more else ""))
     return "\n".join(lines)
 
 
@@ -59,16 +85,46 @@ def run_update(pack: str) -> int:
     try:
         path, n = intel.update_bazaar_list()
         print(f"MalwareBazaar recent hashes: {n} saved to {path}")
+    except intel.NoAuthKey as e:
+        print(f"note: skipped the MalwareBazaar hash list: {e}", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print(f"warning: could not fetch MalwareBazaar hash list: {e}", file=sys.stderr)
     print(f"Cache folder: {cache_dir()}")
     return 0 if ok else 3
 
 
+def run_update_ml() -> int:
+    try:
+        metas = update_models()
+    except MlUnavailable as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
+    except Exception as e:  # noqa: BLE001 - report any failure, e.g. no network
+        print(f"error: could not download the ML models: {e}", file=sys.stderr)
+        return 3
+    for kind, m in metas.items():
+        print(f"EMBER2024 {MODEL_LABELS[kind]} model: {m['trees']} trees, {m['bytes'] / 1e6:.1f} MB, "
+              f"sha256 {m['sha256'][:16]}...")
+    print(f"Cache folder: {cache_dir()}")
+    return 0
+
+
+def read_path_list(path: Path) -> list:
+    """Paths listed one per line. PowerShell 5 writes UTF-16 with `>` and UTF-8 with a BOM with
+    `Set-Content -Encoding utf8`, so both are read."""
+    raw = path.read_bytes()
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    return [Path(line.strip()) for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="zscan", description="Prototype static malware scanner "
                                  "(YARA + heuristics). Never executes scanned files.")
     ap.add_argument("paths", nargs="*", type=Path, help="files or directories to scan")
+    ap.add_argument("--files-from", type=Path, metavar="FILE",
+                    help="also scan the files and directories listed in FILE, one per line "
+                         "(UTF-8 or UTF-16; blank lines and lines starting with # are ignored)")
     ap.add_argument("-r", "--rules", action="append", type=Path,
                     help="YARA rule file or directory (repeatable; replaces the bundled rules)")
     ap.add_argument("--no-community", action="store_true",
@@ -78,27 +134,108 @@ def main(argv=None) -> int:
                          "recent-hash list into the cache, then exit unless paths are given")
     ap.add_argument("--rule-pack", choices=FORGE_PACKS, default="core",
                     help="YARA-Forge package for --update (default core; full is noisier)")
+    ap.add_argument("--ml", action="store_true",
+                    help="also score ELF, PDF and APK files with machine-learning models trained on the "
+                         "EMBER2024 dataset (needs `pip install 'zscan[ml]'` and `zscan --update-ml`). "
+                         "A statistical guess about unseen files: it adds hints, never a verdict on its own.")
+    ap.add_argument("--ml-threshold", type=float, default=None, metavar="T",
+                    help=f"model score from which a file is reported as suspicious (0.5 to 1, default "
+                         f"{DEFAULT_THRESHOLD}); scores up to 0.09 below it are reported as a weak hint")
+    ap.add_argument("--update-ml", action="store_true",
+                    help="download the EMBER2024 ELF, PDF and APK models (about 11 MB, Hugging Face) "
+                         "into the cache, then exit unless paths are given")
     ap.add_argument("--no-unpack", action="store_true", help="don't look inside zip/tar/gzip files")
+    ap.add_argument("--no-signatures", action="store_true",
+                    help="don't check Windows signatures: signed programs then count like unsigned ones")
     ap.add_argument("--hashlist", action="append", type=Path, default=[],
                     help="file of known-bad hashes, one per line (repeatable)")
     ap.add_argument("--intel", action="store_true",
                     help="look up SHA-256 hashes online: CIRCL hashlookup, plus MalwareBazaar "
                          "and VirusTotal when MALWAREBAZAAR_API_KEY / VT_API_KEY are set. "
                          "Only hashes are sent, never file contents.")
-    ap.add_argument("--json", action="store_true", help="emit JSON report")
+    ap.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
+                    help="scan with N worker processes (0 = one per CPU core; default 1)")
+    ap.add_argument("--json", action="store_true", help="emit JSON report (same as --format json)")
+    ap.add_argument("--format", choices=("text", "json", "sarif", "html"), default=None,
+                    help="report format: text (default), json (every file), sarif (SARIF 2.1.0 for "
+                         "code-scanning tools) or html (a page to open in a browser); sarif and html "
+                         "list only flagged, unreadable and not fully scanned files")
     ap.add_argument("-v", "--verbose", action="store_true", help="show details for clean files too")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print non-clean files")
     ap.add_argument("--max-size", type=int, default=64, help="skip files larger than N MiB (default 64)")
+    ap.add_argument("-o", "--output", type=Path, metavar="FILE",
+                    help="write the report to FILE (UTF-8) instead of the screen; the summary is shown too")
+    ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
+                    help="leave out files and folders matching PATTERN (repeatable). Without a slash "
+                         "it matches a name anywhere (node_modules, *.iso); with one, the whole path "
+                         "(*/build/*, C:\\Games\\*). Everything left out is counted in the summary")
+    ap.add_argument("--skip-unchanged", action="store_true",
+                    help="don't read files again that scanned clean last time and have not changed since "
+                         "(same size, times and rules; at most 30 days ago). Makes repeat scans of a "
+                         "drive much faster; see the README for what it can miss")
+    ap.add_argument("--autoruns", action="store_true",
+                    help="also list what starts by itself (Run keys, Startup folder, scheduled tasks; cron, "
+                         "systemd, autostart, shell profiles), flag risky command lines and scan the files "
+                         "they start. Read-only: nothing is changed or disabled")
+    ap.add_argument("--watch", action="store_true",
+                    help="keep watching the given folders and scan each file that arrives or changes, "
+                         "once it has stopped changing (until Ctrl-C); for folders like Downloads")
+    ap.add_argument("--interval", type=float, default=5.0, metavar="SECONDS",
+                    help="with --watch: seconds between looks at the folders (default 5)")
+    ap.add_argument("--scan-existing", action="store_true",
+                    help="with --watch: scan the files already there too, not only new ones")
+    ap.add_argument("--quarantine", action="store_true",
+                    help="move files found malicious into ZScan's quarantine folder (scrambled, restorable); "
+                         "never suspicious files or files in system folders")
+    ap.add_argument("--quarantine-list", action="store_true", help="list quarantined files and exit")
+    ap.add_argument("--restore", metavar="ID", help="put a quarantined file back where it was, and exit")
+    ap.add_argument("--restore-to", metavar="PATH", help="with --restore: put it here instead")
+    ap.add_argument("--quarantine-delete", metavar="ID", help="delete a quarantined file for good, and exit")
+    ap.add_argument("--progress", action="store_true",
+                    help=f"print a progress line to stderr every {PROGRESS_EVERY:g} seconds (for long scans)")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--version", action="version", version=f"zscan {__version__}")
     a = ap.parse_args(argv)
+    if a.json and a.format not in (None, "json"):
+        ap.error("--json and --format %s don't go together" % a.format)
+    a.format = "json" if a.json else (a.format or "text")
+    a.json = a.format != "text"     # every structured format keeps the screen free of notes
+    _never_fail_on_odd_names()
+    if a.files_from:
+        try:
+            a.paths += read_path_list(a.files_from)
+        except (OSError, UnicodeError) as e:
+            ap.error(f"--files-from: cannot read {a.files_from}: {getattr(e, 'strerror', None) or e}")
 
+    if a.restore_to and not a.restore:
+        ap.error("--restore-to only makes sense together with --restore")
+    if a.quarantine_list or a.restore or a.quarantine_delete:
+        return _quarantine_command(a)
+    code = 0
     if a.update:
         code = run_update(a.rule_pack)
+    if a.update_ml:
+        code = max(code, run_update_ml())
+    if (a.update or a.update_ml) and not a.paths and not a.autoruns:
+        return code
+    a.autorun_entries = []
+    if a.autoruns:
+        if a.watch:
+            ap.error("--autoruns and --watch don't go together")
+        a.autorun_entries = autoruns_mod.collect()
+        a.paths += autoruns_mod.files_to_scan(a.autorun_entries)
         if not a.paths:
-            return code
-    if not a.paths:
-        ap.error("give at least one file or directory to scan (or --update)")
+            print("note: no auto-start entries with files to scan were found", file=sys.stderr)
+    if not a.paths and not a.autoruns:
+        ap.error("give at least one file or directory to scan (or --update / --update-ml)")
+    if (a.interval != 5.0 or a.scan_existing) and not a.watch:
+        ap.error("--interval and --scan-existing only make sense together with --watch")
+    if a.watch and a.format in ("sarif", "html"):
+        ap.error("--watch writes text or JSON Lines (--json), not %s" % a.format)
+    if a.watch and not a.interval > 0:
+        ap.error("--interval must be more than 0 seconds")
+    if a.ml_threshold is not None and not a.ml:
+        ap.error("--ml-threshold only makes sense together with --ml")
 
     engine = YaraEngine(a.rules, community=not a.no_community)
     if engine.error:
@@ -106,6 +243,12 @@ def main(argv=None) -> int:
     if engine.community is None and not a.no_community and not a.json:
         print("note: community YARA rules not installed; run `zscan --update` to add them",
               file=sys.stderr)
+
+    age = engine.community_age_days()
+    if age is not None and age > RULES_STALE_DAYS and not a.json:
+        print(f"note: the community YARA rules are {age} days old; run `zscan --update` for the latest",
+              file=sys.stderr)
+    a.rules_age = age
 
     hash_list = None
     lists = a.hashlist + intel.default_hash_lists()
@@ -115,47 +258,361 @@ def main(argv=None) -> int:
     if online and not a.json:
         print(f"intel: looking up hashes with {', '.join(online.sources)}", file=sys.stderr)
 
-    scanner = Scanner(engine, max_bytes=a.max_size * 1024 * 1024, unpack=not a.no_unpack,
-                      hash_list=hash_list, online=online)
-    color = sys.stdout.isatty() and not a.no_color
+    scorer = None
+    if a.ml:
+        try:
+            scorer = MlScorer(DEFAULT_THRESHOLD if a.ml_threshold is None else a.ml_threshold)
+        except (MlUnavailable, ValueError) as e:
+            print(f"error: --ml: {e}", file=sys.stderr)
+            return 3
+        if not a.json:
+            print(f"ml: scoring {', '.join(MODEL_LABELS[k] for k in scorer.models)} files with EMBER2024 "
+                  f"models (suspicious from {scorer.threshold:g})", file=sys.stderr)
 
-    reports = []
-    counts = {"clean": 0, "suspicious": 0, "malicious": 0, "skipped": 0, "error": 0}
+    scanner = Scanner(engine, max_bytes=a.max_size * 1024 * 1024, unpack=not a.no_unpack,
+                      hash_list=hash_list, online=online, ml=scorer, signatures=not a.no_signatures)
+
+    scanner.exclude = a.exclude
+    scanner.seen = None
+    if a.skip_unchanged and not a.watch:
+        if online:
+            print("note: --skip-unchanged is off with --intel: online answers can change for any file",
+                  file=sys.stderr)
+        else:
+            options = {"unpack": not a.no_unpack, "max_size": a.max_size, "signatures": not a.no_signatures,
+                       "ml": [scorer.threshold, sorted(seen_files._file_sig(p) for p in
+                                                       scorer.directory.glob("*"))] if scorer else None}
+            try:
+                scanner.seen = seen_files.SeenFiles(seen_files.fingerprint(engine, lists, options))
+            except Exception as e:  # noqa: BLE001 - a broken cache must never stop a scan
+                print(f"warning: --skip-unchanged unavailable ({e}); scanning everything", file=sys.stderr)
+    paths, missing = [], 0
     for target in a.paths:
         if not target.exists():
             print(f"error: {target} does not exist", file=sys.stderr)
-            counts["error"] += 1
-            continue
-        for rep in scanner.scan(target):
+            missing += 1
+        else:
+            paths.append(target)
+
+    out = sys.stdout
+    if a.output:
+        try:
+            out = open(a.output, "w", encoding="utf-8", errors="backslashreplace")
+        except OSError as e:
+            print(f"error: cannot write {a.output}: {e.strerror or e}", file=sys.stderr)
+            return 3
+    try:
+        if a.watch:
+            return _watch(a, scanner, paths, out)
+        return _scan_and_report(a, scanner, paths, missing, out)
+    finally:
+        if out is not sys.stdout:
+            out.close()
+            remember_report(a.output)    # it quotes findings, so later scans would flag it
+
+
+def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int:
+    color = out.isatty() and not a.no_color
+    reports = []
+    partial = 0
+    counts = {"clean": 0, "suspicious": 0, "malicious": 0, "skipped": 0, "error": missing}
+    skipped_why: Counter = Counter()
+    signed_quiet = 0            # validly signed programs not flagged only because of their signature
+    unreadable: list = []       # folders that could not be opened, so their files went unscanned
+    crashed: list = []          # files that crashed a scan worker, so they went unscanned
+    own: list = []              # skipped as ZScan's own files: listed, so nothing hides there unseen
+    cloud: Counter = Counter()  # cloud-only files per folder
+    stopped = None              # why the scan ended early, if it did
+    to_quarantine: list = []    # (path, sha256, findings) of malicious files, for --quarantine
+    jobs = (os.cpu_count() or 1) if a.jobs == 0 else max(1, a.jobs)
+    if len(paths) == 1 and paths[0].is_file():
+        jobs = 1    # starting workers for a single file only slows it down
+    # Don't scan the report while writing it.
+    report_path = os.path.normcase(os.path.abspath(a.output)) if a.output else None
+
+    def note_unreadable(e: OSError) -> None:
+        unreadable.append(f"{e.filename}: {e.strerror or e}")
+
+    seen = getattr(scanner, "seen", None)
+    keys: dict = {}             # path -> metadata before its scan, for --skip-unchanged
+
+    def all_files():
+        for target in paths:
+            for p in scanner.iter_paths(target, on_error=note_unreadable):
+                if report_path is None or os.path.normcase(os.path.abspath(p)) != report_path:
+                    if seen is not None:
+                        unchanged, key = seen.check(p)
+                        if unchanged:
+                            continue
+                        keys[str(p)] = key
+                    yield p
+
+    started = last = time.monotonic()
+    try:
+        for rep in scanner.scan_many(all_files(), jobs):
+            if seen is not None:
+                seen.record(rep.path, keys.pop(rep.path, None), rep)
             counts[rep.verdict] += 1
-            if a.json:
+            if a.quarantine and rep.verdict == "malicious" and not rep.skipped and rep.hashes.get("sha256"):
+                to_quarantine.append((rep.path, rep.hashes["sha256"],
+                                      [f for n in rep.iter_tree() for f in n.findings
+                                       if f.severity >= 4 and not f.not_counted]))
+            partial += rep.partly_scanned
+            if rep.verdict == "clean" and rep.verdict_if_all_counted != "clean":
+                signed_quiet += 1
+            if rep.skipped:
+                skipped_why[rep.skipped] += 1
+            if rep.error == CRASHED:
+                crashed.append(rep.path)
+            elif rep.skipped == OWN_FILE:
+                own.append(rep.path)
+            elif rep.skipped == CLOUD_ONLY:
+                cloud[_top_folder(rep.path)] += 1
+            if a.progress and time.monotonic() - last >= PROGRESS_EVERY:
+                last = time.monotonic()
+                print(f"progress: {sum(counts.values()):,} files in {_minutes(last - started)} "
+                      f"({counts['malicious']} malicious, {counts['suspicious']} suspicious, "
+                      f"{counts['error']} unreadable); now at {rep.path}", file=sys.stderr, flush=True)
+            if a.format == "json":
                 reports.append(rep)
                 continue
+            if a.json:      # sarif, html: keep only what the report will list
+                if report_formats.worth_listing(rep):
+                    reports.append(rep)
+                continue
             for node in rep.iter_tree():
-                if node is not rep and node.verdict == "clean" and not a.verbose:
+                if node is not rep and node.verdict == "clean" and not a.verbose and not node.unscanned:
                     continue  # clean archive members stay quiet
-                if a.quiet and node.verdict in ("clean", "skipped"):
+                if a.quiet and node.verdict in ("clean", "skipped") and not node.unscanned:
                     continue
-                print(render_text(node, a.verbose, color))
+                print(render_text(node, a.verbose, color), file=out)
+    except WorkerCrashed as e:
+        # Still write the summary: everything before this point was scanned properly.
+        stopped = f"the scan stopped early: {e}"
+        print(f"error: {stopped}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        if seen is not None:
+            seen.close()        # keep what was learnt so far
+        return 130
 
-    if online:
-        online.save_cache()
-        for w in online.warnings:
+    moved = _quarantine_files(to_quarantine) if a.quarantine else []
+
+    unchanged = seen.hits if seen is not None else 0
+    if seen is not None:
+        seen.close()
+    if scanner.online:
+        scanner.online.save_cache()
+        for w in scanner.online.warnings:
             print(f"warning: {w}", file=sys.stderr)
 
     if a.json:
-        json.dump({"summary": counts, "files": [to_dict(r) for r in reports]}, sys.stdout, indent=2)
-        print()
+        summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
+                       signed_not_flagged=signed_quiet,
+                       unreadable_folders=len(unreadable), crashed=len(crashed), stopped_early=stopped,
+                       excluded=len(scanner.excluded), unchanged_not_read=unchanged,
+                       community_rules_age_days=getattr(a, "rules_age", None))
+        extra = {"autoruns": [dict(where=e.where, command=e.command, program=e.program,
+                                   findings=[asdict(f) for f in e.findings()]) for e in a.autorun_entries],
+                 "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
+                 "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders,
+                 "excluded": scanner.excluded,
+                 "quarantine": [dict(path=r.path, moved=r.moved, detail=r.detail) for r in moved]}
+        if a.format == "sarif":
+            report_formats.write_sarif(reports, summary, out)
+        elif a.format == "html":
+            report_formats.write_html(reports, summary, extra, ", ".join(str(p) for p in paths),
+                                      _minutes(time.monotonic() - started), out)
+        else:
+            json.dump(dict({"summary": summary, "files": [to_dict(r) for r in reports]}, **extra), out, indent=2)
+            print(file=out)
+        if out is not sys.stdout:
+            print(f"{a.format} report written to {a.output}: " + ", ".join(f"{v} {k}" for k, v in counts.items()),
+                  file=sys.stderr)
     else:
+        if unreadable:
+            print(f"\nFolders that could not be opened ({len(unreadable)}), so the files in them were not scanned:",
+                  file=out)
+            for line in unreadable[:20]:
+                print(f"    {line}", file=out)
+            if len(unreadable) > 20:
+                print(f"    ... and {len(unreadable) - 20} more", file=out)
+        if crashed:
+            # Usually a bug in a native library (YARA, a decompressor) hit by an odd file.
+            print(f"\nFiles that crashed a scan worker ({len(crashed)}), so they were not scanned:", file=out)
+            for path in crashed:
+                print(f"    {path}", file=out)
+        if own:
+            print(f"\nSkipped as ZScan's own files ({len(own)}), recognised by exact content:", file=out)
+            for path in own[:20]:
+                print(f"    {path}", file=out)
+            if len(own) > 20:
+                print(f"    ... and {len(own) - 20} more", file=out)
+        if cloud:
+            print("\nCloud-only files (not downloaded, so not scanned), by folder:", file=out)
+            for folder, n in cloud.most_common(10):
+                print(f"    {folder} ({n:,})", file=out)
+            if len(cloud) > 10:
+                print(f"    ... and {len(cloud) - 10} more folders", file=out)
+        if a.autoruns:
+            risky = [(e, e.findings()) for e in a.autorun_entries]
+            risky = [(e, fs) for e, fs in risky if fs]
+            print(f"\nStarts automatically: {len(a.autorun_entries)} entries; their files are scanned above"
+                  + (f"; {len(risky)} with a risky command line:" if risky else "; none with a risky command line"),
+                  file=out)
+            shown = [(e, e.findings()) for e in a.autorun_entries] if a.verbose else risky
+            for e, fs in shown:
+                print(f"    {e.where}\n        {e.command[:300]}", file=out)
+                for f in fs:
+                    print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}", file=out)
+        if moved:
+            done = [r for r in moved if r.moved]
+            print(f"\nQuarantine: {len(done)} of {len(moved)} malicious file(s) moved to {quarantine_mod.folder()}"
+                  " (zscan --restore ID puts one back):", file=out)
+            for r in moved:
+                print(f"    {'moved' if r.moved else 'NOT moved'}: {r.path}  [{r.detail}]", file=out)
+        if scanner.excluded:
+            print(f"\nLeft out by --exclude ({len(scanner.excluded)}; folders end with {os.sep}):", file=out)
+            for path in scanner.excluded[:20]:
+                print(f"    {path}", file=out)
+            if len(scanner.excluded) > 20:
+                print(f"    ... and {len(scanner.excluded) - 20} more", file=out)
+        if scanner.system_folders:
+            print("\nLeft out as Linux system folders with no stored files (kernel views such as /proc):\n    "
+                  + ", ".join(scanner.system_folders), file=out)
+        if stopped:
+            print(f"\nNOTE: {stopped}. Files after the last one listed were not scanned.", file=out)
         total = sum(counts.values())
-        print(f"\nScanned {total} file(s): " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+        line = (f"Scanned {total} file(s) in {_minutes(time.monotonic() - started)}: "
+                + ", ".join(f"{v} {k}" for k, v in counts.items())
+                + (f"; {partial} not fully scanned" if partial else "")
+                + ("; skipped: " + ", ".join(f"{n} {why}" for why, n in skipped_why.most_common())
+                   if skipped_why else "")
+                + (f"; {signed_quiet} validly signed program(s) with only general warning signs "
+                   "not flagged" if signed_quiet else "")
+                + (f"; {unchanged:,} unchanged since an earlier clean scan, not read again"
+                   if unchanged else "")
+                + (f"; {len(scanner.excluded)} left out by --exclude" if scanner.excluded else "")
+                + (f"; {len(unreadable)} folder(s) could not be opened" if unreadable else "")
+                + (f"; {len(crashed)} file(s) crashed a scan worker" if crashed else "")
+                + ("; STOPPED EARLY" if stopped else ""))
+        print("\n" + line, file=out)
+        if out is not sys.stdout:
+            print(line + f"\nreport written to {a.output}", file=sys.stderr)
 
-    # Exit codes: 0 clean, 1 suspicious, 2 malicious found, 3 errors only
+    # Exit codes: 0 clean, 1 suspicious, 2 malicious found, 3 errors only,
+    # 4 the scan stopped early (what it reported is only part of the files)
+    if stopped:
+        return 4
     if counts["malicious"]:
         return 2
-    if counts["suspicious"]:
+    if counts["suspicious"] or any(e.findings() for e in getattr(a, "autorun_entries", [])):
         return 1
-    return 3 if counts["error"] else 0
+    return 3 if counts["error"] or unreadable else 0
+
+
+def _watch(a, scanner: Scanner, folders: list, out) -> int:
+    """Scan files as they arrive in `folders`, until Ctrl-C. Text, or one JSON object per line."""
+    color = out.isatty() and not a.no_color
+    report_path = os.path.normcase(os.path.abspath(a.output)) if a.output else None
+
+    def walk(folder):
+        for p in scanner.iter_paths(folder):
+            if report_path is None or os.path.normcase(os.path.abspath(p)) != report_path:
+                yield p
+
+    watcher = Watcher(folders, walk, scan_existing=a.scan_existing)
+    print(f"watching {len(folders)} folder(s), looking every {a.interval:g} s"
+          + ("; malicious files go to quarantine" if a.quarantine else "") + "; press Ctrl-C to stop",
+          file=sys.stderr, flush=True)
+    found = {"malicious": 0, "suspicious": 0}
+    scanned = 0
+    try:
+        while True:
+            for path in watcher.poll():
+                rep = scanner.scan_file(path)
+                scanned += 1
+                if rep.verdict in found:
+                    found[rep.verdict] += 1
+                moved = None
+                if a.quarantine and rep.verdict == "malicious" and not rep.skipped and rep.hashes.get("sha256"):
+                    [moved] = _quarantine_files([(rep.path, rep.hashes["sha256"],
+                                                  [f for n in rep.iter_tree() for f in n.findings
+                                                   if f.severity >= 4 and not f.not_counted])]) or [None]
+                if a.json:
+                    extra = {"quarantine": dict(moved=moved.moved, detail=moved.detail)} if moved else {}
+                    out.write(json.dumps(dict(to_dict(rep), scanned_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                              **extra)) + "\n")
+                else:
+                    stamp = time.strftime("%H:%M:%S")
+                    for node in rep.iter_tree():
+                        if node is not rep and node.verdict == "clean" and not a.verbose and not node.unscanned:
+                            continue
+                        if a.quiet and node.verdict in ("clean", "skipped") and not node.unscanned:
+                            continue
+                        print(f"[{stamp}] " + render_text(node, a.verbose, color), file=out)
+                    if moved:
+                        print(f"[{stamp}] quarantine: {'moved' if moved.moved else 'NOT moved'}: {rep.path}  "
+                              f"[{moved.detail}]", file=out)
+                out.flush()
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print(f"\nstopped watching: {scanned} file(s) scanned, {found['malicious']} malicious, "
+              f"{found['suspicious']} suspicious", file=sys.stderr)
+    return 2 if found["malicious"] else 1 if found["suspicious"] else 0
+
+
+def _quarantine_files(items: list) -> list:
+    out = []
+    for path, sha256, findings in items:
+        if os.path.isfile(path):
+            out.append(quarantine_mod.quarantine(path, sha256, findings))
+    return out
+
+
+def _quarantine_command(a) -> int:
+    try:
+        if a.restore:
+            print(f"restored to {quarantine_mod.restore(a.restore, a.restore_to)}")
+        elif a.quarantine_delete:
+            print(f"deleted for good: the quarantined copy of {quarantine_mod.delete(a.quarantine_delete)}")
+        else:
+            notes = quarantine_mod.entries()
+            if a.json:
+                json.dump(notes, sys.stdout, indent=2)
+                print()
+            elif not notes:
+                print(f"quarantine is empty ({quarantine_mod.folder()})")
+            for n in ([] if a.json else notes):
+                print(f"{n['id']}  {n['quarantined_at']}  {n['original_path']}")
+                for f in n.get("findings", [])[:3]:
+                    print(f"    {f}")
+    except (quarantine_mod.QuarantineError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _top_folder(path: str, depth: int = 4) -> str:
+    """The first few levels of a file's folder, e.g. C:\\Users\\name\\OneDrive."""
+    parts = Path(path).parent.parts
+    return str(Path(*parts[:depth])) if parts else path
+
+
+def _minutes(seconds: float) -> str:
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}"
+
+
+def _never_fail_on_odd_names() -> None:
+    """A file name the console cannot show (say, Thai on an English Windows code page, or
+    undecodable bytes on Linux) must not end a long scan: print such characters as escapes."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 if __name__ == "__main__":
