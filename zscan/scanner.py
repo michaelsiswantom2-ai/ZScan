@@ -11,7 +11,8 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import analysis, documents, lnk, motw, msi, obfuscation, phishing, pyinstaller, signature, smuggling
+from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
+               regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -345,6 +346,14 @@ class Scanner:
             f += documents.rtf_findings(data)
         elif rep.file_type == "lnk":
             f += lnk.lnk_findings(data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= shellfiles.MAX_SIZE:
+            f += shellfiles.findings(data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= msc.MAX_SIZE:
+            f += msc.findings(data)
+        if rep.file_type in ("text", "script"):
+            f += packages.findings(rep.path, data)
+        if rep.file_type in ("text", "script", "data") and rep.size <= regfile.MAX_SIZE:
+            f += regfile.findings(data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
         if rep.file_type == "pe":
@@ -370,6 +379,8 @@ class Scanner:
                     rep.findings += disk_image_findings(rep, len(data))
                 elif rep.file_type == "onenote":
                     rep.findings += onenote_findings(rep)
+                elif rep.file_type == "chm":
+                    rep.findings += chm.chm_findings(data)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
@@ -382,6 +393,10 @@ class Scanner:
                 self._unpack(rep, data, budget, depth, kind="msi")
             if rep.file_type in ("text", "script") and smuggling.has_script(data):
                 self._smuggled(rep, data, budget, depth)
+            if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
+                self._scriptlet(rep, data, budget, depth)
+            if rep.file_type in ("text", "script", "data") and rep.size <= wmi.MAX_SIZE:
+                self._mof(rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
@@ -399,6 +414,28 @@ class Scanner:
                 rep.unscanned.append(f"{smuggling.member_name(i, kind)}: not scanned (size or depth limit)")
                 continue
             rep.children.append(self.analyze_bytes(raw, name, budget, depth + 1))
+
+    def _scriptlet(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """A Windows Script Component: its script blocks are scanned as scripts."""
+        found = scriptlet.scripts(data)
+        rep.findings += scriptlet.findings(data, found)
+        for i, (lang, code) in enumerate(found, 1):
+            raw = code.encode("utf-8")
+            name = scriptlet.member_name(i, lang)
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
+
+    def _mof(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """WMI subscriptions in a MOF file; a script consumer's script is scanned as a script."""
+        found, scripts = wmi.analyse(data)
+        rep.findings += found
+        for name, raw in scripts:
+            if depth >= self.limits.max_depth or not budget.take(len(raw)):
+                rep.unscanned.append(f"{name}: not scanned (size or depth limit)")
+                continue
+            rep.children.append(self.analyze_bytes(raw, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
 
     def _appended(self, rep: FileReport, data: bytes, extra: analysis.Appended, budget: Budget,
                   depth: int) -> None:
