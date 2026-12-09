@@ -127,9 +127,21 @@ anything:
 - Windows: the Run and RunOnce keys (per user and machine, 32- and 64-bit, and the policy Run key),
   both Startup folders, every scheduled task's command and arguments, and services and drivers set
   to start at boot, system start or automatically (`\SystemRoot\...` and `\??\` image paths are
-  resolved, so the driver files themselves are scanned and their signatures checked).
+  resolved, so the driver files themselves are scanned and their signatures checked). Also
+  start-up values that Windows sets itself and malware changes (Winlogon Shell and Userinit,
+  AppInit_DLLs, Command Processor AutoRun, the logon-script value), listed and MED only when they
+  differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
+  named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
+  which are scanned but not a warning by themselves.
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+  listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
+  can read every site and use cookies, web requests, scripting, the debugger or a native helper is
+  MED: that is how infostealers and ad injectors sideload themselves.
 - Linux: `/etc/crontab`, `/etc/cron.d`, user crontabs, systemd services (system and user), XDG
-  autostart entries, shell start-up files and `/etc/ld.so.preload`.
+  autostart entries, shell start-up files (bash, zsh, fish, `/etc/profile.d`), the scripts run as
+  root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
+  when a device appears), `command="..."` options on SSH keys (run at each login with that key, for
+  you and root) and `/etc/ld.so.preload`.
 
 The program each entry starts (for a shell or script host, the script it runs) and the file that
 defines the entry are scanned like any other file. Entries whose command line has a first-stage
@@ -332,7 +344,11 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   the SmartScreen bypass CVE-2024-21412) or a handler scheme such as `search-ms:` is HIGH, and so is a
   library or search connector that shows a remote share or WebDAV folder. An icon path on another
   computer (`IconFile=\\server\x.ico`) is MED: Explorer connects there as soon as the folder is
-  shown and sends the Windows sign-in hash. Web links and paths on this computer are left alone.
+  shown and sends the Windows sign-in hash. So is a Windows theme (`.theme`, also inside a
+  `.themepack`) whose wallpaper or other path is on another computer (CVE-2024-21320), and a
+  ClickOnce shortcut (`.appref-ms`) or deployment manifest (`.application`), which downloads an
+  app from a web server and starts it (the detail says when the manifest is not signed). Web
+  links and paths on this computer are left alone.
 - **Management Console files (`.msc`)**: an XML console that mmc.exe opens with administrator
   tools at hand, mailed (often as `Report.pdf.msc`) because one double-click runs code. A string
   that uses the `res://apds.dll/redirect.html` script flaw (GrimResource) or a `javascript:` /
@@ -346,6 +362,25 @@ Many programs carry data after their last section. ZScan looks at the first MiB 
   `exec`s decoded data (base64, zlib, marshal, hex), or downloads and then runs something, is HIGH;
   a .pth start-up line that starts processes or connects out is MED. Checked on every
   package.json, setup.py and .pth file on a development machine (1,059 files): none flagged.
+- **Registry files (`.reg`)**: one double-click (and one prompt) writes every value in them.
+  ZScan parses them as text (REGEDIT4 or 5.00, ANSI or UTF-16, `hex(2):` values decoded) and
+  reports auto-start values (Run keys, Winlogon Shell/Userinit, Image File Execution Options
+  Debugger, AppInit_DLLs, Command Processor AutoRun, Active Setup, service ImagePath, the
+  ms-settings open command used to bypass UAC) as MED, HIGH when the command has a first-stage
+  shape; turning Windows Defender off is HIGH; Defender exclusions and turning UAC off are MED. In
+  a large export (a hive backup, over 100 keys) ordinary auto-start entries are only INFO.
+- **Script components and AutoRun** (`.sct`, `.wsc`, `autorun.inf`): `regsvr32 /i:URL scrobj.dll`
+  runs a scriptlet's registration script through a signed Windows program ("Squiblydoo"). A
+  scriptlet is LOW and its script blocks are scanned as members (`update.sct!script-1.js`); one
+  whose script starts programs or downloads (WScript.Shell Run, XMLHTTP, ADODB.Stream, PowerShell)
+  is HIGH. An `autorun.inf` that offers a program in AutoPlay (discs and disk images) is LOW, and
+  HIGH when it starts a script or an interpreter with a risky command line.
+- **Excel add-ins and WMI subscriptions** (`.xll`, `.mof`): an XLL is a DLL that Excel loads and
+  calls (`xlAutoOpen`) when the file is opened, so a mailed one runs code with one double-click; a
+  DLL exporting Excel's add-in entry points is MED. A MOF file that binds a WMI event filter to a
+  command-line or script consumer sets up a permanent subscription that runs as SYSTEM whenever
+  the event fires, a favourite of fileless malware: HIGH, or MED when the binding is not in the
+  same file. A script consumer's script is scanned as a member (`x.mof!wmi-consumer-1.vbs`).
 - **HTML smuggling**: a web page or SVG image with script can carry a program, zip or disk image as
   a long base64 string and save it from inside the browser, so mail filters and proxies only ever
   see a web page. ZScan decodes base64 blobs (2 KiB and up, also when split into `"..." + "..."`
