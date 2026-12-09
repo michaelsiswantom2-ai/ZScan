@@ -114,3 +114,72 @@ def test_inside_a_zip(scanner, tmp_path):
     assert child.path.endswith("!Invoice.url")
     assert ("Internet shortcut opens a program from another computer", 4) in shell(child)
     assert rep.verdict != "clean"
+
+
+THEME = """; Copyright example
+[Theme]
+DisplayName=Autumn
+BrandImage=%s
+
+[Control Panel\\Desktop]
+Wallpaper=%s
+TileWallpaper=0
+
+[VisualStyles]
+Path=%%SystemRoot%%\\resources\\themes\\Aero\\Aero.msstyles
+ColorStyle=NormalColor
+"""
+
+
+def test_theme_with_remote_wallpaper_is_med(scanner, tmp_path):
+    data = (THEME % ("", "\\\\files.example.net\\share\\autumn.jpg")).encode()
+    [(title, sev)] = shell(scan(scanner, tmp_path, "Autumn.theme", data))
+    assert sev == 3 and title == "Windows theme file loads a file from another computer"
+
+
+def test_ordinary_theme_is_quiet(scanner, tmp_path):
+    data = (THEME % ("", "%SystemRoot%\\web\\wallpaper\\Windows\\img0.jpg")).encode()
+    assert shell(scan(scanner, tmp_path, "aero.theme", data)) == []
+
+
+def test_themepack_is_unpacked(scanner, tmp_path):
+    from samples import build_cab
+    theme = (THEME % ("\\\\192.0.2.10\\x\\brand.png", "C:\\x.jpg")).encode()
+    rep = scan(scanner, tmp_path, "Autumn.themepack", build_cab({"Autumn.theme": theme}))
+    assert any(("Windows theme file loads a file from another computer", 3) in shell(c) for c in rep.iter_tree())
+
+
+def test_clickonce_shortcut_is_med(scanner, tmp_path):
+    text = ("https://files.example.net/app/Viewer.application#Viewer.application, Culture=neutral, "
+            "PublicKeyToken=0000000000000000, processorArchitecture=msil")
+    rep = scan(scanner, tmp_path, "Viewer.appref-ms", b"\xff\xfe" + text.encode("utf-16-le"))
+    assert shell(rep) == [("ClickOnce shortcut installs and runs an app from a web server", 3)]
+
+
+APPLICATION = """<?xml version="1.0" encoding="utf-8"?>
+<asmv1:assembly xsi:schemaLocation="urn:schemas-microsoft-com:asm.v1 assembly.adaptive.xsd" manifestVersion="1.0"
+  xmlns:asmv1="urn:schemas-microsoft-com:asm.v1" xmlns="urn:schemas-microsoft-com:asm.v2"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <assemblyIdentity name="Viewer.application" version="1.0.0.0" publicKeyToken="0000000000000000" language="neutral"
+    processorArchitecture="msil" xmlns="urn:schemas-microsoft-com:asm.v1" />
+  <deployment install="true" mapFileExtensions="true">
+    <deploymentProvider codebase="%s" />
+  </deployment>
+  <dependency><dependentAssembly dependencyType="install"
+    codebase="Application Files\\Viewer_1_0_0_0\\Viewer.exe.manifest" size="1234">
+    <assemblyIdentity name="Viewer.exe" version="1.0.0.0" /></dependentAssembly></dependency>
+</asmv1:assembly>
+"""
+
+
+def test_clickonce_manifest_from_a_server(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, "Viewer.application",
+               (APPLICATION % "https://files.example.net/Viewer.application").encode())
+    [(title, sev)] = shell(rep)
+    assert sev == 3 and title.startswith("ClickOnce deployment manifest")
+    assert "not signed" in [f for f in rep.findings if f.source == "shellfile"][0].detail
+
+
+def test_clickonce_manifest_on_this_computer_is_quiet(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, "Viewer.application", (APPLICATION % "file:///C:/Apps/Viewer.application").encode())
+    assert shell(rep) == []
