@@ -11,7 +11,8 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected archive sent with its password in the message is MED (see "Saved email" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
@@ -85,7 +86,7 @@ Scanned 3 file(s) in 0:00:00: 0 clean, 2 suspicious, 1 malicious, 0 skipped, 0 e
 A "clean" verdict only covers what zscan could look at. When it could not check something, it
 says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and keeps the verdict
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
-them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), and YARA rules that timed out.
+them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), email attachments that are only a link to a file stored elsewhere, and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
 ### Where a flagged file came from
@@ -486,6 +487,44 @@ disk, in a package's payload or in an archive, and with `--autoruns`. Warning si
 - it is named like Apple's own (`com.apple.*`) but starts a program from outside the folders macOS
   keeps its programs in (MED).
 
+### Saved email
+
+Most malware still arrives by mail, and a saved message carries its attachments inside it as base64
+text, where no file check sees them. ZScan recognises saved mail by its content, whatever the file
+is called:
+
+- `.eml` files (what Outlook, Thunderbird, Apple Mail and webmail save), Apple Mail's `.emlx`, and
+  mbox mailboxes (Thunderbird keeps each folder as one file, such as `Inbox`, with no extension; a
+  patch made by `git format-patch` is one too, and is still read line by line);
+- Outlook items (`.msg`): the message's properties in an OLE file, each attachment in a storage of
+  its own;
+- `winmail.dat` (TNEF), the bundle Outlook sends attachments in to other mail programs.
+
+Each body and attachment becomes a member and gets every check a file on disk gets:
+`invoice.eml!body.html`, `invoice.eml!Invoice.zip!Invoice.pdf.js`. A forwarded message, an Outlook
+item attached to another, and an attached `winmail.dat` or `.msg` are opened in place, their parts
+named after them (`invoice.eml!Fwd Invoice.eml/Invoice.zip`); a mailbox's messages are
+`message-1/`, `message-2/` and so on. Parts without a file name get one (`part-1.png`). Nothing is
+fetched: links and remote pictures are only read as text.
+
+Warning signs of the message itself, which count once, at the strongest:
+
+- an attachment that runs code when opened: a script (`.js`, `.vbs`, `.wsf`, `.ps1`, `.bat`...), a
+  shortcut (`.lnk`), `.hta`, a Help file (`.chm`), `.scr`, `.cpl` or an Excel add-in (`.xll`): HIGH;
+- a program or installer (`.exe`, `.msi`, `.jar`, `.apk`, `.dmg`, `.pkg`..., or a program under
+  another name), a disk image (`.iso`, `.img`, `.vhd`), a OneNote notebook, or a shortcut,
+  connection or settings file (`.url`, `.rdp`, `.reg`, `.inf`, `.library-ms`, `.iqy`...): MED;
+- a web page (`.html`, `.svg`, `.mht`): LOW;
+- files of the first two kinds inside an attached archive count the same, however deep
+  (`Notice.zip > inner.zip > doc_notice.js`). Empty files are left out;
+- a password-protected archive sent with its password in the message ("Password: 4471", "the
+  password for the zip is 4471", and the same in German, French, Spanish, Portuguese, Italian,
+  Dutch, Polish, Russian, Turkish, Chinese, Japanese, Korean, Thai, Indonesian and Vietnamese): MED.
+  The password is there so that mail filters can't look inside.
+
+The sender, subject and number of attachments are noted as INFO. With `--no-unpack` a saved
+message is read as plain text.
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -729,8 +768,8 @@ pip install -e '.[test,ml]' && pytest   # without the ml extra, the ML tests are
 ```
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
-string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, scripts
-with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
+email (messages, mailboxes, Outlook items and `winmail.dat`), scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -753,6 +792,9 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | ELF reader against `readelf` | Sections, segment flags and imports agree on 1,500 real binaries |
 | Mach-O reader against LLVM's `llvm-nm` and `llvm-otool` | Imports and libraries agree on all 162 parts of 142 real Mac binaries (Node.js, CMake, uv, ruff, Go programs, and the compiled parts of NumPy, OpenCV, Pillow, gRPC, ONNX Runtime and other Python packages); the 110,171 signed pages all match their signatures |
 | Those packages scanned whole (6,867 files) | 0 flagged. One LOW: a library in a Python package that still searches its build folder `/tmp/zmq/lib` |
+| Saved email: 32 real messages from the mail-parser project's tests (newsletters, bounces, deliberately malformed mail, spam, an Outlook `.msg`) | 4 are phishing mails that carry malware (a `.js` in a zip in a zip, twice; an `.exe` in a zip, twice): all 4 suspicious, the other 28 clean. ZScan 0.37 found all 32 clean |
+| Recognising saved mail by its content, on the whole machine (199,751 files, none of them mail) | None taken for mail |
+| `winmail.dat` reader against the tnefparse project's 19 test files | Same attachment names on all 18 it lists (the 19th only holds an attached distribution list), every compressed RTF body unpacks to its stated size with a matching checksum, and all 19 scan clean |
 | Installer package reader against `bsdtar` | Packages, xar archives (no compression, gzip, bzip2, xz) and cpio archives (odc and newc) made by bsdtar give the same files, and bsdtar reads and verifies the test packages zscan's tests build |
 
 With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
@@ -769,6 +811,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - Mac signatures: the code is checked against its signature, but not who signed it (no certificate
   chain, revocation or notarisation check). Installer packages show who signed them, unchecked too.
 - Mac login items (Background Task Management) are not listed by `--autoruns`.
+- Saved email: Outlook data files (`.pst`, `.ost`) are not opened, and a mailbox over 64 MiB is
+  skipped like any other big file. In Outlook items, embedded objects other than packaged files (an
+  embedded Word document, say) are listed as not scanned. Links are not followed, so a file a
+  message only links to is not seen.
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
