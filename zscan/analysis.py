@@ -141,6 +141,11 @@ MAGIC = [
     (b"MSCF\0\0\0\0", "cab"),
     (b"ITSF\x03\0\0\0", "chm"),
     (b"ITSF\x02\0\0\0", "chm"),
+    (b"xar!\0\x1c", "xar"),               # Mac installer packages (.pkg), .xip
+    (b"070707", "cpio"),                   # the Payload and Scripts of a .pkg, unpacked
+    (b"070701", "cpio"),
+    (b"070702", "cpio"),
+    (b"pbzx", "pbzx"),                     # Apple's chunked xz, around a cpio archive
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
 

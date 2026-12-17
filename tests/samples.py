@@ -1029,3 +1029,168 @@ def build_fat(parts, wide=False) -> bytes:
             struct.pack(">iiIII", cpu, sub, offset, len(part), 14)
         body += part.ljust(-(-len(part) // 0x4000) * 0x4000, b"\0")
     return head.ljust(at, b"\0") + body
+
+
+# ---------------------------------------------------------------- Mac installer packages
+
+
+def build_cpio(files, fmt="odc") -> bytes:
+    """A cpio archive ("odc": the portable octal form Apple's Payload uses, or "newc"). `files`
+    holds (name, data) pairs; data None makes a directory."""
+    out, ino = b"", 1
+    for name, data in list(files) + [("TRAILER!!!", b"")]:
+        mode = 0o040755 if data is None else (0o100755 if name != "TRAILER!!!" else 0)
+        body = data or b""
+        raw = name.encode() + b"\0"
+        if fmt == "odc":
+            out += b"070707" + b"".join(b"%06o" % v for v in (0, ino, mode, 0, 0, 1, 0)) + b"%011o" % 0
+            out += b"%06o" % len(raw) + b"%011o" % len(body) + raw + body
+        else:
+            fields = (ino, mode, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(raw), 0)
+            head = b"070701" + b"".join(b"%08x" % v for v in fields) + raw
+            out += head + b"\0" * (-len(head) % 4) + body + b"\0" * (-len(body) % 4)
+        ino += 1
+    return out
+
+
+def build_pbzx(data: bytes, chunk: int = 1 << 16, stored: bool = False) -> bytes:
+    """Apple's pbzx: a header, then xz-compressed (or stored) chunks, each saying whether another
+    follows (bit 24 of its flags)."""
+    import lzma
+    out = b"pbzx" + struct.pack(">Q", 1 << 24)
+    parts = [data[i:i + chunk] for i in range(0, len(data), chunk)] or [b""]
+    for n, part in enumerate(parts):
+        body = part if stored else lzma.compress(part, format=lzma.FORMAT_XZ)
+        flags = 1 << 24 if n < len(parts) - 1 else len(part)
+        out += struct.pack(">QQ", flags, len(body)) + body
+    return out
+
+
+XAR_ENCODINGS = {"gzip": "application/x-gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
+                 "none": "application/octet-stream"}
+
+
+def _xar_encode(data: bytes, encoding: str) -> bytes:
+    import bz2
+    import lzma
+    if encoding == "gzip":
+        return zlib.compress(data)          # xar's "application/x-gzip" is a zlib stream
+    if encoding == "bzip2":
+        return bz2.compress(data)
+    if encoding == "xz":
+        return lzma.compress(data, format=lzma.FORMAT_XZ)
+    return data
+
+
+def build_xar(files: dict, encoding="gzip", certificates=None, encodings=None, doctype=b"",
+              sizes=None) -> bytes:
+    """A xar archive. `files` maps path -> bytes (folders come from the paths). `certificates` adds a
+    signature with those DER certificates (the signature bytes themselves are zeros); `encodings`
+    overrides the encoding per path; `sizes` overrides the size the table of contents claims;
+    `doctype` goes right after the XML declaration."""
+    import base64
+    heap_parts: list = [b"\0" * 20]         # the table of contents' SHA-1 goes first
+    tree: dict = {}
+    for path in files:
+        node = tree
+        for part in path.split("/")[:-1]:
+            node = node.setdefault(part, {})
+        node[path.split("/")[-1]] = path
+    ids = [0]
+
+    def xml(node, indent):
+        out = ""
+        for name, value in node.items():
+            ids[0] += 1
+            pad = " " * indent
+            if isinstance(value, dict):
+                out += (f'{pad}<file id="{ids[0]}">\n{pad} <name>{name}</name>\n{pad} <type>directory</type>\n'
+                        + xml(value, indent + 1) + f"{pad}</file>\n")
+                continue
+            enc = (encodings or {}).get(value, encoding)
+            stored = _xar_encode(files[value], enc)
+            offset = sum(len(p) for p in heap_parts)
+            heap_parts.append(stored)
+            size = (sizes or {}).get(value, len(files[value]))
+            out += (f'{pad}<file id="{ids[0]}">\n{pad} <data>\n{pad}  <length>{len(stored)}</length>\n'
+                    f"{pad}  <offset>{offset}</offset>\n{pad}  <size>{size}</size>\n"
+                    f'{pad}  <encoding style="{XAR_ENCODINGS.get(enc, enc)}"/>\n'
+                    f'{pad}  <extracted-checksum style="sha1">{hashlib.sha1(files[value]).hexdigest()}'
+                    f"</extracted-checksum>\n{pad} </data>\n{pad} <name>{name}</name>\n{pad} <type>file</type>\n"
+                    f"{pad}</file>\n")
+        return out
+    signature = ""
+    if certificates:
+        heap_parts.append(b"\0" * 256)
+        certs = "".join(f"<X509Certificate>{base64.b64encode(c).decode()}</X509Certificate>" for c in certificates)
+        signature = (' <signature style="RSA">\n  <offset>20</offset>\n  <size>256</size>\n'
+                     '  <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">\n'
+                     f"   <X509Data>{certs}</X509Data>\n  </KeyInfo>\n </signature>\n")
+    body = xml(tree, 1)
+    toc = (b'<?xml version="1.0" encoding="UTF-8"?>\n' + doctype + b'<xar>\n<toc>\n'
+           b' <checksum style="sha1">\n  <offset>0</offset>\n  <size>20</size>\n </checksum>\n'
+           + signature.encode() + b" <creation-time>2026-12-17T00:00:00</creation-time>\n" + body.encode()
+           + b"</toc>\n</xar>\n")
+    packed = zlib.compress(toc)
+    heap_parts[0] = hashlib.sha1(packed).digest()
+    head = b"xar!" + struct.pack(">HHQQI", 28, 1, len(packed), len(toc), 1)
+    return head + packed + b"".join(heap_parts)
+
+
+def certificate_standin(subject: str, issuer: str = "Developer ID Certification Authority") -> bytes:
+    """Not a real certificate: the issuer's and then the subject's name fields, as in X.509."""
+    body = b"0\x82\x00\x00"
+    for name in (issuer, subject):
+        raw = name.encode()
+        body += b"\x06\x03\x55\x04\x03\x0c" + bytes([len(raw)]) + raw
+    return body.ljust(300, b"\0")
+
+
+def package_info(identifier="com.example.tool", scripts=()) -> bytes:
+    lines = "".join(f'  <{s} file="./{s}"/>\n' for s in scripts if s in ("preinstall", "postinstall"))
+    return (f'<?xml version="1.0" encoding="utf-8"?>\n<pkg-info overwrite-permissions="true" relocatable="false" '
+            f'identifier="{identifier}" postinstall-action="none" version="1.0" format-version="2" '
+            f'install-location="/" auth="root">\n <payload numberOfFiles="3" installKBytes="12"/>\n'
+            f" <bundle-version/>\n <scripts>\n{lines} </scripts>\n</pkg-info>\n").encode()
+
+
+def distribution(script: str = "", identifier="com.example.tool", component="tool.pkg") -> bytes:
+    check = '    <installation-check script="InstallationCheck()"/>\n' if script else ""
+    js = f"    <script><![CDATA[\n{script}\n]]></script>\n" if script else ""
+    return (f'<?xml version="1.0" encoding="utf-8"?>\n<installer-gui-script minSpecVersion="2">\n'
+            f"    <title>Example Tool</title>\n"
+            f'    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>\n'
+            f"{check}{js}"
+            f'    <choices-outline><line choice="default"><line choice="{identifier}"/></line></choices-outline>\n'
+            f'    <choice id="default"/>\n'
+            f'    <choice id="{identifier}" visible="false"><pkg-ref id="{identifier}"/></choice>\n'
+            f'    <pkg-ref id="{identifier}" version="1.0" onConclusion="none">#{component}</pkg-ref>\n'
+            f"</installer-gui-script>\n").encode()
+
+
+def build_pkg(payload=None, scripts=None, *, product=False, script="", compression="gzip", certificates=None,
+              fmt="odc", component="tool.pkg") -> bytes:
+    """A Mac installer package: a flat component package, or with product=True a product package
+    (Distribution plus one component). Payload and Scripts are cpio archives compressed with
+    gzip, pbzx or nothing."""
+    import gzip
+
+    def pack(entries: dict) -> bytes:
+        folders = sorted({"/".join(p.split("/")[:i]) for p in entries for i in range(1, p.count("/") + 1)})
+        cpio = build_cpio([(".", None)] + [(f"./{d}", None) for d in folders]
+                          + [(f"./{p}", d) for p, d in entries.items()], fmt=fmt)
+        if compression == "gzip":
+            return gzip.compress(cpio, mtime=0)
+        if compression == "pbzx":
+            return build_pbzx(cpio)
+        return cpio
+    payload = payload if payload is not None else {"usr/local/share/tool/README": b"Example tool\n"}
+    files = {"Bom": b"BOMStore" + b"\0" * 64, "PackageInfo": package_info(scripts=sorted(scripts or {})),
+             "Payload": pack(payload)}
+    if scripts:
+        files["Scripts"] = pack(scripts)
+    if product:
+        files = {f"{component}/{k}": v for k, v in files.items()}
+        files = {"Distribution": distribution(script, component=component), **files}
+    return build_xar(files, encoding="gzip", certificates=certificates,
+                     encodings={k: "none" for k in files if k.endswith(("Payload", "Scripts"))})
