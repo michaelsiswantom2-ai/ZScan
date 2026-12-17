@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
+from . import (analysis, apk, chm, documents, lnk, macho, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
                regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -315,7 +315,7 @@ class Scanner:
         f += found
         rep.unscanned += notes
         extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
-        bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf") else None
+        bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
         if bundle is not None:
             extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
                                       signed=extra is not None and extra.signed and bundle.start >= extra.start)
@@ -363,12 +363,16 @@ class Scanner:
             f += analysis.pe_findings(data)
         elif rep.file_type == "elf":
             f += elf_findings(data)
+        elif rep.file_type in ("macho", "macho-fat"):
+            found, notes = macho.findings(data)
+            f += found
+            rep.unscanned += notes
         # Whole-file entropy matters mostly for executables; compressed formats
         # (zip, gzip, pdf streams) are naturally near 8.0.
         # A self-extracting archive or PyInstaller bundle is compressed by design and its files are
         # scanned one by one, so only the program in front of it counts here.
         entropy = round(analysis.shannon_entropy(data[:extra.start]), 3) if sfx else rep.entropy
-        if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "data", "script"):
+        if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "macho", "macho-fat", "data", "script"):
             f.append(Finding("entropy", "Very high file entropy", 2,
                              f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
 
@@ -447,7 +451,7 @@ class Scanner:
         n = extra.end - extra.start
         size = f"{n / 2**20:.1f} MiB" if n >= 2**20 else f"{-(-n // 1024)} KiB"
         if extra.kind == "pyinstaller":
-            rep.findings.append(Finding("pe" if rep.file_type == "pe" else "elf",
+            rep.findings.append(Finding(rep.file_type if rep.file_type in ("pe", "macho") else "elf",
                                         "Python program bundled by PyInstaller", 1,
                                         f"{size} of bundled files, scanned one by one"))
             self._unpack(rep, data, budget, depth, kind="pyinstaller")

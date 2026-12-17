@@ -13,19 +13,20 @@ opened in memory, never extracted to disk.
 | Hashes | MD5, SHA-1, SHA-256 of every file |
 | Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers and Windows Installer packages (`.msi`), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
-| Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows and Linux files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
+| Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
 | Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
+| Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
 | Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
 | Running programs (opt-in, `--processes`) | Scans the programs running now and the libraries (DLLs) they have loaded, and flags disguised processes: Windows system program names in the wrong folder or misspelt, programs running from Temp, Downloads or the top of AppData; on Linux programs running from memory only, from deleted files or /tmp, and fake kernel threads (see "Running programs" below). |
-| Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
+| Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs, and the steps of Mac password stealers (an AppleScript dialog asking for the password, checking it with `dscl -authonly`, reading a browser's key from the keychain), turning off Gatekeeper or removing the download quarantine mark. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
 
 Each finding has a severity (INFO, LOW, MED, HIGH, CRIT). Findings add up to a 0 to 100 score:
 any CRIT or a score of 70+ is **malicious**, 15+ is **suspicious**, the rest **clean**. Weak hints
@@ -402,6 +403,46 @@ file in their assets are LOW, MED if they may also install apps; the carried app
 Android goes by attributes' resource ids rather than their names, and so does zscan, so blanked or
 misleading attribute names don't hide anything.
 
+### Mac programs (Mach-O)
+
+Mac programs, libraries (`.dylib`), plug-ins (`.bundle`, Python `.so` files) and kernel extensions
+are read with a small built-in Mach-O reader, thin or universal ("fat", one part per processor),
+32- or 64-bit. With `-v` each one gets an INFO line such as
+`Mac program (arm64, x86_64): signed by Developer ID Application: Example Ltd (ABCDE12345)
+(certificate not checked), hardened runtime`.
+
+Every program on a Mac with Apple silicon carries a code signature: at least an ad-hoc one made by
+the linker, or one made with a developer's certificate. It holds a hash of each 4 KiB page of the
+program, and zscan recomputes them:
+
+- **Changed after it was signed** (MED): pages no longer match, so the program was patched,
+  cracked or infected afterwards. Entitlements (the permissions it claims) that no longer match
+  their hash are MED too.
+- **Library added after the program was signed** (MED): a library load command that comes after
+  the code signature. The linker always puts the signature last; tools that turn apps into cracked
+  or trojanised copies append a command loading their own library, and this stays visible even
+  when the copy is signed again.
+- A damaged or cut-off signature, or code it does not cover, is LOW. These count once together.
+
+Who signed a program is shown, but the certificate chain is not checked (that needs Apple's
+certificates and, for revocation and notarisation, the network), so a signature never lowers
+anything. A program that claims entitlements only Apple's own programs get (`com.apple.private.*`,
+`com.apple.rootless.*`) without Apple's signature is MED: macOS refuses them unless its security
+protections are turned off.
+
+Other warning signs: loading a library from a temporary or shared folder (`/tmp`, `/Users/Shared`,
+`/var/folders`) or a hidden one (MED; paths in a user's home folder are left alone, since
+developers' tools live there), search paths (`LC_RPATH`, `DYLD_*_PATH`) there (LOW: build tools
+sometimes leave their temporary folders behind), a program loader other than dyld (MED) or none
+at all (LOW), writable and executable memory, an entry point outside the code, high-entropy
+machine code (above 7.2, or 7.5 for ARM code, which is denser), and imports: `task_for_pid` with
+memory writes and thread creation (process injection, MED; LOW for a program that says it is a
+debugger), `NSCreateObjectFileImageFromMemory` with `NSLinkModule` (running code straight from
+memory, MED), `AuthorizationExecuteWithPrivileges` (LOW), `ptrace` and the reverse-shell set (LOW,
+and not for Go programs, whose runtime imports them all). Python programs frozen with PyInstaller
+are unpacked as on Windows and Linux. App Store programs whose code is encrypted are reported as
+not fully scanned.
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -645,7 +686,7 @@ pip install -e '.[test,ml]' && pytest   # without the ml extra, the ML tests are
 ```
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
-string, hand-made non-runnable PE and ELF files, scripts with ransomware-style commands, nested and
+string, hand-made non-runnable PE, ELF and Mach-O files, scripts with ransomware-style commands, nested and
 booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
@@ -667,6 +708,8 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | System folders (`/usr/bin`, Python packages, shared libraries) | 6,260 files, 0 flagged, 43 s with `-j 4` |
 | Compressed files | 1,658 `.gz`, `.xz`, `.bz2` and `.zst` files, 0 flagged |
 | ELF reader against `readelf` | Sections, segment flags and imports agree on 1,500 real binaries |
+| Mach-O reader against LLVM's `llvm-nm` and `llvm-otool` | Imports and libraries agree on all 162 parts of 142 real Mac binaries (Node.js, CMake, uv, ruff, Go programs, and the compiled parts of NumPy, OpenCV, Pillow, gRPC, ONNX Runtime and other Python packages); the 110,171 signed pages all match their signatures |
+| Those packages scanned whole (6,867 files) | 0 flagged. One LOW: a library in a Python package that still searches its build folder `/tmp/zmq/lib` |
 
 With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
 corrupt archives in Go and compression-library test data, archives over the member limit, members
@@ -677,7 +720,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
   be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
-  that pack their files, are not unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
+  that pack their files, are not unpacked, and neither are Mac disk images (`.dmg`) and installer
+  packages (`.pkg`). Files over 64 MiB are skipped.
+- Mac signatures: the code is checked against its signature, but not who signed it (no certificate
+  chain, revocation or notarisation check).
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
