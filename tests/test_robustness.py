@@ -12,7 +12,7 @@ from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
 from samples import (EICAR, benign_pe, build_elf, build_eml, build_mbox, build_msg, build_tnef, mail_message, make_tar,
-                     make_zip, msg_tree, packed_like_pe)
+                     make_zip, msg_tree, object_stream, packed_like_pe, pdf_attachment, pdf_document, pdf_stream)
 
 SEEDS = {
     "pe": benign_pe(),
@@ -32,6 +32,14 @@ SEEDS = {
         top=False, attachments=[("e.com", EICAR)]))]),
     "tnef": build_tnef(rtf=b"{\\rtf1 x}", attachments=[("a.exe", benign_pe()), ("e.com", EICAR, "short")]),
     "mbox": build_mbox([build_eml(), build_eml(attachments=[("e.com", EICAR)])]),
+    "pdf": pdf_document(
+        catalog=b"/OpenAction 6 0 R /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >>",
+        page=b"/AA << /O << /S /Launch /Win << /F (cmd.exe) /P (/c echo) >> >> >>",
+        objects={5: object_stream({6: b"<< /S /JavaScript /JS 9 0 R >>"}),
+                 **pdf_attachment(7, b"a.zip", make_zip({"b.js": b"var a;", "c/eicar.com": EICAR})),
+                 9: pdf_stream(b"app.alert(unescape('%u9090%u9090'));", filters=("ASCII85Decode", "LZWDecode")),
+                 10: pdf_stream(benign_pe(), filters=("FlateDecode",))},
+        tail=make_zip({"d.txt": b"x" * 100})),
 }
 
 

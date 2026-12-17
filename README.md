@@ -13,6 +13,7 @@ opened in memory, never extracted to disk.
 | Hashes | MD5, SHA-1, SHA-256 of every file |
 | Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected archive sent with its password in the message is MED (see "Saved email" below). |
+| PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED (see "PDF files" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
@@ -525,6 +526,51 @@ Warning signs of the message itself, which count once, at the strongest:
 The sender, subject and number of attachments are noted as INFO. With `--no-unpack` a saved
 message is read as plain text.
 
+### PDF files
+
+A PDF attacks through what the reader does when the document asks it to: run its JavaScript (an
+exploit that fills memory with shellcode, or a script that saves an attached program and opens
+it), start a program through a launch action, or open a web page. ZScan reads the document's
+objects itself, without a PDF library, and goes by the objects it finds rather than the
+cross-reference table, which damaged and hostile files get wrong on purpose. It undoes the stream
+compression (Flate, LZW, ASCII85, ASCIIHex and RunLength, with PNG and TIFF predictors), including
+the object streams where a modern PDF keeps most of its objects, and looks at every action in the
+file, wherever it sits. A string or stream that never ends doesn't hide the objects after it, and
+objects tucked into another object's data are still read where the cross-reference table points
+at them, as a PDF reader would.
+
+What it takes out and scans like a file of its own:
+
+- the document's JavaScript, every script in one `javascript.js` (with a comment saying where each
+  came from and when it runs), including the scripts of XFA forms, so it also gets the checks for
+  obfuscated scripts;
+- attached files, under the names the document gives them (`report.pdf!invoice.exe`);
+- the command line of a launch action that passes parameters (`launch-1.txt`);
+- a program stored in the document's data where only an exploit would look for it
+  (`object-12.exe`), and whatever follows the end of the document (`after-end-of-file.zip`).
+
+Warning signs of the document itself:
+
+- JavaScript that runs by itself (when the document or a page opens or closes, or before it is
+  printed or saved): LOW; scripts that only run when a form field or link is used: INFO;
+- a script with shellcode (64 or more `%u` escapes, or a NOP sled), a heap spray, or calls to Reader
+  functions known from exploits (`Collab.getIcon`, `util.printf`, `media.newPlayer(null)`...): MED to
+  HIGH; a script that saves an attached file (`exportDataObject`): LOW, HIGH when it opens it too;
+- a launch action that starts a program, a command interpreter or a script, or passes parameters:
+  HIGH; one that opens a file of an unknown kind: MED; a web page: LOW; another document: INFO;
+- attached files are judged like mail attachments (see "Saved email"): a script or shortcut is HIGH,
+  a program, disk image or OneNote notebook MED, also inside an attached archive. The files that
+  Flash, video and 3D content use (players, their scripts) are judged by what they contain, not by
+  their names;
+- a program hidden in the document's data: HIGH; a program or archive after the end of the
+  document: MED; other data after the end (1 KiB or more): INFO;
+- opening a web page or sending the form as soon as the document opens: LOW; Flash or other rich
+  media: LOW;
+- PDF keywords written with `#xx` escapes (`/J#61vaScript`), which hide them from text searches: MED.
+
+Encrypted PDFs are not decrypted yet: their scripts and attached files are listed as not scanned.
+With `--no-unpack` a PDF is read as plain bytes.
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -795,6 +841,8 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Saved email: 32 real messages from the mail-parser project's tests (newsletters, bounces, deliberately malformed mail, spam, an Outlook `.msg`) | 4 are phishing mails that carry malware (a `.js` in a zip in a zip, twice; an `.exe` in a zip, twice): all 4 suspicious, the other 28 clean. ZScan 0.37 found all 32 clean |
 | Recognising saved mail by its content, on the whole machine (199,751 files, none of them mail) | None taken for mail |
 | `winmail.dat` reader against the tnefparse project's 19 test files | Same attachment names on all 18 it lists (the 19th only holds an attached distribution list), every compressed RTF body unpacks to its stated size with a matching checksum, and all 19 scan clean |
+| PDF files: 139 test documents from the pypdf, pikepdf and pdfx projects (damaged and encrypted files, forms, attachments, a US government form full of JavaScript) | All clean. 2 LOW for scripts that run by themselves, which those documents really have, and 1 LOW for the high entropy of an attached picture |
+| PDF files: all 3,407 manuals in TeX Live's `texlive-latex-extra-doc` (775 MB, some with JavaScript, video, Flash and 3D) | All clean, in 33 s of processor time for the lot; the slowest file (13 MB) takes under a second. LOW only for what is really there: 14 documents whose scripts run by themselves (AcroTeX exercise sheets), 4 with Flash or video, and the high entropy of 16 video and Flash files they carry |
 | Installer package reader against `bsdtar` | Packages, xar archives (no compression, gzip, bzip2, xz) and cpio archives (odc and newc) made by bsdtar give the same files, and bsdtar reads and verifies the test packages zscan's tests build |
 
 With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
@@ -815,6 +863,9 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   skipped like any other big file. In Outlook items, embedded objects other than packaged files (an
   embedded Word document, say) are listed as not scanned. Links are not followed, so a file a
   message only links to is not seen.
+- PDF files: encrypted documents are not decrypted, so their scripts and attached files are not
+  scanned. Exploits hidden in fonts and images (JBIG2, TIFF, U3D) are not looked for, and images are
+  not decoded.
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and

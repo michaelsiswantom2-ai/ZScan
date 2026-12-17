@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Iterator
 
 ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm",
-                 "xar", "cpio", "pbzx", "email", "mbox", "tnef"}
+                 "xar", "cpio", "pbzx", "email", "mbox", "tnef", "pdf"}
 ENCRYPTED = "Password-protected archive members"     # the finding's title, which the mail check looks for
 # Recognised, but zscan cannot open them; reported as "not fully scanned". (None at the moment.)
 UNSUPPORTED_ARCHIVES: dict[str, str] = {"udf": "UDF disk image"}
@@ -94,6 +94,9 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type in ("email", "mbox", "tnef", "msg"):
             from . import mail
             yield from mail.Mail(data, file_type).members(budget)
+        elif file_type == "pdf":
+            from . import pdf
+            yield from pdf.Pdf(data).members(budget)
         elif file_type == "msi":
             from . import msi
             yield from msi.members(data, budget)

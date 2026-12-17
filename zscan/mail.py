@@ -421,27 +421,10 @@ class Mail:
         """The message's own warning signs, from what it carries (children: the member reports)."""
         if not self.opened:
             return []
+        kinds = risky_attachments(path, self.attachments, children)
         kids = {c.path[len(path) + 1:]: c for c in children if c.path.startswith(path + SEP)}
-        kinds: dict[str, tuple[int, list[str]]] = {}
-        encrypted = []
-        for name in self.attachments:
-            c = kids.get(name)
-            if c is not None and c.size == 0:
-                continue                        # an empty file does nothing, whatever its name
-            severity, what = classify(name, c.file_type if c is not None else "")
-            if severity:
-                kinds.setdefault(what, (severity, []))[1].append(name)
-            if c is None:
-                continue
-            if any(f.title == ENCRYPTED for f in c.findings):
-                encrypted.append(name)
-            for g in c.iter_tree():             # the files in an attached archive, at any depth
-                if g is c or g.size == 0:
-                    continue
-                inner = g.path[len(c.path) + 1:]
-                severity, what = classify(inner.rsplit(SEP, 1)[-1], g.file_type)
-                if severity >= 3:
-                    kinds.setdefault(what, (severity, []))[1].append(f"{name} > {inner.replace(SEP, ' > ')}")
+        encrypted = [name for name in self.attachments
+                     if (c := kids.get(name)) is not None and c.size and any(f.title == ENCRYPTED for f in c.findings)]
         n = len(self.attachments)
         if self.kind == "mbox":
             out = [Finding("mail", "Mailbox", 1, f"{self.messages} messages, {n} attachment(s)")]
@@ -450,13 +433,47 @@ class Mail:
             about = f"subject {_short(self.subject)}; " if self.subject else ""
             title = "Outlook attachment bundle (winmail.dat)" if self.kind == "tnef" else "Email message"
             out = [Finding("mail", title, 1, f"{who}{about}{n} attachment(s)")]
-        for what, (severity, names) in sorted(kinds.items(), key=lambda kv: -kv[1][0]):
-            shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
-            out.append(Finding("mail", f"Email attachment {what}", severity, shown, group=ATTACHMENT))
+        out += attachment_findings("mail", "Email attachment", kinds, ATTACHMENT)
         if encrypted and any(_PASSWORD.search(t) for t in self.texts):
             out.append(Finding("mail", "Archive attached with its password in the message", 3,
                                ", ".join(encrypted[:3])))
         return out
+
+
+def risky_attachments(path: str, names: list[str], children: list,
+                      by_name: bool = True) -> dict[str, tuple[int, list[str]]]:
+    """The risky kinds of file that a message or document carries: {what: (severity, names)}.
+    names: the member names of its attachments; children: the member reports. by_name=False judges
+    them by what they are only, not by their names. The files inside an attached archive count too,
+    at any depth ("a.zip > b.js")."""
+    kids = {c.path[len(path) + 1:]: c for c in children if c.path.startswith(path + SEP)}
+    kinds: dict[str, tuple[int, list[str]]] = {}
+    for name in names:
+        c = kids.get(name)
+        if c is not None and c.size == 0:
+            continue                            # an empty file does nothing, whatever its name
+        severity, what = classify(name if by_name else "", c.file_type if c is not None else "")
+        if severity:
+            kinds.setdefault(what, (severity, []))[1].append(name)
+        if c is None:
+            continue
+        for g in c.iter_tree():                 # the files in an attached archive, at any depth
+            if g is c or g.size == 0:
+                continue
+            inner = g.path[len(c.path) + 1:]
+            severity, what = classify(inner.rsplit(SEP, 1)[-1], g.file_type)
+            if severity >= 3:
+                kinds.setdefault(what, (severity, []))[1].append(f"{name} > {inner.replace(SEP, ' > ')}")
+    return kinds
+
+
+def attachment_findings(source: str, noun: str, kinds: dict, group: str) -> list[Finding]:
+    """One finding per risky kind ("Email attachment runs code when opened"), naming up to 3 files."""
+    out = []
+    for what, (severity, names) in sorted(kinds.items(), key=lambda kv: -kv[1][0]):
+        shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+        out.append(Finding(source, f"{noun} {what}", severity, shown, group=group))
+    return out
 
 
 # ---------------------------------------------------------------- MIME helpers

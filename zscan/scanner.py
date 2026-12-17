@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, documents, launchd, lnk, macho, macpkg, mail, motw, msc, msi, obfuscation,
-               packages, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
+               packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
@@ -392,6 +392,8 @@ class Scanner:
             if rep.file_type in ARCHIVE_TYPES:
                 if rep.file_type in mail.TYPES:
                     self._mail(rep, data, budget, depth, rep.file_type)
+                elif rep.file_type == pdf.TYPE:
+                    self._pdf(rep, data, budget, depth)
                 else:
                     self._unpack(rep, data, budget, depth)
                 if rep.file_type == "iso":
@@ -432,6 +434,12 @@ class Scanner:
         box = mail.Mail(data, kind)
         self._unpack(rep, data, budget, depth, members=box.members(budget))
         rep.findings += box.findings(rep.path, rep.children)
+
+    def _pdf(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """A PDF: its scripts, attached files and hidden programs, then what the document does."""
+        doc = pdf.Pdf(data)
+        self._unpack(rep, data, budget, depth, members=doc.members(budget))
+        rep.findings += doc.findings(rep.path, rep.children)
 
     def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """Files a web page carries as base64 for its script to save (HTML smuggling)."""
