@@ -146,6 +146,7 @@ MAGIC = [
     (b"070701", "cpio"),
     (b"070702", "cpio"),
     (b"pbzx", "pbzx"),                     # Apple's chunked xz, around a cpio archive
+    (b"\x78\x9f\x3e\x22", "tnef"),          # winmail.dat: Outlook's attachments, wrapped
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
 

@@ -11,11 +11,12 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, launchd, lnk, macho, macpkg, motw, msc, msi, obfuscation, packages,
-               phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
+from . import (analysis, apk, chm, documents, launchd, lnk, macho, macpkg, mail, motw, msc, msi, obfuscation,
+               packages, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
-from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
+from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
+                       iter_members, name_tricks)
 from .config import cache_dir
 from .elf import elf_findings
 from .ml.model import MODEL_LABELS, MlScorer
@@ -307,6 +308,11 @@ class Scanner:
             return rep
         rep.entropy = round(analysis.shannon_entropy(data), 3)
         rep.file_type = analysis.detect_type(data)
+        # Saved mail is opened like an archive; an Outlook item keeps its type ("ole"), so the
+        # document checks still run on it.
+        mail_kind = mail.kind(data, rep.file_type)
+        if mail_kind in mail.TYPES:
+            rep.file_type = mail_kind
         if rep.file_type == "text" and depth > 0:
             rep.script_kind = analysis.script_kind(data)
 
@@ -323,7 +329,8 @@ class Scanner:
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
         # are scanned on their own once unpacked (for a self-extracting archive, that part).
-        skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (self.unpack and rep.file_type in CONTAINER_TYPES)
+        skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (
+            self.unpack and (rep.file_type in CONTAINER_TYPES or mail_kind == "msg"))
         strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
         if rep.file_type in BINARY_TYPES or rep.file_type == "data":
             # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
@@ -383,7 +390,10 @@ class Scanner:
 
         if self.unpack:
             if rep.file_type in ARCHIVE_TYPES:
-                self._unpack(rep, data, budget, depth)
+                if rep.file_type in mail.TYPES:
+                    self._mail(rep, data, budget, depth, rep.file_type)
+                else:
+                    self._unpack(rep, data, budget, depth)
                 if rep.file_type == "iso":
                     rep.findings += disk_image_findings(rep, len(data))
                 elif rep.file_type == "onenote":
@@ -402,6 +412,8 @@ class Scanner:
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
                 rep.findings += msi.action_findings(msi.custom_actions(data))
                 self._unpack(rep, data, budget, depth, kind="msi")
+            if mail_kind == "msg":
+                self._mail(rep, data, budget, depth, "msg")
             if rep.file_type in ("text", "script") and smuggling.has_script(data):
                 self._smuggled(rep, data, budget, depth)
             if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
@@ -414,6 +426,12 @@ class Scanner:
                     rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
                                                            budget, depth + 1))
         return rep
+
+    def _mail(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str) -> None:
+        """A saved message or mailbox: its bodies and attachments, then what it carries as a whole."""
+        box = mail.Mail(data, kind)
+        self._unpack(rep, data, budget, depth, members=box.members(budget))
+        rep.findings += box.findings(rep.path, rep.children)
 
     def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """Files a web page carries as base64 for its script to save (HTML smuggling)."""
@@ -500,14 +518,15 @@ class Scanner:
         title = "ML model: resembles known malware" if sev > 1 else f"ML model score {result.score:.3f}"
         rep.findings.append(Finding("ml", title, sev, f"score {result.score:.3f}, EMBER2024 {label} model"))
 
-    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "") -> None:
+    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "",
+                members: Iterator[Member] | None = None) -> None:
         if depth >= self.limits.max_depth:
             rep.findings.append(Finding("archive", "Archive nested too deep, not unpacked", 2,
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
         encrypted, skipped, names = [], [], []
-        for m in iter_members(data, kind or rep.file_type, budget):
+        for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
             if m.name:
                 names.append(m.name)
@@ -526,7 +545,7 @@ class Scanner:
             # Password-protected archives are a classic way to slip malware past
             # mail gateways, since nobody can look inside without the password.
             named = [n for n in encrypted if n]
-            rep.findings.append(Finding("archive", "Password-protected archive members", 3,
+            rep.findings.append(Finding("archive", ENCRYPTED, 3,
                                         f"{len(named)} encrypted, e.g. {named[0]}" if named
                                         else "even the member names are encrypted"))
             rep.unscanned.append(f"{len(named)} password-protected member(s) could not be opened" if named

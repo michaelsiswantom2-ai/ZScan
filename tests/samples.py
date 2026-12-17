@@ -327,8 +327,9 @@ def ovba_compress(data: bytes) -> bytes:
 
 def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
     """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages).
-    Streams must be 4096 bytes or more, so no mini stream is needed."""
-    SECT, END, FREE, FATSECT, NONE = 512, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
+    Streams under 4096 bytes go in the mini stream (64-byte sectors), as in real files."""
+    SECT, MINI, CUTOFF = 512, 64, 4096
+    END, FREE, FATSECT, NONE = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
     entries = []        # [name, type, data, children]
 
     def add(name, value):
@@ -338,22 +339,37 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
             for k in sorted(value, key=lambda n: (len(n), n.upper())):
                 entries[idx][3].append(add(k, value[k]))
         else:
-            assert len(value) >= 4096, name
             entries.append([name, 2, value, []])
         return idx
     entries.append(["Root Entry", 5, None, []])
     for k in sorted(tree, key=lambda n: (len(n), n.upper())):
         entries[0][3].append(add(k, tree[k]))
     sectors, fat, starts = [], [], {}
+
+    def chain(data: bytes) -> int:
+        data += b"\0" * (-len(data) % SECT)
+        first = len(sectors)
+        n = len(data) // SECT
+        for j in range(n):
+            sectors.append(data[j * SECT:(j + 1) * SECT])
+            fat.append(first + j + 1 if j < n - 1 else END)
+        return first
     for i, e in enumerate(entries):
-        if e[1] == 2:
-            data = e[2] + b"\0" * (-len(e[2]) % SECT)
-            first = len(sectors)
-            n = len(data) // SECT
-            for j in range(n):
-                sectors.append(data[j * SECT:(j + 1) * SECT])
-                fat.append(first + j + 1 if j < n - 1 else END)
+        if e[1] == 2 and len(e[2]) >= CUTOFF:
+            starts[i] = chain(e[2])
+    mini, mini_fat = b"", []
+    for i, e in enumerate(entries):
+        if e[1] == 2 and 0 < len(e[2]) < CUTOFF:
+            data = e[2] + b"\0" * (-len(e[2]) % MINI)
+            first = len(mini) // MINI
+            n = len(data) // MINI
+            mini += data
+            mini_fat += [first + j + 1 if j < n - 1 else END for j in range(n)]
             starts[i] = first
+    if mini:
+        starts[0] = chain(mini)
+        mini_fat += [FREE] * (-len(mini_fat) % 128)
+        mini_fat_start = chain(struct.pack(f"<{len(mini_fat)}I", *mini_fat))
     dirs = b""
     for i, (name, typ, data, kids) in enumerate(entries):
         raw = (name.encode("utf-16-le") + b"\0\0").ljust(64, b"\0")
@@ -364,16 +380,11 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
                 sib = e2[3]
                 k = sib.index(i)
                 right = sib[k + 1] if k + 1 < len(sib) else NONE
-        start = starts.get(i, END if typ != 2 else 0)
-        size = len(data) if data else 0
+        start = starts.get(i, END)
+        size = len(mini) if i == 0 else len(data) if data else 0
         dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
         dirs += (root_clsid if i == 0 else b"\0" * 16) + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
-    dirs += b"\0" * (-len(dirs) % SECT)
-    dir_start = len(sectors)
-    nd = len(dirs) // SECT
-    for j in range(nd):
-        sectors.append(dirs[j * SECT:(j + 1) * SECT])
-        fat.append(dir_start + j + 1 if j < nd - 1 else END)
+    dir_start = chain(dirs)
     nfat = 1
     while (len(sectors) + nfat) > nfat * 128:
         nfat += 1
@@ -384,8 +395,9 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
     for j in range(nfat):
         sectors.append(fat_bytes[j * SECT:(j + 1) * SECT])
     difat = [fat_start + j for j in range(nfat)] + [FREE] * (109 - nfat)
+    mini_fields = (mini_fat_start, len(mini_fat) // 128) if mini else (END, 0)
     header = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16 + struct.pack("<HHHHH", 0x3E, 3, 0xFFFE, 9, 6)
-              + b"\0" * 6 + struct.pack("<IIIIIIIII", 0, nfat, dir_start, 0, 4096, END, 0, END, 0)
+              + b"\0" * 6 + struct.pack("<IIIIIIIII", 0, nfat, dir_start, 0, CUTOFF, *mini_fields, END, 0)
               + struct.pack("<109I", *difat))
     return header + b"".join(sectors)
 
@@ -1194,3 +1206,195 @@ def build_pkg(payload=None, scripts=None, *, product=False, script="", compressi
         files = {"Distribution": distribution(script, component=component), **files}
     return build_xar(files, encoding="gzip", certificates=certificates,
                      encodings={k: "none" for k in files if k.endswith(("Payload", "Scripts"))})
+
+
+# ---------------------------------------------------------------- saved email
+
+MAIL_DATE = "Wed, 16 Dec 2026 09:30:00 +0700"
+
+
+def mail_message(subject="Invoice 4471", sender="Accounts <billing@example.com>", to="you@example.com",
+                 text="Please see the attached invoice.", html=None, attachments=()):
+    """A message (email.message.EmailMessage). attachments: (name, data) pairs, (name, data, "type/sub")
+    triples, or messages, which are attached as forwarded messages (message/rfc822)."""
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = sender, to, subject
+    msg["Date"], msg["Message-ID"] = MAIL_DATE, "<4471.1@example.com>"
+    msg.set_content(text)
+    if html is not None:
+        msg.add_alternative(html, subtype="html")
+    for a in attachments:
+        if isinstance(a, EmailMessage):
+            msg.add_attachment(a)
+            continue
+        name, data, ctype = (tuple(a) + ("application/octet-stream",))[:3]
+        maintype, subtype = ctype.split("/")
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    return msg
+
+
+def build_eml(crlf=False, **kw) -> bytes:
+    """A message as a mail program saves it (.eml); crlf=True ends lines as Outlook and Windows do."""
+    from email import policy
+    return mail_message(**kw).as_bytes(policy=policy.SMTP if crlf else policy.default)
+
+
+def build_mbox(messages) -> bytes:
+    """A Unix mailbox: each message after a "From " line, with body lines that start with "From "
+    written as ">From "."""
+    import re
+    out = b""
+    for m in messages:
+        out += (b"From billing@example.com Wed Dec 16 09:30:00 2026\n"
+                + re.sub(rb"(?m)^(>*From )", rb">\1", m).rstrip(b"\n") + b"\n\n")
+    return out
+
+
+def compress_rtf(text: bytes) -> bytes:
+    """Outlook's compressed RTF ([MS-OXRTFCP] "LZFu"), written with plain bytes only, then the end mark."""
+    out, at = bytearray(), 207          # the dictionary starts out holding 207 bytes of RTF
+    tokens = list(text) + [None]
+    for g in range(0, len(tokens), 8):
+        control, body = 0, bytearray()
+        for bit, t in enumerate(tokens[g:g + 8]):
+            if t is None:
+                control |= 1 << bit
+                body += struct.pack(">H", at << 4)
+            else:
+                body.append(t)
+                at = (at + 1) & 0xFFF
+        out += bytes([control]) + body
+    crc = zlib.crc32(bytes(out), 0xFFFFFFFF) ^ 0xFFFFFFFF      # CRC-32 from 0, not inverted at the end
+    return struct.pack("<IIII", len(out) + 12, len(text), 0x75465A4C, crc) + bytes(out)
+
+
+MSG_CLSID = bytes.fromhex("0b0d020000000000c000000000000046")
+
+
+def ole10_native(label: str, data: bytes) -> bytes:
+    """An OLE Package object's "\\x01Ole10Native" stream: a file someone dragged into a message."""
+    path = f"C:\\Users\\me\\Desktop\\{label}".encode()
+    temp = f"C:\\Users\\me\\AppData\\Local\\Temp\\{label}".encode() + b"\0"
+    body = (struct.pack("<H", 2) + label.encode() + b"\0" + path + b"\0" + struct.pack("<I", 0x00030000)
+            + struct.pack("<I", len(temp)) + temp + struct.pack("<I", len(data)) + data)
+    return struct.pack("<I", len(body)) + body
+
+
+def msg_tree(subject="Invoice 4471", sender=("Accounts", "billing@example.com"),
+             body="Please see the attached invoice.", html=None, rtf=None, attachments=(), top=True,
+             ansi=False) -> dict:
+    """The streams and storages of an Outlook item (for build_cfb). attachments: (name, value) pairs,
+    where value is the file's bytes, msg_tree(top=False) for an item attached as an item, a dict
+    for another kind of embedded object, or None for a link to a file stored elsewhere."""
+    suffix, encoding = ("001E", "cp1252") if ansi else ("001F", "utf-16-le")
+    t = {"__properties_version1.0": b"\0" * (32 if top else 24),
+         "__nameid_version1.0": {"__substg1.0_00020102": b"", "__substg1.0_00030102": b"",
+                                 "__substg1.0_00040102": b""}}
+
+    def text(where, prop, value):
+        where[f"__substg1.0_{prop}{suffix}"] = value.encode(encoding)
+    text(t, "0037", subject)
+    if sender:
+        text(t, "0C1A", sender[0])
+        text(t, "0C1F", sender[1])
+    if body is not None:
+        text(t, "1000", body)
+    if html is not None:
+        t["__substg1.0_10130102"] = html.encode()
+    if rtf is not None:
+        t["__substg1.0_10090102"] = compress_rtf(rtf)
+    t["__recip_version1.0_#00000000"] = {"__properties_version1.0": b"\0" * 8,
+                                         f"__substg1.0_3001{suffix}": "You".encode(encoding)}
+    if not top:
+        del t["__nameid_version1.0"]
+    for i, (name, value) in enumerate(attachments):
+        a = {"__properties_version1.0": b"\0" * 8}
+        text(a, "3001", name)
+        if isinstance(value, bytes):
+            text(a, "3707", name)
+            text(a, "3704", name[:8])
+            a["__substg1.0_37010102"] = value
+        elif value is not None:
+            a["__substg1.0_3701000D"] = value
+        t[f"__attach_version1.0_#{i:08X}"] = a
+    return t
+
+
+def build_msg(clsid=MSG_CLSID, **kw) -> bytes:
+    """An Outlook item (.msg), as Outlook saves it: see msg_tree for the arguments."""
+    return build_cfb(msg_tree(**kw), root_clsid=clsid)
+
+
+TNEF_MAGIC = b"\x78\x9f\x3e\x22"
+IID_IMESSAGE = bytes.fromhex("0703020000000000c000000000000046")
+
+
+def _tnef_attr(level: int, attr: int, data: bytes) -> bytes:
+    return struct.pack("<BII", level, attr, len(data)) + data + struct.pack("<H", sum(data) & 0xFFFF)
+
+
+def mapi_props(props) -> bytes:
+    """A TNEF property list from (type, id, value) triples: str for 0x001F and 0x001E, int for 0x0003,
+    bytes otherwise (for 0x000D, an interface id and then the object)."""
+    out = struct.pack("<I", len(props))
+    for ptype, pid, value in props:
+        out += struct.pack("<HH", ptype, pid)
+        if ptype == 0x0003:
+            out += struct.pack("<I", value)
+            continue
+        raw = (value.encode("utf-16-le") + b"\0\0" if ptype == 0x001F else
+               value.encode("cp1252") + b"\0" if ptype == 0x001E else value)
+        out += struct.pack("<II", 1, len(raw)) + raw + b"\0" * (-len(raw) % 4)
+    return out
+
+
+def build_tnef(attachments=(), body="Please see the attached invoice.", subject="Invoice 4471", html=None,
+               rtf=None) -> bytes:
+    """winmail.dat, as Outlook sends it. attachments: (name, data) pairs, or (name, data, how), where
+    how is "short" (the title is an 8.3 name and the real one is a property), "binary" (the data is only
+    a property), "object" (an OLE object), or "message" (data is a build_tnef() of an attached item)."""
+    out = TNEF_MAGIC + struct.pack("<H", 0x4D2)
+    out += _tnef_attr(1, 0x00089006, struct.pack("<I", 0x00010000))      # TNEF version
+    out += _tnef_attr(1, 0x00069007, struct.pack("<II", 1252, 0))         # code page
+    out += _tnef_attr(1, 0x00078008, b"IPM.Microsoft Mail.Note\0")
+    if subject is not None:
+        out += _tnef_attr(1, 0x00018004, subject.encode("cp1252") + b"\0")
+    if body is not None:
+        out += _tnef_attr(1, 0x0002800C, body.encode("cp1252"))
+    props = [(0x0003, 0x0E07, 1)]
+    if html is not None:
+        props.append((0x0102, 0x1013, html.encode()))
+    if rtf is not None:
+        props.append((0x0102, 0x1009, compress_rtf(rtf)))
+    out += _tnef_attr(1, 0x00069003, mapi_props(props))
+    for name, data, *how in attachments:
+        how = how[0] if how else ""
+        out += _tnef_attr(2, 0x00069002, struct.pack("<HIHHI", 1, 0xFFFFFFFF, 0, 0, 0))
+        title = "ATTACH~1.BIN" if how == "short" else name
+        out += _tnef_attr(2, 0x00018010, title.encode("cp1252", "replace") + b"\0")
+        props = [(0x0003, 0x3705, 5 if how == "message" else 1), (0x001F, 0x3707, name)]
+        if how == "message":
+            props.append((0x000D, 0x3701, IID_IMESSAGE + data))
+        elif how == "object":
+            props.append((0x000D, 0x3701, bytes.fromhex("0b0000000000000000c0000000000046") + data))
+        elif how == "binary":
+            props.append((0x0102, 0x3701, data))
+        else:
+            out += _tnef_attr(2, 0x0006800F, data)
+        out += _tnef_attr(2, 0x00069005, mapi_props(props))
+    return out
+
+
+def locked_zip(files) -> bytes:
+    """A zip whose members are marked password-protected (the bytes themselves are not encrypted)."""
+    data = bytearray(make_zip(files, zipfile.ZIP_STORED))
+    at = 0
+    while (at := data.find(b"PK\x03\x04", at)) >= 0:
+        data[at + 6] |= 1
+        at += 4
+    at = 0
+    while (at := data.find(b"PK\x01\x02", at)) >= 0:
+        data[at + 8] |= 1
+        at += 4
+    return bytes(data)
