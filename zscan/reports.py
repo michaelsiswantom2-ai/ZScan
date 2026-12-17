@@ -166,6 +166,22 @@ def _list_section(title: str, items: list, limit: int = 200) -> str:
     return f"<h2>{_e(title)} ({len(items):,})</h2><ul>{rows}</ul>{more}"
 
 
+def _warning_items(extra: dict) -> tuple:
+    """Running processes and auto-start entries with warning signs, one line each."""
+    procs, autoruns = [], []
+    for p in extra.get("processes", []):
+        signs = [f"[{SEV_LABEL[f['severity']]}] {f['title']}" + (f" ({f['detail']})" if f.get("detail")
+                 and f["detail"] != p.get("exe") else "") for f in p.get("findings", []) if f["severity"] >= 2]
+        signs += [f"{x['kind']} found {x['verdict'].upper()}: {x['path']}" for x in p.get("flagged_files", [])]
+        if signs:
+            procs.append(f"{p['pid']}  {p.get('exe') or p.get('name', '')}: " + "; ".join(signs))
+    for e in extra.get("autoruns", []):
+        if e.get("findings"):
+            autoruns.append(f"{e['where']}: {e['command'][:300]} -- "
+                            + "; ".join(f"[{SEV_LABEL[f['severity']]}] {f['title']}" for f in e["findings"]))
+    return procs, autoruns
+
+
 def to_html(reports: list, summary: dict, extra: dict, scanned: str, took: str) -> str:
     counts = [(k, summary.get(k, 0)) for k in ("malicious", "suspicious", "error", "clean", "skipped")]
     total = sum(n for _, n in counts)
@@ -179,6 +195,7 @@ def to_html(reports: list, summary: dict, extra: dict, scanned: str, took: str) 
                      "signs not flagged.")
     if summary.get("stopped_early"):
         notes.append(f"STOPPED EARLY: {summary['stopped_early']}. Files after that point were not scanned.")
+    procs, autoruns = _warning_items(extra)
     body = [
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
@@ -196,6 +213,8 @@ def to_html(reports: list, summary: dict, extra: dict, scanned: str, took: str) 
         "not change the verdict. Nothing has been deleted or moved.</small></p>" if flagged
         else "<p>No file was flagged.</p>",
         "\n".join(_file_block(r) for r in flagged),
+        _list_section("Running programs with warning signs", procs),
+        _list_section("Starts automatically, with a risky command line", autoruns),
         _list_section("Folders that could not be opened", extra.get("unreadable_folders", [])),
         _list_section("Files that crashed a scan worker", extra.get("crashed_files", [])),
         _list_section("Skipped as zscan's own files", extra.get("own_files", [])),
