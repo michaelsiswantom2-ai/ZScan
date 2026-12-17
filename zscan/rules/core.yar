@@ -17,7 +17,7 @@ rule EICAR_Test_File
 rule UPX_Packed
 {
     meta:
-        description = "Executable packed with UPX (Windows or Linux)"
+        description = "Executable packed with UPX (Windows, Linux or Mac)"
         severity = 2
         group = "packing"    // one trait with zscan's own packer checks; counted once
         heuristic = true     // a general warning sign: not counted on validly signed programs
@@ -30,6 +30,8 @@ rule UPX_Packed
     condition:
         (uint16(0) == 0x5A4D and 2 of ($upx0, $upx1, $sig))
         or (uint32(0) == 0x464C457F and $sig and 1 of ($info, $id))
+        or ((uint32(0) == 0xFEEDFACF or uint32(0) == 0xFEEDFACE or uint32(0) == 0xBEBAFECA)
+            and $sig and 1 of ($info, $id))
 }
 
 rule Ransomware_Commands

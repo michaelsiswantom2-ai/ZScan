@@ -3,6 +3,7 @@
 Samples are built at test time so the repo itself never contains files that
 trip other antivirus products.
 """
+import hashlib
 import io
 import os
 import struct
@@ -824,3 +825,207 @@ def build_apk(axml: bytes, files=None, manifest_method=zipfile.ZIP_DEFLATED) -> 
             cd = data.rfind(b"PK\x01\x02", 0, cd)
         struct.pack_into("<H", data, cd + 10, manifest_method)          # central directory
     return bytes(data)
+
+
+# ---------------------------------------------------------------- Mac programs (Mach-O)
+
+MACHO_ARM64, MACHO_X86_64, MACHO_I386, MACHO_PPC = 0x0100000C, 0x01000007, 7, 18
+_LC = {"segment": 0x1, "symtab": 0x2, "unixthread": 0x5, "dysymtab": 0xB, "load": 0xC, "dylinker": 0xE,
+       "segment64": 0x19, "signature": 0x1D, "dyld_env": 0x27, "encryption64": 0x2C,
+       "weak": 0x80000018, "rpath": 0x8000001C, "main": 0x80000028}
+
+
+def _lc_str(cmd: int, fixed: bytes, text: str, e: str, align: int) -> bytes:
+    """A load command carrying a string: the fixed part, then the string, padded."""
+    raw = text.encode() + b"\0"
+    size = -(-(8 + 4 + len(fixed) + len(raw)) // align) * align
+    return struct.pack(e + "III", cmd, size, 12 + len(fixed)) + fixed + raw.ljust(size - 12 - len(fixed), b"\0")
+
+
+def _cms_standin(names) -> bytes:
+    """Not a real CMS structure: just the certificate name fields ZScan reads the signer from."""
+    body = b"0\x82\x00\x00"
+    for name in names:
+        raw = name.encode()
+        body += b"\x06\x03\x55\x04\x03\x0c" + bytes([len(raw)]) + raw
+    return body.ljust(256, b"\0")
+
+
+def _code_signature(image: bytes, identifier: str, team: str, entitlements: bytes | None, signer: str,
+                    flags: int, size: int) -> bytes:
+    """An embedded signature over `image` (everything before the signature), `size` bytes long."""
+    reqs = struct.pack(">III", 0xFADE0C01, 12, 0)
+    ents = struct.pack(">II", 0xFADE7171, 8 + len(entitlements)) + entitlements if entitlements is not None else None
+    n_special = 5 if ents is not None else 2
+    specials = [b"\0" * 32] * n_special                 # slot -1 first
+    specials[1] = hashlib.sha256(reqs).digest()
+    if ents is not None:
+        specials[4] = hashlib.sha256(ents).digest()
+    ident = identifier.encode() + b"\0"
+    team_raw = team.encode() + b"\0" if team else b""
+    pages = [hashlib.sha256(image[i:i + 4096]).digest() for i in range(0, len(image), 4096)]
+    hash_off = 88 + len(ident) + len(team_raw) + 32 * n_special
+    head = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ", 0xFADE0C02, hash_off + 32 * len(pages), 0x20400, flags, hash_off,
+                       88, n_special, len(pages), len(image), 32, 2, 0, 12, 0, 0,
+                       88 + len(ident) if team else 0, 0, 0, 0, 0, 0)
+    cd = head + ident + team_raw + b"".join(reversed(specials)) + b"".join(pages)
+    cms = _cms_standin(["Apple Root CA", "Developer ID Certification Authority", signer]) if signer else b""
+    blobs = [(0, cd), (2, reqs)] + ([(5, ents)] if ents is not None else []) + \
+            [(0x10000, struct.pack(">II", 0xFADE0B01, 8 + len(cms)) + cms)]
+    at = 12 + 8 * len(blobs)
+    index, body = b"", b""
+    for kind, blob in blobs:
+        index += struct.pack(">II", kind, at + len(body))
+        body += blob
+    sig = struct.pack(">III", 0xFADE0CC0, at + len(body), len(blobs)) + index + body
+    assert len(sig) <= size, "signature larger than planned"
+    return sig.ljust(size, b"\0")
+
+
+def _signature_size(image_size: int, identifier: str, team: str, entitlements: bytes | None, signer: str) -> int:
+    pages = -(-image_size // 4096)
+    n_special = 5 if entitlements is not None else 2
+    cd = 88 + len(identifier) + 1 + (len(team) + 1 if team else 0) + 32 * (n_special + pages)
+    total = 12 + 8 * 4 + cd + 12 + (8 + len(entitlements) if entitlements is not None else 0) + 8 + (256 if signer else 0)
+    return -(-total // 16) * 16
+
+
+def build_macho(*, cpu=MACHO_ARM64, bits=64, big=False, filetype=2, flags=0x00200085, text=None, imports=(),
+                dylibs=("/usr/lib/libSystem.B.dylib",), weak_dylibs=(), rpaths=(), dyld_env=(),
+                loader="/usr/lib/dyld", entry="main", entry_at=None, segments=(), sections=(),
+                sign=True, identifier="com.example.tool", team="", signer="", entitlements=None,
+                linker_signed=False, runtime=False, after_signature=(), encrypted=False) -> bytes:
+    """Tiny, non-runnable Mach-O for parser tests.
+
+    __PAGEZERO; __TEXT with a __text section (`text`) and any `sections` as (name, data); extra
+    `segments` as (name, initprot, data); __LINKEDIT with `imports` as undefined symbols and, if
+    `sign`, a code signature whose page hashes match. `after_signature` names libraries loaded by
+    commands placed after LC_CODE_SIGNATURE, as insert_dylib adds them. `entitlements` is a dict,
+    written as an XML plist. `signer` adds a stand-in certificate with that common name (ad-hoc
+    otherwise). `entry_at` overrides the entry point: a file offset for LC_MAIN, an address for
+    a thread command.
+    """
+    import plistlib
+    e = ">" if big else "<"
+    wide = bits == 64
+    align = 8 if wide else 4
+    page = 0x1000
+    text = b"\xc0\x03\x5f\xd6" * 16 if text is None else text
+    ents = plistlib.dumps(entitlements) if entitlements is not None else None
+    base = 0x100000000 if wide else 0x1000
+
+    # File layout: page 0 holds the header and load commands, then __TEXT's sections, the extra
+    # segments, and __LINKEDIT (symbols, strings, signature), each starting on a page.
+    tsections = [("__text", text)] + list(sections)
+    toffs, at = [], page
+    for _name, data in tsections:
+        toffs.append(at)
+        at += len(data)
+    text_end = -(-at // page) * page
+    segs, at = [], text_end
+    for name, prot, data in segments:
+        segs.append((name, prot, at, data))
+        at += -(-len(data) // page) * page
+    linkedit = at
+    strtab = b" \0"
+    nlist = b""
+    for name in imports:
+        sym = name if name.startswith("_") else "_" + name
+        fmt = e + ("IBBHQ" if wide else "IBBHI")
+        nlist += struct.pack(fmt, len(strtab), 0x01, 0, 0x0100, 0)
+        strtab += sym.encode() + b"\0"
+    symoff, stroff = linkedit, linkedit + len(nlist)
+    sig_off = -(-(stroff + len(strtab)) // 16) * 16
+    sig_size = _signature_size(sig_off, identifier, team, ents, signer) if sign else 0
+    file_end = sig_off + sig_size
+
+    def segment(name, vmaddr, vmsize, fileoff, filesize, prot, sects=()):
+        if wide:
+            head = struct.pack(e + "16sQQQQiiII", name.encode(), vmaddr, vmsize, fileoff, filesize, 7, prot, len(sects), 0)
+            body = b"".join(struct.pack(e + "16s16sQQIIIIIIII", s.encode(), name.encode(), vmaddr + off - fileoff,
+                                        size, off, 2, 0, 0, 0x80000400 if s == "__text" else 0, 0, 0, 0)
+                            for s, off, size in sects)
+            cmd = _LC["segment64"]
+        else:
+            head = struct.pack(e + "16sIIIIiiII", name.encode(), vmaddr, vmsize, fileoff, filesize, 7, prot, len(sects), 0)
+            body = b"".join(struct.pack(e + "16s16sIIIIIIIII", s.encode(), name.encode(), vmaddr + off - fileoff,
+                                        size, off, 2, 0, 0, 0x80000400 if s == "__text" else 0, 0, 0)
+                            for s, off, size in sects)
+            cmd = _LC["segment"]
+        return struct.pack(e + "II", cmd, 8 + len(head) + len(body)) + head + body
+
+    cmds = []
+    if wide and filetype == 2:
+        cmds.append(segment("__PAGEZERO", 0, base, 0, 0, 0))
+    cmds.append(segment("__TEXT", base, text_end, 0, text_end, 5,
+                        [(n, off, len(d)) for (n, d), off in zip(tsections, toffs)]))
+    for name, prot, off, data in segs:
+        size = -(-len(data) // page) * page
+        cmds.append(segment(name, base + off, size, off, size, prot, [("__" + name.strip("_").lower(), off, len(data))]))
+    cmds.append(segment("__LINKEDIT", base + linkedit, -(-(file_end - linkedit) // page) * page, linkedit,
+                        file_end - linkedit, 1))
+    if loader:
+        cmds.append(_lc_str(_LC["dylinker"], b"", loader, e, align))
+    if entry == "main":
+        cmds.append(struct.pack(e + "IIQQ", _LC["main"], 24, toffs[0] if entry_at is None else entry_at, 0))
+    elif entry == "thread":
+        pc = base + toffs[0] if entry_at is None else entry_at
+        if cpu == MACHO_X86_64:
+            regs = [0] * 21
+            regs[16] = pc
+            state = struct.pack(e + "II", 4, 42) + struct.pack(e + "21Q", *regs)
+        else:
+            regs = [0] * 33
+            regs[32] = pc
+            state = struct.pack(e + "II", 6, 68) + struct.pack(e + "33Q", *regs) + struct.pack(e + "II", 0, 0)
+        cmds.append(struct.pack(e + "II", _LC["unixthread"], 8 + len(state)) + state)
+    fixed = struct.pack(e + "III", 2, 0x10000, 0x10000)          # timestamp, current, compatibility version
+    for path in dylibs:
+        cmds.append(_lc_str(_LC["load"], fixed, path, e, align))
+    for path in weak_dylibs:
+        cmds.append(_lc_str(_LC["weak"], fixed, path, e, align))
+    for path in rpaths:
+        cmds.append(_lc_str(_LC["rpath"], b"", path, e, align))
+    for var in dyld_env:
+        cmds.append(_lc_str(_LC["dyld_env"], b"", var, e, align))
+    if encrypted:
+        cmds.append(struct.pack(e + "IIIIII", _LC["encryption64"], 24, toffs[0], len(text), 1, 0))
+    cmds.append(struct.pack(e + "IIIIII", _LC["symtab"], 24, symoff, len(imports), stroff, len(strtab)))
+    cmds.append(struct.pack(e + "II18I", _LC["dysymtab"], 80, 0, 0, 0, 0, 0, len(imports), *([0] * 12)))
+    if sign:
+        cmds.append(struct.pack(e + "IIII", _LC["signature"], 16, sig_off, sig_size))
+    for path in after_signature:
+        cmds.append(_lc_str(_LC["load"], fixed, path, e, align))
+    lcs = b"".join(cmds)
+    magic = 0xFEEDFACF if wide else 0xFEEDFACE
+    header = struct.pack(e + "IiiIIII", magic, cpu, 0, filetype, len(cmds), len(lcs), flags) + (b"\0" * 4 if wide else b"")
+    assert len(header) + len(lcs) <= page, "load commands do not fit in the first page"
+
+    image = bytearray(sig_off)
+    image[:len(header) + len(lcs)] = header + lcs
+    for (_name, data), off in zip(tsections, toffs):
+        image[off:off + len(data)] = data
+    for _name, _prot, off, data in segs:
+        image[off:off + len(data)] = data
+    image[symoff:symoff + len(nlist)] = nlist
+    image[stroff:stroff + len(strtab)] = strtab
+    if not sign:
+        return bytes(image)
+    cs_flags = (0 if signer else 0x2) | (0x20000 if linker_signed else 0) | (0x10000 if runtime else 0)
+    return bytes(image) + _code_signature(bytes(image), identifier, team, ents, signer, cs_flags, sig_size)
+
+
+def build_fat(parts, wide=False) -> bytes:
+    """A universal binary holding the given thin Mach-O files, each on a 16 KiB boundary."""
+    step = 32 if wide else 20
+    at = -(-(8 + step * len(parts)) // 0x4000) * 0x4000
+    head = (b"\xca\xfe\xba\xbf" if wide else b"\xca\xfe\xba\xbe") + struct.pack(">I", len(parts))
+    body = b""
+    for part in parts:
+        e = "<" if part[:4] in (b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe") else ">"
+        cpu, sub = struct.unpack_from(e + "ii", part, 4)
+        offset = at + len(body)
+        head += struct.pack(">iiQQII", cpu, sub, offset, len(part), 14, 0) if wide else \
+            struct.pack(">iiIII", cpu, sub, offset, len(part), 14)
+        body += part.ljust(-(-len(part) // 0x4000) * 0x4000, b"\0")
+    return head.ljust(at, b"\0") + body

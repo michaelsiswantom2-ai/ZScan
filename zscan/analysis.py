@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
 
 # Sources of ZScan's own general warning signs (as opposed to malware rules, hash lists or the
 # ML check). On a validly signed program they are reported but not counted.
-HEURISTIC_SOURCES = {"pe", "entropy", "strings", "elf"}
+HEURISTIC_SOURCES = {"pe", "entropy", "strings", "elf", "macho"}
 
 
 @dataclass
@@ -129,8 +129,10 @@ MAGIC = [
     (b"L\x00\x00\x00\x01\x14\x02\x00", "lnk"),
     (b"\xe4R\\{\x8c\xd8\xa7M\xae\xb1Sx\xd0)\x96\xd3", "onenote"),
     (b"#!", "script"),
-    (b"\xca\xfe\xba\xbe", "macho-fat"),
-    (b"\xcf\xfa\xed\xfe", "macho"),
+    (b"\xcf\xfa\xed\xfe", "macho"),       # 64-bit
+    (b"\xce\xfa\xed\xfe", "macho"),       # 32-bit
+    (b"\xfe\xed\xfa\xcf", "macho"),       # big-endian (PowerPC)
+    (b"\xfe\xed\xfa\xce", "macho"),
     (b"\x1f\x8b\x08", "gzip"),
     (b"\xfd7zXZ\x00", "xz"),
     (b"Rar!\x1a\x07", "rar"),
@@ -155,6 +157,8 @@ def detect_type(data: bytes) -> str:
     for magic, name in MAGIC:
         if data.startswith(magic):
             return name
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and 0 < int.from_bytes(data[4:8], "big") <= 30:
+        return "macho-fat"     # a universal Mac binary; Java class files start the same, then a version >= 45
     if data[:3] == b"BZh" and data[3:4] in _BZIP2_LEVELS and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):
         return "bzip2"
     # Disk images: ISO 9660 names its volume descriptors "CD001" from sector 16 (byte 0x8001) on;
@@ -229,6 +233,18 @@ SUSPICIOUS_PATTERNS = [
     (rb"https?://\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?/", "URL with raw IP address", 2),
     # Ad-block filter lists, browser caches and chat apps mention .onion sites all the time.
     (rb"\b[a-z2-7]{16,56}\.onion\b", "Tor .onion address", 2),
+    # Mac password stealers (Atomic, Banshee, Cuckoo, Poseidon...) put up a fake system dialog
+    # asking for the password, check it with dscl, then use it to open the keychain and read the
+    # key that protects the browsers' saved passwords and cookies.
+    (rb"display dialog[^\n]{0,400}with hidden answer", "AppleScript dialog that asks for a password", 3),
+    (rb"dscl\s+(?:\.|/local/default|/search)\s+-authonly\b", "Checks a Mac account password (dscl -authonly)", 3),
+    (rb"find-generic-password\s[^\n]{0,80}\b(?:chrome|chromium|brave|opera|vivaldi|edge|arc)\b",
+     "Reads a browser's key from the Mac keychain", 3),
+    (rb"spctl\s+--(?:master|global)-disable", "Turns off Gatekeeper, the Mac's app check", 3),
+    # Also in instructions for opening unsigned open-source apps, so weak. (Build scripts clear all
+    # attributes with "xattr -c" before signing; that is left alone.)
+    (rb"xattr\s+(?:-[a-z]+\s+)*-d\s+com\.apple\.quarantine", "Removes the Mac's download quarantine mark", 2),
+    (rb"/library/application support/com\.apple\.tcc/tcc\.db", "Reads or edits the Mac privacy database (TCC.db)", 2),
 ]
 CASE_SENSITIVE_PATTERNS = [
     (rb"(?:[A-Za-z0-9+/]{4}){60,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?", "Large base64 blob", 2),
