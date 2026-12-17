@@ -152,6 +152,39 @@ at least 1. JSON has an `autoruns` list. A
 service or driver started from a folder any user can write to (Temp, AppData, Users\Public,
 Downloads, loose files in ProgramData) is HIGH: those run as SYSTEM or in the kernel.
 
+### Weak and quantum-vulnerable keys (`--keys`)
+
+```
+zscan --keys                 # look in ~/.ssh and the system's SSH and TLS folders
+zscan --keys D:\certs -v     # check every file under a folder, list strong keys too
+```
+
+A separate, read-only audit of the RSA, DSA and elliptic-curve keys and certificates on the
+machine. It never changes a file's malware verdict, never uses or copies a key, and skips encrypted
+private keys. It reads PEM certificates, certificate requests and keys (PKCS#1, PKCS#8, SPKI,
+OpenSSL DSA/EC, OpenSSH private keys, whose public half is readable even when encrypted), DER
+certificates, and SSH public key lines (`id_*.pub`, `authorized_keys`, `known_hosts`).
+
+- **Broken (HIGH, exit code 2):** RSA keys under 1000 bits (512- and 768-bit keys have been
+  factored in public); a modulus with a small factor or an unusable public exponent; primes so close
+  that Fermat's method splits the key at once (CVE-2022-26320); the fingerprint of Infineon's flawed
+  key generator (ROCA, CVE-2017-15361); and two keys in the same run that share a prime, which
+  ZScan finds with a batch GCD over every RSA modulus it read.
+- **Weak (MED, exit code 1):** RSA keys under 2048 bits, any DSA key, curves under 224 bits.
+- **Not quantum-safe (INFO):** every RSA, DSA, ECDSA, Ed25519 and X25519 key, strong ones too. A
+  large quantum computer running Shor's algorithm would break all of them. None exists today, so
+  nothing needs to change now, but long-lived keys and data encrypted today ("harvest now, decrypt
+  later") are the reason to plan a move to ML-KEM and ML-DSA (FIPS 203 and 204) or hybrid schemes.
+
+What this does **not** do: no program can make an existing RSA or elliptic-curve key safe against a
+quantum computer, or against a new factoring method, whether found by people or by AI. What helps is
+knowing which keys you have, retiring the weak ones and moving to post-quantum algorithms as your
+software (OpenSSH 10 already defaults to the hybrid `mlkem768x25519-sha256` key exchange, and
+current browsers use X25519MLKEM768) supports them. ZScan does not check Debian's 2008 weak keys
+(CVE-2008-0166, that needs a fingerprint list), keys inside the Windows certificate store or
+smart cards, or the TLS settings of servers. Ransomware is caught by the malware scan whatever
+cipher it uses; the cipher it brings, post-quantum or not, does not make it more or less detectable.
+
 ### Watching a folder (`--watch`)
 
 ```bash
