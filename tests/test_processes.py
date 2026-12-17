@@ -192,6 +192,12 @@ def _wait_for(pid, predicate, timeout=15):
     raise AssertionError(f"process {pid} did not start in time")
 
 
+# The shell runs these as a stand-in program; it stays while its sleep runs ("; :" stops it from
+# handing over to sleep). Not sleep itself: Rust coreutils refuses to run under another name.
+SHELL = os.path.realpath(shutil.which("sh") or "/bin/sh")
+WAIT = ["sh", "-c", "sleep 60; :"]
+
+
 def _stop(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -211,8 +217,8 @@ def test_live_own_process_and_libraries():
 @linux_only
 def test_live_deleted_program_is_still_scanned(tmp_path):
     copy = tmp_path / "sleepy"
-    shutil.copy2(shutil.which("sleep"), copy)
-    proc = subprocess.Popen(["sleep", "60"], executable=str(copy), start_new_session=True)
+    shutil.copy2(SHELL, copy)
+    proc = subprocess.Popen(WAIT, executable=str(copy), start_new_session=True)
     try:
         _wait_for(proc.pid, lambda link: link.startswith(str(copy)))
         copy.unlink()
@@ -230,11 +236,10 @@ def test_live_deleted_program_is_still_scanned(tmp_path):
 def test_live_program_running_from_memory_only():
     fd = os.memfd_create("zscan-test", 0)
     try:
-        with open(shutil.which("sleep"), "rb") as fh:
+        with open(SHELL, "rb") as fh:
             os.write(fd, fh.read())
         try:
-            proc = subprocess.Popen(["sleep", "60"], executable=f"/proc/{os.getpid()}/fd/{fd}",
-                                    start_new_session=True)
+            proc = subprocess.Popen(WAIT, executable=f"/proc/{os.getpid()}/fd/{fd}", start_new_session=True)
         except OSError as e:
             pytest.skip(f"this system does not run programs from memory: {e}")
     finally:
@@ -252,10 +257,9 @@ def test_live_program_running_from_memory_only():
 
 @linux_only
 def test_live_fake_kernel_thread():
-    # The shell keeps the borrowed name; "; :" stops it from replacing itself with sleep.
-    proc = subprocess.Popen(["[kworker/u8:2]", "-c", "sleep 60; :"], executable="/bin/sh", start_new_session=True)
+    proc = subprocess.Popen(["[kworker/u8:2]"] + WAIT[1:], executable=SHELL, start_new_session=True)
     try:
-        _wait_for(proc.pid, lambda link: os.path.basename(link) in ("sh", "dash", "bash", "busybox"))
+        _wait_for(proc.pid, lambda link: link == SHELL)
         deadline = time.monotonic() + 15
         while True:
             p = {p.pid: p for p in processes.collect()}[proc.pid]
