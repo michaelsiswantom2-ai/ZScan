@@ -78,6 +78,7 @@ def test_a_message_with_the_fewest_fields_mail_programs_accept():
     b"Subject: a note to self\n\nThat is all there is to it, really.\n",
     b"To: Do list\nFrom: me\n\nmilk\n",                 # two fields, nothing else a message has
     b"Date: 2026-12-16\nTitle: Notes\nTags: work\n\nToday...\n",
+    "Abstract: Özet\nCc: Diğer Alıcılar\nChapter: Bölüm\nSubject: İlgili\nTo: Alıcı\n".encode(),  # pandoc
     b"From: someone\nThis line is not a header field\nSubject: x\nTo: y\n\n",
 ])
 def test_text_that_is_not_mail(text):
