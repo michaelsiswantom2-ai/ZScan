@@ -704,3 +704,123 @@ def build_chm(files: dict, chunk_size: int = 4096) -> bytes:
     head = (b"ITSF" + struct.pack("<IIIII", 3, 0x60, 1, 0, 0x409) + b"\0" * 32
             + struct.pack("<QQQQQ", 0x60, 0x18, dir_off, dir_len, content_off))
     return head + b"\0" * 0x18 + itsp + pmgl + content
+
+
+# Android attribute resource ids (android:name and friends), as in Android's public.xml.
+ANDROID_ATTRS = {"label": 0x01010001, "name": 0x01010003, "permission": 0x01010006, "sharedUserId": 0x0101000b,
+                 "debuggable": 0x0101000f, "exported": 0x01010010, "priority": 0x0101001c}
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+
+def build_axml(root, utf8=False, header_type=0x0003, hide_attr_names=False) -> bytes:
+    """Android binary XML, laid out as aapt does. root: (tag, {attr: value}, [children]); str
+    values are strings, bool and int typed values; "package" and "split" have no namespace.
+    hide_attr_names blanks the android attribute names, leaving only their resource ids."""
+    nodes = []
+
+    def walk(n):
+        nodes.append(n)
+        for c in n[2]:
+            walk(c)
+    walk(root)
+    attr_names = []
+    for _, attrs, _ in nodes:
+        for k in attrs:
+            if k in ANDROID_ATTRS and k not in attr_names:
+                attr_names.append(k)
+    strings = list(attr_names)
+
+    def idx(s):
+        if s not in strings:
+            strings.append(s)
+        return strings.index(s)
+    for tag, attrs, _ in nodes:
+        idx(tag)
+        for k, v in attrs.items():
+            idx(k)
+            if isinstance(v, str):
+                idx(v)
+    ns_prefix, ns_uri = idx("android"), idx(ANDROID_NS)
+
+    def chunk(ctype, header, body):
+        return struct.pack("<HHI", ctype, 8 + len(header), 8 + len(header) + len(body)) + header + body
+
+    shown = ["" if hide_attr_names and i < len(attr_names) else s for i, s in enumerate(strings)]
+    blobs = []
+    for s in shown:
+        if utf8:
+            raw = s.encode()
+            blobs.append(bytes([len(s), len(raw)]) + raw + b"\0")
+        else:
+            blobs.append(struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\0\0")
+    offsets, pos = [], 0
+    for b in blobs:
+        offsets.append(pos)
+        pos += len(b)
+    data = b"".join(blobs)
+    data += b"\0" * (-len(data) % 4)
+    header = struct.pack("<5I", len(strings), 0, 0x100 if utf8 else 0, 28 + 4 * len(strings), 0)
+    pool = chunk(0x0001, header, struct.pack(f"<{len(strings)}I", *offsets) + data)
+    resmap = chunk(0x0180, b"", struct.pack(f"<{len(attr_names)}I", *(ANDROID_ATTRS[a] for a in attr_names)))
+    node_header = struct.pack("<II", 1, 0xFFFFFFFF)
+    body = chunk(0x0100, node_header, struct.pack("<II", ns_prefix, ns_uri))
+
+    def element(n):
+        tag, attrs, children = n
+        packed = b""
+        for k, v in attrs.items():
+            ns = 0xFFFFFFFF if k in ("package", "split") else ns_uri
+            if isinstance(v, bool):
+                raw, typed = 0xFFFFFFFF, struct.pack("<HBBI", 8, 0, 0x12, 0xFFFFFFFF if v else 0)
+            elif isinstance(v, int):
+                raw, typed = 0xFFFFFFFF, struct.pack("<HBBI", 8, 0, 0x10, v & 0xFFFFFFFF)
+            else:
+                raw, typed = idx(v), struct.pack("<HBBI", 8, 0, 0x03, idx(v))
+            packed += struct.pack("<III", ns, idx(k), raw) + typed
+        ext = struct.pack("<IIHHHHHH", 0xFFFFFFFF, idx(tag), 20, 20, len(attrs), 0, 0, 0)
+        out = chunk(0x0102, node_header, ext + packed)
+        for c in children:
+            out += element(c)
+        return out + chunk(0x0103, node_header, struct.pack("<II", 0xFFFFFFFF, idx(tag)))
+    body += element(root)
+    body += chunk(0x0101, node_header, struct.pack("<II", ns_prefix, ns_uri))
+    whole = pool + resmap + body
+    return struct.pack("<HHI", header_type, 8, 8 + len(whole)) + whole
+
+
+def manifest(package, permissions=(), components=(), launcher=True):
+    """A manifest tree for build_axml: uses-permission names (without android.permission.) and
+    component tuples (tag, {attrs}, [intent-filter children])."""
+    perms = [("uses-permission", {"name": "android.permission." + p}, []) for p in permissions]
+    comps = list(components)
+    if launcher:
+        comps.insert(0, ("activity", {"name": ".Main"}, [("intent-filter", {}, [
+            ("action", {"name": "android.intent.action.MAIN"}, []),
+            ("category", {"name": "android.intent.category.LAUNCHER"}, [])])]))
+    return ("manifest", {"package": package}, perms + [("application", {"label": "App"}, comps)])
+
+
+def bound(tag, permission, action, **attrs):
+    """A service or receiver bound by a permission and answering one action."""
+    return (tag, dict({"name": ".C", "permission": "android.permission." + permission}, **attrs),
+            [("intent-filter", {}, [("action", {"name": action}, [])])])
+
+
+def build_apk(axml: bytes, files=None, manifest_method=zipfile.ZIP_DEFLATED) -> bytes:
+    """An APK: the manifest, a stub classes.dex and `files`. A manifest_method other than stored or
+    deflated is written into the zip headers afterwards, with the manifest bytes left stored."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        method = manifest_method if manifest_method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) else zipfile.ZIP_STORED
+        z.writestr(zipfile.ZipInfo("AndroidManifest.xml"), axml, compress_type=method)
+        z.writestr("classes.dex", b"dex\n035\0" + b"\0" * 104)
+        for name, data in (files or {}).items():
+            z.writestr(name, data)
+    data = bytearray(buf.getvalue())
+    if manifest_method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        struct.pack_into("<H", data, 8, manifest_method)                 # local header (first entry)
+        cd = data.rfind(b"PK\x01\x02", 0, data.rfind(b"PK\x05\x06"))
+        while cd > 0 and data[cd + 46:cd + 46 + 19] != b"AndroidManifest.xml":
+            cd = data.rfind(b"PK\x01\x02", 0, cd)
+        struct.pack_into("<H", data, cd + 10, manifest_method)          # central directory
+    return bytes(data)

@@ -22,6 +22,7 @@ opened in memory, never extracted to disk.
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
 | Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
+| Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
 | Running programs (opt-in, `--processes`) | Scans the programs running now and the libraries (DLLs) they have loaded, and flags disguised processes: Windows system program names in the wrong folder or misspelt, programs running from Temp, Downloads or the top of AppData; on Linux programs running from memory only, from deleted files or /tmp, and fake kernel threads (see "Running programs" below). |
 | Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
@@ -368,6 +369,39 @@ whole-drive scan, and found 4 changed after they were signed. Other files are ch
 something else flags them. Archives and their members are not checked. Use `--no-signatures` to count signed files like unsigned ones. JSON reports carry the result as
 `signature` (`status`, `kind`, `signer`, `reason`) for every checked file.
 
+### Android apps (`.apk`)
+
+An APK is a zip file: its code (`classes.dex`), native libraries and assets are scanned as members
+like any other files. On top of that zscan reads the app's manifest, which Android keeps in a binary
+XML format, and says what the app asks to be allowed to do. With `-v` every APK gets an INFO line
+such as `Android app com.example.notes (asks to: read contacts; use the camera)`.
+
+Android banking trojans and spyware rely on the same few abilities: an **accessibility service**
+(it sees the screen and taps for the user, so it can give itself every other permission), drawing
+over other apps (fake login screens), reading text messages and notifications (one-time codes),
+device administrator rights (it can't be uninstalled), and **no app icon**. These are the scam apps
+sent around as "tax refund", "electricity bill" or "parcel" downloads. One ability alone is normal
+for some apps: password managers fill in forms through accessibility, keyboards have no icon. So:
+
+- An accessibility service, device administrator, notification reader, keyboard or default-SMS
+  role alone: LOW.
+- An accessibility service plus two or more of: reading text messages, drawing over other apps,
+  device administrator, reading notifications, installing apps, redirecting calls, acting as a
+  keyboard, becoming the default SMS app, switching off the lock screen: MED. With no app icon as
+  well: HIGH.
+- No app icon plus an accessibility service, device administrator, notification reader, text
+  messages or the call log: MED.
+- Asking to see incoming text messages before the messaging app (priority 999 and up): MED.
+
+These count once together, at the strongest, so a manifest alone makes an app suspicious, never
+malicious. Tricks that make analysis tools fail while Android still installs the app are MED: a
+manifest stored with an invalid compression method or a broken header (SoumniBot, 2024), and two zip
+entries with the same name (the "Master Key" bug). Apps protected by a commercial packer (Jiagu,
+Bangcle, Legu and others: the real code is encrypted) are LOW, and apps carrying another APK or DEX
+file in their assets are LOW, MED if they may also install apps; the carried app is checked in turn.
+Android goes by attributes' resource ids rather than their names, and so does zscan, so blanked or
+misleading attribute names don't hide anything.
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -644,6 +678,8 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
   be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
   that pack their files, are not unpacked. No Mach-O structure checks; files over 64 MiB are skipped.
+- Android apps: the manifest and the files in the APK are checked, but the app's code is not
+  decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and
   its accuracy through zscan is not yet measured, see "ML check".
 - Heuristics are tuned on one Linux machine and one Windows PC. Expect some noise on other kinds of

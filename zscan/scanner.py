@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
+from . import (analysis, apk, chm, documents, lnk, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
                regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -342,6 +342,9 @@ class Scanner:
             rep.unscanned += macros.notes
         elif rep.file_type == "zip":
             f += documents.ooxml_findings(data)
+            found, notes = apk.check(data)
+            f += found
+            rep.unscanned += notes
         elif rep.file_type == "rtf":
             f += documents.rtf_findings(data)
         elif rep.file_type == "lnk":
