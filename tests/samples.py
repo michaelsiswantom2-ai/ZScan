@@ -3,6 +3,7 @@
 Samples are built at test time so the repo itself never contains files that
 trip other antivirus products.
 """
+import base64
 import hashlib
 import io
 import os
@@ -1398,3 +1399,146 @@ def locked_zip(files) -> bytes:
         data[at + 8] |= 1
         at += 4
     return bytes(data)
+
+
+# ---------------------------------------------------------------- PDF
+
+def lzw_encode(data: bytes, early: int = 1) -> bytes:
+    """/LZWDecode's format: a clear code, codes of 9 to 12 bits (with EarlyChange 1 the width grows
+    one code sooner), the table cleared before it fills, and the end-of-data code."""
+    out, buf, bits = bytearray(), 0, 0
+    width, next_code, table = 9, 258, {}
+
+    def put(code: int) -> None:
+        nonlocal buf, bits
+        buf, bits = (buf << width) | code, bits + width
+        while bits >= 8:
+            bits -= 8
+            out.append((buf >> bits) & 0xFF)
+        buf &= (1 << bits) - 1
+
+    def grow() -> None:              # the reader adds an entry for each code: it widens its codes then
+        nonlocal width, next_code
+        next_code += 1
+        if next_code + early > 1 << width and width < 12:
+            width += 1
+
+    def reset() -> None:
+        nonlocal width, next_code, table
+        width, next_code, table = 9, 258, {bytes([i]): i for i in range(256)}
+
+    reset()
+    put(256)
+    w = b""
+    for byte in data:
+        wc = w + bytes([byte])
+        if wc in table:
+            w = wc
+            continue
+        put(table[w])
+        table[wc] = next_code
+        grow()
+        if next_code >= 4000:
+            put(256)
+            reset()
+        w = bytes([byte])
+    if w:
+        put(table[w])
+        grow()
+    put(257)
+    if bits:
+        out.append((buf << (8 - bits)) & 0xFF)
+    return bytes(out)
+
+
+def rle_encode(data: bytes) -> bytes:
+    """/RunLengthDecode's format: runs of one byte and literal stretches, then 128 (the end)."""
+    out, i, n = bytearray(), 0, len(data)
+    while i < n:
+        run = 1
+        while i + run < n and run < 128 and data[i + run] == data[i]:
+            run += 1
+        if run > 1:
+            out += bytes([257 - run, data[i]])
+            i += run
+            continue
+        j = i + 1
+        while j < n and j - i < 128 and (j + 1 >= n or data[j + 1] != data[j]):
+            j += 1
+        out += bytes([j - i - 1]) + data[i:j]
+        i = j
+    return bytes(out) + b"\x80"
+
+
+PDF_ENCODERS = {
+    "FlateDecode": zlib.compress, "ASCIIHexDecode": lambda d: d.hex().upper().encode() + b">",
+    "ASCII85Decode": lambda d: base64.a85encode(d) + b"~>", "LZWDecode": lzw_encode,
+    "RunLengthDecode": rle_encode}
+PDF_ABBREVIATIONS = {"Fl": "FlateDecode", "AHx": "ASCIIHexDecode", "A85": "ASCII85Decode", "LZW": "LZWDecode",
+                     "RL": "RunLengthDecode"}
+
+
+def pdf_encode(data: bytes, filters=()) -> bytes:
+    """data as a stream with these /Filter entries holds it (the first one is undone first)."""
+    for f in reversed(filters):
+        data = PDF_ENCODERS[PDF_ABBREVIATIONS.get(f, f)](data)
+    return data
+
+
+def pdf_stream(data: bytes, info: bytes = b"", filters=(), length=None) -> bytes:
+    """A stream object's body: its dictionary (with /Filter and /Length) and its data."""
+    raw = pdf_encode(data, filters)
+    f = b"/Filter [" + b" ".join(b"/" + x.encode() for x in filters) + b"] " if filters else b""
+    n = str(len(raw)).encode() if length is None else length
+    return b"<< " + info + b" " + f + b"/Length " + n + b" >>\nstream\n" + raw + b"\nendstream"
+
+
+def build_pdf(objects, root: int = 1, trailer: bytes = b"", tail: bytes = b"",
+              header: bytes = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n") -> bytes:
+    """A PDF file: {number: object body} (or a list numbered from 1), its cross-reference table and
+    trailer, then tail (bytes after %%EOF)."""
+    if not isinstance(objects, dict):
+        objects = dict(enumerate(objects, 1))
+    out = bytearray(header)
+    offsets = {}
+    for num, body in objects.items():
+        offsets[num] = len(out)
+        out += b"%d 0 obj\n" % num + body + b"\nendobj\n"
+    size = max(objects, default=0) + 1
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for n in range(1, size):
+        out += b"%010d 00000 n \n" % offsets[n] if n in offsets else b"0000000000 65535 f \n"
+    out += b"trailer\n<< /Size %d /Root %d 0 R " % (size, root) + trailer + b" >>\n"
+    out += b"startxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out) + tail
+
+
+def pdf_document(catalog: bytes = b"", objects=(), page: bytes = b"", text: bytes = b"Hello", **kw) -> bytes:
+    """A one-page document. catalog and page: more entries for those dictionaries; objects: more
+    objects, {number: body} or a list numbered from 5 (1-4 are the catalog, page tree, page, text)."""
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R " + catalog + b" >>",
+            2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << "
+               b"/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> " + page + b" >>",
+            4: pdf_stream(b"BT /F1 24 Tf 72 700 Td (" + text + b") Tj ET", filters=("FlateDecode",))}
+    objs.update(objects if isinstance(objects, dict) else enumerate(objects, 5))
+    return build_pdf(objs, **kw)
+
+
+def object_stream(objects: dict, filters=("FlateDecode",), info: bytes = b"") -> bytes:
+    """An object stream (/Type /ObjStm) holding {number: object body}."""
+    header, at = [], 0
+    for num, body in objects.items():
+        header.append(b"%d %d" % (num, at))
+        at += len(body) + 1
+    head = b" ".join(header) + b"\n"
+    data = head + b"\n".join(objects.values())
+    return pdf_stream(data, b"/Type /ObjStm /N %d /First %d " % (len(objects), len(head)) + info, filters)
+
+
+def pdf_attachment(num: int, name: bytes, data: bytes, filters=("FlateDecode",), spec: bytes = b"") -> dict:
+    """An attached file as objects num (its file specification, with more entries from spec) and
+    num + 1 (the /EmbeddedFile stream)."""
+    return {num: b"<< /Type /Filespec /F (%s) /UF (%s) /EF << /F %d 0 R >> %s >>" % (name, name, num + 1, spec),
+            num + 1: pdf_stream(data, b"/Type /EmbeddedFile", filters)}

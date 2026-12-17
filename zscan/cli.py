@@ -147,7 +147,7 @@ def main(argv=None) -> int:
     ap.add_argument("--update-ml", action="store_true",
                     help="download the EMBER2024 ELF, PDF and APK models (about 11 MB, Hugging Face) "
                          "into the cache, then exit unless paths are given")
-    ap.add_argument("--no-unpack", action="store_true", help="don't look inside archives, installers or saved email")
+    ap.add_argument("--no-unpack", action="store_true", help="don't look inside archives, installers, saved email or PDFs")
     ap.add_argument("--no-signatures", action="store_true",
                     help="don't check Windows signatures: signed programs then count like unsigned ones")
     ap.add_argument("--hashlist", action="append", type=Path, default=[],
