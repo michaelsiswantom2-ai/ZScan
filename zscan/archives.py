@@ -18,7 +18,8 @@ import zipfile
 from dataclasses import dataclass
 from typing import Iterator
 
-ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm"}
+ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm",
+                 "xar", "cpio", "pbzx"}
 # Recognised, but zscan cannot open them; reported as "not fully scanned". (None at the moment.)
 UNSUPPORTED_ARCHIVES: dict[str, str] = {"udf": "UDF disk image"}
 LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image", "cab": "Windows cabinet", "chm": "Compiled HTML Help"}
@@ -83,6 +84,12 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type == "chm":
             from . import chm
             yield from chm.members(data, budget)
+        elif file_type == "xar":
+            from . import macpkg
+            yield from macpkg.members(data, budget)
+        elif file_type in ("cpio", "pbzx"):
+            from . import macpkg
+            yield from macpkg.cpio_members(data, "", budget)
         elif file_type == "msi":
             from . import msi
             yield from msi.members(data, budget)

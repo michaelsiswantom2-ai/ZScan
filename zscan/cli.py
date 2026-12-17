@@ -178,8 +178,8 @@ def main(argv=None) -> int:
                          "drive much faster; see the README for what it can miss")
     ap.add_argument("--autoruns", action="store_true",
                     help="also list what starts by itself (Run keys, Startup folder, scheduled tasks; cron, "
-                         "systemd, autostart, shell profiles), flag risky command lines and scan the files "
-                         "they start. Read-only: nothing is changed or disabled")
+                         "systemd, autostart, shell profiles; Mac launch agents and daemons), flag risky command "
+                         "lines and scan the files they start. Read-only: nothing is changed or disabled")
     ap.add_argument("--processes", action="store_true",
                     help="also scan the programs running now and the libraries (DLLs) they have loaded, and flag "
                          "disguises: Windows system program names in the wrong folder or misspelt, programs "

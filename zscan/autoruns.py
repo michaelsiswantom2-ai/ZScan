@@ -2,10 +2,10 @@
 
 Malware that wants to survive a restart has to register somewhere: a Run key, the Startup
 folder, a scheduled task or a service on Windows; cron, a systemd unit, an autostart entry or a
-shell profile on Linux. This lists those entries (read-only: nothing is changed or disabled),
-scans the programs and scripts they start like any other file, and flags command lines with the
-usual first-stage shapes (PowerShell with hidden or encoded commands, script hosts, downloads,
-programs in Temp or AppData).
+shell profile on Linux; a launch agent or daemon on a Mac. This lists those entries (read-only:
+nothing is changed or disabled), scans the programs and scripts they start like any other file,
+and flags command lines with the usual first-stage shapes (PowerShell with hidden or encoded
+commands, script hosts, downloads, programs in Temp or AppData).
 """
 from __future__ import annotations
 
@@ -225,11 +225,16 @@ ALL_SITES = ("<all_urls>", "*://*/*", "http://*/*", "https://*/*")
 
 
 def browser_profiles(home: str, local_appdata: str = "") -> list:
-    """(browser name, profile folder) for Chrome-family browsers on Linux and Windows."""
+    """(browser name, profile folder) for Chrome-family browsers on Linux, Mac and Windows."""
+    mac = os.path.join(home, "Library", "Application Support")
     roots = [("Chrome", os.path.join(home, ".config", "google-chrome")),
              ("Chromium", os.path.join(home, ".config", "chromium")),
              ("Edge", os.path.join(home, ".config", "microsoft-edge")),
-             ("Brave", os.path.join(home, ".config", "BraveSoftware", "Brave-Browser"))]
+             ("Brave", os.path.join(home, ".config", "BraveSoftware", "Brave-Browser")),
+             ("Chrome", os.path.join(mac, "Google", "Chrome")),
+             ("Chromium", os.path.join(mac, "Chromium")),
+             ("Edge", os.path.join(mac, "Microsoft Edge")),
+             ("Brave", os.path.join(mac, "BraveSoftware", "Brave-Browser"))]
     if local_appdata:
         roots += [("Chrome", os.path.join(local_appdata, "Google", "Chrome", "User Data")),
                   ("Edge", os.path.join(local_appdata, "Microsoft", "Edge", "User Data")),
@@ -457,10 +462,77 @@ def _ssh_forced_commands(path: str) -> list:
     return out
 
 
+# ---------------------------------------------------------------- Mac
+
+def _mac(home: str, root: str = "/") -> list:
+    """Launch agents and daemons, cron, login hooks, shell start-up files, browser extensions and
+    SSH key commands. Apple's own launch items in /System are left out (the system volume is
+    sealed), and so are login items, which macOS keeps in a database of its own."""
+    import plistlib
+
+    from . import launchd
+    out = []
+
+    def r(p):
+        return os.path.join(root, p.lstrip("/"))
+    places = [(os.path.join(home, "Library/LaunchAgents"), "launch agent"), (r("/Library/LaunchAgents"), "launch agent"),
+              (r("/Library/LaunchDaemons"), "launch daemon")]
+    for folder, kind in places:
+        for p in sorted(glob.glob(os.path.join(folder, "*.plist"))):
+            try:
+                with open(p, "rb") as fh:
+                    job = launchd.job(fh.read(launchd.MAX_SIZE + 1))
+            except OSError:
+                continue
+            if job is None:
+                continue
+            program, args = launchd.program_and_args(job)
+            command = " ".join(shlex.quote(a) for a in args) if args else program
+            target = launchd.main_file(job)
+            out.append(Entry(f"{kind}: {p}", command, program=r(target) if target.startswith("/") else "",
+                             source=p))
+    # /usr/lib/cron/tabs is a link to /var/at/tabs: read each crontab once.
+    tabs = {os.path.realpath(p): p for p in sorted(glob.glob(r("/var/at/tabs/*")) + glob.glob(r("/usr/lib/cron/tabs/*")))}
+    for p in sorted(tabs.values()):
+        if os.path.isfile(p):
+            out += _cron_lines(p, system=False)
+    if os.path.isfile(r("/etc/crontab")):
+        out += _cron_lines(r("/etc/crontab"), system=True)
+    # Login and logout hooks: a script run as root at every login, set with
+    # `defaults write com.apple.loginwindow LoginHook`. Long deprecated, still read.
+    for p in (os.path.join(home, "Library/Preferences/com.apple.loginwindow.plist"),
+              r("/Library/Preferences/com.apple.loginwindow.plist"),
+              r("/var/root/Library/Preferences/com.apple.loginwindow.plist")):
+        try:
+            with open(p, "rb") as fh:
+                prefs = plistlib.loads(fh.read(1 << 20))
+        except Exception:  # noqa: BLE001 - missing, unreadable or not a property list
+            continue
+        for key in ("LoginHook", "LogoutHook"):
+            hook = prefs.get(key) if isinstance(prefs, dict) else None
+            if isinstance(hook, str) and hook.strip():
+                out.append(Entry(f"{key}: {p}", hook.strip(),
+                                 program=r(hook.strip()) if hook.strip().startswith("/") else "", source=p))
+    for name in (".zshrc", ".zprofile", ".zlogin", ".zshenv", ".bash_profile", ".bashrc", ".profile"):
+        p = os.path.join(home, name)
+        if os.path.isfile(p):
+            out.append(Entry(f"shell start-up: {p}", p, source=p))
+    for p in (r("/etc/zshrc"), r("/etc/zprofile"), r("/etc/zshenv"), r("/etc/profile"), r("/etc/bashrc")):
+        if os.path.isfile(p):
+            out.append(Entry(f"system start-up: {p}", p, source=p))
+    out += _browser_extensions(browser_profiles(home))
+    out += _ssh_forced_commands(os.path.join(home, ".ssh/authorized_keys"))
+    if os.path.abspath(home) != os.path.abspath(r("/var/root")):
+        out += _ssh_forced_commands(r("/var/root/.ssh/authorized_keys"))
+    return out
+
+
 def collect(home: str | None = None, root: str = "/") -> list:
     """Every auto-start entry found; each with the program file it starts, where that exists."""
     if sys.platform == "win32":
         entries = _windows()
+    elif sys.platform == "darwin":
+        entries = _mac(home or os.path.expanduser("~"), root)
     else:
         entries = _linux(home or os.path.expanduser("~"), root)
     for e in entries:

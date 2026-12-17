@@ -11,7 +11,7 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers and Windows Installer packages (`.msi`), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
@@ -20,6 +20,7 @@ opened in memory, never extracted to disk.
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
 | Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
+| Mac installers and launch items | Mac installer packages (`.pkg`) are unpacked down to the files they install and the scripts they run as root; Installer JavaScript that runs programs as soon as the package is opened is MED, HIGH when it runs a shell, a download or a decoder, and install scripts that download and run code or run encoded commands are MED. Launch agents and daemons (the property lists that make macOS start a program by itself, XML or binary) are MED when they start a program from a temporary, shared or hidden folder, load a library into the program, or pose as part of macOS, and HIGH when they run a command that downloads or decodes code (see "Mac installer packages and launch items" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
 | Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
@@ -136,7 +137,7 @@ anything:
   differ from Windows' own; Image File Execution Options debuggers (MED: they start instead of the
   named program); PowerShell profiles; and the files in Excel's XLSTART and Word's STARTUP folders,
   which are scanned but not a warning by themselves.
-- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux and Windows): each is
+- Browser extensions (Chrome, Chromium, Edge, Brave; every profile, Linux, Mac and Windows): each is
   listed with its manifest. One from outside the browsers' web stores (no store `update_url`) that
   can read every site and use cookies, web requests, scripting, the debugger or a native helper is
   MED: that is how infostealers and ad injectors sideload themselves.
@@ -145,6 +146,11 @@ anything:
   root at each SSH login (`/etc/update-motd.d`), `RUN+=` commands in local udev rules (run as root
   when a device appears), `command="..."` options on SSH keys (run at each login with that key, for
   you and root) and `/etc/ld.so.preload`.
+- Mac: launch agents (yours and `/Library/LaunchAgents`) and launch daemons (`/Library/LaunchDaemons`,
+  started as root), with the checks under "Mac installer packages and launch items"; crontabs; login
+  and logout hooks; zsh and bash start-up files (yours and `/etc`); and `command="..."` options on
+  SSH keys. Apple's own launch items in `/System` are left out (the system volume is sealed and
+  checked by macOS), and so are login items, which macOS keeps in a database of its own.
 
 The program each entry starts (for a shell or script host, the script it runs) and the file that
 defines the entry are scanned like any other file. Entries whose command line has a first-stage
@@ -443,6 +449,43 @@ and not for Go programs, whose runtime imports them all). Python programs frozen
 are unpacked as on Windows and Linux. App Store programs whose code is encrypted are reported as
 not fully scanned.
 
+### Mac installer packages and launch items
+
+A Mac installer package (`.pkg`) is a xar archive: a compressed table of contents, then the
+files. A component package holds `PackageInfo`, a bill of materials, a `Payload` (the files it
+installs) and `Scripts` (`preinstall`, `postinstall` and their helpers, which the Installer runs as
+root); a product package adds a `Distribution` file and holds one folder per component. zscan
+reads the table of contents (refusing any with a DTD, so entity tricks can't blow it up), unpacks
+`Payload` and `Scripts` (cpio archives, compressed with gzip or with Apple's chunked xz, "pbzx") in
+memory, and scans every file inside as a member: `Tool.pkg!tool.pkg/Payload/Applications/Tool.app/Contents/MacOS/Tool`,
+`Tool.pkg!tool.pkg/Scripts/postinstall`. The usual archive limits and zip-bomb checks apply, and
+xar archives that aren't packages (`.xip`, for one) are unpacked the same way.
+
+With `-v` the package gets an INFO line saying who signed it (shown, not verified) and which
+scripts it runs as root. Warning signs of the package itself:
+
+- **Installer JavaScript that runs programs** (`system.run` in the Distribution file, MED; HIGH
+  when it runs a shell, `curl`, `osascript`, a decoder or `launchctl`). That code runs when the
+  Installer checks whether the package can be installed, before you agree to anything; ordinary
+  packages only use it to compare versions. Silver Sparrow worked this way.
+- **An install script that downloads and runs code as root** (`curl ... | sh`, or a download saved
+  and made executable, MED), or **runs commands it carries encoded** (base64 piped into a shell, MED).
+
+Launch agents and daemons are how most Mac malware stays on a computer: a property list in
+`~/Library/LaunchAgents`, `/Library/LaunchAgents` or `/Library/LaunchDaemons` makes macOS start a
+program at every login or start-up. zscan reads them (XML or binary) wherever they turn up: on
+disk, in a package's payload or in an archive, and with `--autoruns`. Warning signs:
+
+- the program (or the script a shell runs) is in a temporary or shared folder (`/tmp`,
+  `/var/folders`, `/Users/Shared`), in a hidden folder, or is hidden itself (MED). The hidden
+  folders developer tools install into (`~/.nvm`, `~/.cargo`, `~/.local` and the like) are left
+  alone;
+- the job is a command written into the list (`sh -c "..."`, LOW), HIGH when it downloads or
+  decodes code (`curl`, `base64 -d`, Python's `b64decode`, `/dev/tcp`);
+- it sets `DYLD_INSERT_LIBRARIES`, loading a library into the program it starts (MED);
+- it is named like Apple's own (`com.apple.*`) but starts a program from outside the folders macOS
+  keeps its programs in (MED).
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -686,8 +729,8 @@ pip install -e '.[test,ml]' && pytest   # without the ml extra, the ML tests are
 ```
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
-string, hand-made non-runnable PE, ELF and Mach-O files, scripts with ransomware-style commands, nested and
-booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, scripts
+with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -710,6 +753,7 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | ELF reader against `readelf` | Sections, segment flags and imports agree on 1,500 real binaries |
 | Mach-O reader against LLVM's `llvm-nm` and `llvm-otool` | Imports and libraries agree on all 162 parts of 142 real Mac binaries (Node.js, CMake, uv, ruff, Go programs, and the compiled parts of NumPy, OpenCV, Pillow, gRPC, ONNX Runtime and other Python packages); the 110,171 signed pages all match their signatures |
 | Those packages scanned whole (6,867 files) | 0 flagged. One LOW: a library in a Python package that still searches its build folder `/tmp/zmq/lib` |
+| Installer package reader against `bsdtar` | Packages, xar archives (no compression, gzip, bzip2, xz) and cpio archives (odc and newc) made by bsdtar give the same files, and bsdtar reads and verifies the test packages zscan's tests build |
 
 With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
 corrupt archives in Go and compression-library test data, archives over the member limit, members
@@ -720,10 +764,11 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
 - Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
   be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
-  that pack their files, are not unpacked, and neither are Mac disk images (`.dmg`) and installer
-  packages (`.pkg`). Files over 64 MiB are skipped.
+  that pack their files, are not unpacked, and neither are Mac disk images (`.dmg`). Files over 64 MiB
+  are skipped, which leaves out most large app installers.
 - Mac signatures: the code is checked against its signature, but not who signed it (no certificate
-  chain, revocation or notarisation check).
+  chain, revocation or notarisation check). Installer packages show who signed them, unchecked too.
+- Mac login items (Background Task Management) are not listed by `--autoruns`.
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and

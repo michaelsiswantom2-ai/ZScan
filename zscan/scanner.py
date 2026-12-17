@@ -11,8 +11,8 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, lnk, macho, motw, msc, msi, obfuscation, packages, phishing, pyinstaller,
-               regfile, scriptlet, shellfiles, signature, smuggling, wmi)
+from . import (analysis, apk, chm, documents, launchd, lnk, macho, macpkg, motw, msc, msi, obfuscation, packages,
+               phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import ARCHIVE_TYPES, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, iter_members, name_tricks
@@ -357,6 +357,8 @@ class Scanner:
             f += packages.findings(rep.path, data)
         if rep.file_type in ("text", "script", "data") and rep.size <= regfile.MAX_SIZE:
             f += regfile.findings(data)
+        if rep.file_type in ("text", "data") and rep.size <= launchd.MAX_SIZE:
+            f += launchd.findings(data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
         if rep.file_type == "pe":
@@ -388,6 +390,8 @@ class Scanner:
                     rep.findings += onenote_findings(rep)
                 elif rep.file_type == "chm":
                     rep.findings += chm.chm_findings(data)
+                elif rep.file_type == "xar":
+                    rep.findings += macpkg.package_findings(data)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
