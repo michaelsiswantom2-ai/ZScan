@@ -14,6 +14,7 @@ from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
 from . import autoruns as autoruns_mod
+from . import cryptokeys
 from . import quarantine as quarantine_mod
 from . import seen as seen_files
 from .watch import Watcher
@@ -177,6 +178,11 @@ def main(argv=None) -> int:
                     help="also list what starts by itself (Run keys, Startup folder, scheduled tasks; cron, "
                          "systemd, autostart, shell profiles), flag risky command lines and scan the files "
                          "they start. Read-only: nothing is changed or disabled")
+    ap.add_argument("--keys", action="store_true",
+                    help="audit crypto keys and certificates instead of scanning for malware: flag short or "
+                         "broken RSA keys (ROCA, close primes, shared primes), DSA and small curves, and note "
+                         "which keys are not quantum-safe. Without paths it looks in ~/.ssh and the system's "
+                         "SSH and TLS folders. Read-only; exits 1 if a weak key is found, 2 if a broken one")
     ap.add_argument("--watch", action="store_true",
                     help="keep watching the given folders and scan each file that arrives or changes, "
                          "once it has stopped changing (until Ctrl-C); for folders like Downloads")
@@ -211,6 +217,10 @@ def main(argv=None) -> int:
         ap.error("--restore-to only makes sense together with --restore")
     if a.quarantine_list or a.restore or a.quarantine_delete:
         return _quarantine_command(a)
+    if a.keys:
+        if a.autoruns or a.watch or a.quarantine:
+            ap.error("--keys runs on its own, without --autoruns, --watch or --quarantine")
+        return _keys_command(a)
     code = 0
     if a.update:
         code = run_update(a.rule_pack)
@@ -568,6 +578,41 @@ def _quarantine_files(items: list) -> list:
         if os.path.isfile(path):
             out.append(quarantine_mod.quarantine(path, sha256, findings))
     return out
+
+
+def _keys_command(a) -> int:
+    paths = [str(p) for p in a.paths] or cryptokeys.default_paths()
+    keys, read = cryptokeys.audit(paths, every_file=bool(a.paths))
+    out = open(a.output, "w", encoding="utf-8") if a.output else sys.stdout
+    try:
+        if a.json:
+            json.dump({"paths": paths, "files_read": read,
+                       "keys": [dict(where=k.where, kind=k.kind, algorithm=k.alg, bits=k.bits, curve=k.curve,
+                                     findings=[asdict(f) for f in k.problems]) for k in keys]}, out, indent=2)
+            print(file=out)
+        else:
+            weak = sorted((k for k in keys if k.worst() >= 3), key=lambda k: (-k.worst(), k.where))
+            shown = sorted(keys, key=lambda k: (-k.worst(), k.where)) if a.verbose else weak
+            print(f"Crypto keys in {', '.join(paths) or '(no default key folders found)'}: {len(keys)} keys and "
+                  f"certificates in {read} files; {sum(k.worst() >= 4 for k in keys)} broken or far too short, "
+                  f"{sum(k.worst() == 3 for k in keys)} weak", file=out)
+            for k in shown:
+                print(f"    {k.where}\n        {k.kind}, {k.label}", file=out)
+                for f in k.problems:
+                    if f.severity > 1 or a.verbose:
+                        print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}" + (f" ({f.detail})" if f.detail
+                              and f.severity > 1 else ""), file=out)
+            pq = sum(any(f.severity == 1 for f in k.problems) for k in keys)
+            if pq:
+                print(f"\nNot quantum-safe: {pq} of {len(keys)} keys (RSA, DSA, elliptic curve). A large quantum "
+                      "computer could break them; nothing needs to change today, but plan for ML-KEM / ML-DSA. "
+                      "See the README.", file=out)
+    finally:
+        if out is not sys.stdout:
+            out.close()
+            print(f"key report written to {a.output}", file=sys.stderr)
+    worst = max((k.worst() for k in keys), default=0)
+    return 2 if worst >= 4 else 1 if worst == 3 else 0
 
 
 def _quarantine_command(a) -> int:
