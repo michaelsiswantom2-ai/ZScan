@@ -23,6 +23,7 @@ opened in memory, never extracted to disk.
 | Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
+| Running programs (opt-in, `--processes`) | Scans the programs running now and the libraries (DLLs) they have loaded, and flags disguised processes: Windows system program names in the wrong folder or misspelt, programs running from Temp, Downloads or the top of AppData; on Linux programs running from memory only, from deleted files or /tmp, and fake kernel threads (see "Running programs" below). |
 | Suspicious strings | Encoded PowerShell and download cradles, shadow-copy deletion, Run-key persistence, reverse shells, pipe-to-shell (stronger when aimed at a raw IP), crypto-miner pool URLs, ransom-note text, raw-IP URLs, .onion addresses, big base64 blobs. Everyday mentions (docs, install instructions) are only weak hints, and string hits count one level lower inside compiled binaries and binary data files (databases, caches). Compressed or encrypted content is skipped, because short patterns match random bytes by chance. |
 
 Each finding has a severity (INFO, LOW, MED, HIGH, CRIT). Findings add up to a 0 to 100 score:
@@ -151,6 +152,47 @@ a non-empty `/etc/ld.so.preload` (a classic rootkit trick) is MED. A risky entry
 at least 1. JSON has an `autoruns` list. A
 service or driver started from a folder any user can write to (Temp, AppData, Users\Public,
 Downloads, loose files in ProgramData) is HIGH: those run as SYSTEM or in the kernel.
+
+### Running programs (`--processes`)
+
+```bash
+zscan --processes -q         # scan the programs running now and the libraries they have loaded
+zscan --processes -v         # list every process, not only those with warning signs
+```
+
+A file scan finds malware where it is stored; this looks at what is running. zscan lists the
+running processes (read-only: nothing is stopped, paused or changed), scans each program file and
+each library (DLL, `.so`) they have loaded like any other file, and checks the processes themselves
+for disguises:
+
+- Windows: a system program's name (svchost.exe, lsass.exe, csrss.exe, rundll32.exe, explorer.exe
+  and 17 other Windows programs) running from anywhere but its own folder in Windows, or as another
+  file type, is HIGH, and so is one spelt with Cyrillic or Greek look-alike letters. A name one
+  letter away from one of them (scvhost.exe, svchosts.exe, lsas.exe, rundI32.exe) is MED. A program
+  running straight from the top of AppData or ProgramData, from the Recycle Bin or from a folder
+  inside Windows that any user can write to (Tasks, Tracing, `spool\drivers\color`) is MED; one from
+  Temp, Downloads or `C:\Users\Public` is LOW, since installers and updaters do run from there. A
+  valid signature makes a folder warning one level weaker, never a name disguise. A DLL loaded from
+  one of those folders is LOW.
+- Linux: a program running from memory only (memfd, a favourite of fileless malware) is MED, and
+  so is one from /dev/shm or from a hidden file in /tmp. A program whose file was deleted after it
+  started is LOW (MED in /tmp); one whose file was replaced since, as software updates do, is only
+  noted. A user program dressed up as a kernel thread (`[kworker/0:1]`, a crypto-miner trick) is
+  HIGH. Deleted and memory-only programs are still scanned, through `/proc/PID/exe`, and programs
+  in containers through `/proc/PID/root`.
+
+On Windows the program path comes from Windows' process list, and the DLLs from each process's
+module list (PSAPI), never from its memory. The processes that hold sign-in secrets (lsass.exe and
+the other core Windows processes) and security products are never opened, since opening them is
+what credential-stealing tools do. Without administrator rights, the DLLs of other users' and
+system processes can't be listed, but their program files are still scanned. On Linux, without
+root only your own processes can be read; the summary counts the rest. Full command lines are never
+kept or shown, since they can hold passwords; only a borrowed kernel-thread name is.
+
+The text report ends with "Running now": the processes with warning signs, and which program or
+library was flagged. JSON has a `processes` list, and the HTML report a "Running programs with
+warning signs" section. A MED or stronger warning sign makes the exit code at least 1. Works on
+Windows and Linux; not on macOS yet.
 
 ### Weak and quantum-vulnerable keys (`--keys`)
 

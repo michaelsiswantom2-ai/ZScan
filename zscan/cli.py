@@ -14,10 +14,12 @@ from . import __version__, intel, reports as report_formats
 from .config import cache_dir
 from .ml.model import DEFAULT_THRESHOLD, MODEL_LABELS, MlScorer, MlUnavailable, update_models
 from . import autoruns as autoruns_mod
+from . import processes as processes_mod
 from . import cryptokeys
 from . import quarantine as quarantine_mod
 from . import seen as seen_files
 from .watch import Watcher
+from .signature import VALID as SIGNED_OK
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
 from .yara_engine import FORGE_PACKS, YaraEngine, update_community
 
@@ -178,6 +180,11 @@ def main(argv=None) -> int:
                     help="also list what starts by itself (Run keys, Startup folder, scheduled tasks; cron, "
                          "systemd, autostart, shell profiles), flag risky command lines and scan the files "
                          "they start. Read-only: nothing is changed or disabled")
+    ap.add_argument("--processes", action="store_true",
+                    help="also scan the programs running now and the libraries (DLLs) they have loaded, and flag "
+                         "disguises: Windows system program names in the wrong folder or misspelt, programs "
+                         "running from Temp, Downloads or the top of AppData; on Linux programs running from "
+                         "memory, deleted files or /tmp, and fake kernel threads. Read-only: nothing is stopped")
     ap.add_argument("--keys", action="store_true",
                     help="audit crypto keys and certificates instead of scanning for malware: flag short or "
                          "broken RSA keys (ROCA, close primes, shared primes), DSA and small curves, and note "
@@ -218,16 +225,17 @@ def main(argv=None) -> int:
     if a.quarantine_list or a.restore or a.quarantine_delete:
         return _quarantine_command(a)
     if a.keys:
-        if a.autoruns or a.watch or a.quarantine:
-            ap.error("--keys runs on its own, without --autoruns, --watch or --quarantine")
+        if a.autoruns or a.processes or a.watch or a.quarantine:
+            ap.error("--keys runs on its own, without --autoruns, --processes, --watch or --quarantine")
         return _keys_command(a)
     code = 0
     if a.update:
         code = run_update(a.rule_pack)
     if a.update_ml:
         code = max(code, run_update_ml())
-    if (a.update or a.update_ml) and not a.paths and not a.autoruns:
+    if (a.update or a.update_ml) and not a.paths and not a.autoruns and not a.processes:
         return code
+    a.given = list(a.paths)     # what was asked for by name, for the report's heading
     a.autorun_entries = []
     if a.autoruns:
         if a.watch:
@@ -236,7 +244,21 @@ def main(argv=None) -> int:
         a.paths += autoruns_mod.files_to_scan(a.autorun_entries)
         if not a.paths:
             print("note: no auto-start entries with files to scan were found", file=sys.stderr)
-    if not a.paths and not a.autoruns:
+    a.procs, a.process_files = [], {}
+    if a.processes:
+        if a.watch:
+            ap.error("--processes and --watch don't go together")
+        try:
+            a.procs = processes_mod.collect()
+        except (processes_mod.NotSupported, OSError) as e:
+            print(f"error: --processes: {e}", file=sys.stderr)
+            return 3
+        queued = {os.path.normcase(os.path.abspath(p)) for p in a.paths}
+        for f in processes_mod.files_to_scan(a.procs):
+            a.process_files[os.path.normcase(str(f))] = None    # filled in with what the scan finds
+            if os.path.normcase(os.path.abspath(f)) not in queued:
+                a.paths.append(f)
+    if not a.paths and not a.autoruns and not a.processes:
         ap.error("give at least one file or directory to scan (or --update / --update-ml)")
     if (a.interval != 5.0 or a.scan_existing) and not a.watch:
         ap.error("--interval and --scan-existing only make sense together with --watch")
@@ -299,6 +321,8 @@ def main(argv=None) -> int:
     paths, missing = [], 0
     for target in a.paths:
         if not target.exists():
+            if os.path.normcase(str(target)) in a.process_files:
+                continue        # the program ended since the process list was read
             print(f"error: {target} does not exist", file=sys.stderr)
             missing += 1
         else:
@@ -345,12 +369,13 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
 
     seen = getattr(scanner, "seen", None)
     keys: dict = {}             # path -> metadata before its scan, for --skip-unchanged
+    proc_files = getattr(a, "process_files", None) or {}    # running programs' files -> (verdict, signature)
 
     def all_files():
         for target in paths:
             for p in scanner.iter_paths(target, on_error=note_unreadable):
                 if report_path is None or os.path.normcase(os.path.abspath(p)) != report_path:
-                    if seen is not None:
+                    if seen is not None and not str(p).startswith("/proc/"):
                         unchanged, key = seen.check(p)
                         if unchanged:
                             continue
@@ -363,6 +388,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
             if seen is not None:
                 seen.record(rep.path, keys.pop(rep.path, None), rep)
             counts[rep.verdict] += 1
+            if proc_files and os.path.normcase(rep.path) in proc_files:
+                proc_files[os.path.normcase(rep.path)] = (rep.verdict, (rep.signature or {}).get("status", ""))
             if a.quarantine and rep.verdict == "malicious" and not rep.skipped and rep.hashes.get("sha256"):
                 to_quarantine.append((rep.path, rep.hashes["sha256"],
                                       [f for n in rep.iter_tree() for f in n.findings
@@ -407,6 +434,10 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         return 130
 
     moved = _quarantine_files(to_quarantine) if a.quarantine else []
+    procs = _process_results(a)
+    given = [str(p) for p in getattr(a, "given", paths)]
+    scanned = ", ".join(given + (["auto-start entries"] if getattr(a, "autoruns", False) else [])
+                        + (["running programs"] if getattr(a, "processes", False) else []))
 
     unchanged = seen.hits if seen is not None else 0
     if seen is not None:
@@ -424,6 +455,11 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                        community_rules_age_days=getattr(a, "rules_age", None))
         extra = {"autoruns": [dict(where=e.where, command=e.command, program=e.program,
                                    findings=[asdict(f) for f in e.findings()]) for e in a.autorun_entries],
+                 "processes": [dict(pid=p.pid, name=p.name, exe=p.exe, deleted=p.deleted, memfd=p.memfd,
+                                    libraries=len(p.modules), error=p.error, libraries_error=p.modules_error,
+                                    findings=[asdict(f) for f in fs],
+                                    flagged_files=[dict(kind=k, path=f, verdict=v) for k, f, v in flagged])
+                               for p, fs, flagged in procs],
                  "unreadable_folders": unreadable, "crashed_files": crashed, "own_files": own,
                  "cloud_only_folders": dict(cloud.most_common()), "system_folders": scanner.system_folders,
                  "excluded": scanner.excluded,
@@ -431,8 +467,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         if a.format == "sarif":
             report_formats.write_sarif(reports, summary, out)
         elif a.format == "html":
-            report_formats.write_html(reports, summary, extra, ", ".join(str(p) for p in paths),
-                                      _minutes(time.monotonic() - started), out)
+            report_formats.write_html(reports, summary, extra, scanned, _minutes(time.monotonic() - started), out)
         else:
             json.dump(dict({"summary": summary, "files": [to_dict(r) for r in reports]}, **extra), out, indent=2)
             print(file=out)
@@ -475,6 +510,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 print(f"    {e.where}\n        {e.command[:300]}", file=out)
                 for f in fs:
                     print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}", file=out)
+        if getattr(a, "processes", False):
+            _print_processes(a, procs, out)
         if moved:
             done = [r for r in moved if r.moved]
             print(f"\nQuarantine: {len(done)} of {len(moved)} malicious file(s) moved to {quarantine_mod.folder()}"
@@ -516,7 +553,8 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
         return 4
     if counts["malicious"]:
         return 2
-    if counts["suspicious"] or any(e.findings() for e in getattr(a, "autorun_entries", [])):
+    if counts["suspicious"] or any(e.findings() for e in getattr(a, "autorun_entries", [])) \
+            or any(f.severity >= 3 for _, fs, _ in procs for f in fs):
         return 1
     return 3 if counts["error"] or unreadable else 0
 
@@ -572,10 +610,53 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
     return 2 if found["malicious"] else 1 if found["suspicious"] else 0
 
 
+def _process_results(a) -> list:
+    """(process, its warning signs, its flagged files) for each running process, once scanned."""
+    files = getattr(a, "process_files", None) or {}
+    out = []
+    for p in getattr(a, "procs", []):
+        exe = p.exe_file()
+        result = files.get(os.path.normcase(exe)) if exe else None
+        flagged = []
+        for kind, f in [("program", exe)] + [("library", m) for m in p.module_files()]:
+            r = files.get(os.path.normcase(f)) if f else None
+            if r and r[0] in ("malicious", "suspicious"):
+                flagged.append((kind, f, r[0]))
+        out.append((p, p.findings(signed=bool(result) and result[1] == SIGNED_OK), flagged))
+    return out
+
+
+def _print_processes(a, results: list, out) -> None:
+    exes = {os.path.normcase(p.exe_file()) for p, _, _ in results if p.exe_file()} & set(a.process_files)
+    unread = sum(1 for p, _, _ in results if p.error)
+    warn = [(p, fs, fl) for p, fs, fl in results if fl or any(f.severity >= 2 for f in fs)]
+    if os.name == "nt":
+        who = "protected or other users' processes; run as administrator to include them"
+    elif os.geteuid() == 0:
+        who = "the system did not allow it"
+    else:
+        who = "other users' processes; run as root to include them"
+    print(f"\nRunning now: {len(results)} processes; {len(exes)} program files and "
+          f"{len(a.process_files) - len(exes)} libraries scanned above"
+          + (f"; {unread} could not be read ({who})" if unread else "")
+          + (f"; {len(warn)} with warning signs:" if warn else "; none with warning signs"), file=out)
+    for p, fs, fl in (results if a.verbose else warn):
+        print(f"    {p.pid:>7}  {p.exe or p.name}" + (f"  ({p.error})" if p.error else ""), file=out)
+        for f in fs:
+            if f.severity > 1 or a.verbose:
+                detail = f"  ({f.detail})" if f.detail and f.detail != p.exe else ""
+                print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}{detail}", file=out)
+        for kind, f, verdict in fl:
+            print(f"        {kind} found {verdict.upper()}: {f}", file=out)
+
+
 def _quarantine_files(items: list) -> list:
     out = []
     for path, sha256, findings in items:
-        if os.path.isfile(path):
+        if path.startswith("/proc/"):
+            out.append(quarantine_mod.Result(path, False, "a running program whose file is gone or out of reach: "
+                                             "nothing to move (stop the program yourself if you are sure)"))
+        elif os.path.isfile(path):
             out.append(quarantine_mod.quarantine(path, sha256, findings))
     return out
 
