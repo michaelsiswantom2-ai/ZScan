@@ -22,6 +22,7 @@ import zipfile
 from dataclasses import dataclass, field
 
 from .analysis import Finding
+from .officecrypt import filepass
 
 try:
     import olefile
@@ -295,8 +296,11 @@ def _xlm_verdict(macro_sheets: list, auto_open: bool, calls: set) -> list:
     return out
 
 
-def biff_xlm_findings(workbook: bytes) -> list:
-    """XLM macro sheets in a BIFF8 Workbook stream (.xls)."""
+def biff_xlm_findings(workbook: bytes, decrypted: bool = False) -> list:
+    """XLM macro sheets in a BIFF8 Workbook stream (.xls). In an encrypted workbook the sheet list
+    and names are encrypted too, so they are read only once decrypted (see officecrypt.py)."""
+    if not decrypted and filepass(workbook) is not None:
+        return []
     sheets, auto_open, pos = [], False, 0
     while pos + 4 <= len(workbook):
         rtype, size = struct.unpack_from("<HH", workbook, pos)

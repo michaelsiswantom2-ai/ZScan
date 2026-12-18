@@ -676,10 +676,10 @@ def biff_record(rtype: int, body: bytes) -> bytes:
     return struct.pack("<HH", rtype, len(body)) + body
 
 
-def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
-    """An .xls (OLE + BIFF8 Workbook stream) with BoundSheet8 records for [(name, state, kind)]
-    (state 0 visible, 1 hidden, 2 very hidden; kind 0 worksheet, 1 macro sheet), an optional
-    built-in Auto_Open name, and `formulas` as an opaque record (string constants in formulas)."""
+def xls_workbook(sheets, auto_open=False, formulas=b"") -> bytes:
+    """A BIFF8 Workbook stream with BoundSheet8 records for [(name, state, kind)] (state 0 visible,
+    1 hidden, 2 very hidden; kind 0 worksheet, 1 macro sheet), an optional built-in Auto_Open name,
+    and `formulas` as an opaque record (string constants in formulas)."""
     wb = biff_record(0x0809, struct.pack("<HHHHII", 0x600, 5, 0, 0, 0, 0))     # BOF, workbook globals
     for name, state, kind in sheets:
         wb += biff_record(0x0085, struct.pack("<IBBBB", 0, state, kind, len(name), 0) + name.encode("latin-1"))
@@ -687,7 +687,16 @@ def build_xls(sheets, auto_open=False, formulas=b"") -> bytes:
         wb += biff_record(0x0018, struct.pack("<HBBHHHBBBB", 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0) + b"\x00\x01")
     if formulas:
         wb += biff_record(0x0006, formulas)                                     # Formula record
-    wb += biff_record(0x000A, b"")                                              # EOF
+    return wb + biff_record(0x000A, b"")                                        # EOF
+
+
+def build_xls(sheets, auto_open=False, formulas=b"", password: str | None = None, method: str = "rc4",
+              key_bits: int = 128) -> bytes:
+    """An .xls (OLE + the Workbook stream of xls_workbook), encrypted with password if one is given
+    (see encrypt_workbook)."""
+    wb = xls_workbook(sheets, auto_open, formulas)
+    if password is not None:
+        wb = encrypt_workbook(wb, password, method, key_bits)
     return build_cfb({"Workbook": wb.ljust(4096, b"\0")})
 
 
@@ -1952,3 +1961,168 @@ def build_pfb() -> bytes:
     binary = bytes(range(256)) * 2
     return (b"\x80\x01" + struct.pack("<I", len(text)) + text + b"\x80\x02" + struct.pack("<I", len(binary))
             + binary + b"\x80\x03")
+
+
+# ---------------------------------------------------------------- encrypted Office documents
+#
+# Encrypted as Office does it (MS-OFFCRYPTO, MS-XLS 2.2.10). Checked against msoffcrypto-tool and
+# LibreOffice, which open what these write; tests/office_samples.py holds files those tools wrote.
+
+OFFICE_SPINS = 1000     # hash rounds of the test documents' password keys (Office uses 100,000)
+XLS_PLAIN_RECORDS = {0x0809, 0x002F, 0x0194, 0x0195, 0x00E1, 0x0196, 0x0138}   # never encrypted
+
+
+def _random(seed: bytes):
+    """Repeatable random bytes: n -> bytes."""
+    state = [hashlib.sha256(seed).digest(), 0]
+
+    def take(n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            state[1] += 1
+            out += hashlib.sha256(state[0] + state[1].to_bytes(4, "little")).digest()
+        return out[:n]
+    return take
+
+
+def _office_hash(password: str, salt: bytes, spins: int, hash_new) -> bytes:
+    h = hash_new(salt + password.encode("utf-16-le")).digest()
+    for i in range(spins):
+        h = hash_new(struct.pack("<I", i) + h).digest()
+    return h
+
+
+def _pad16(data: bytes) -> bytes:
+    return data + b"\0" * (-len(data) % 16)
+
+
+def _iv16(value: bytes) -> bytes:
+    return (value + b"\x36" * 16)[:16]
+
+
+def agile_info(package: bytes, password: str, *, hash_name: str = "SHA512", key_bits: int = 256,
+               spins: int = OFFICE_SPINS, salt_size: int = 16, before: bytes = b"", seed: bytes = b"") -> tuple:
+    """The EncryptionInfo and EncryptedPackage streams of Agile encryption (2.3.4.10), with the
+    data integrity HMAC (2.3.4.14). before: XML put ahead of the settings (decoys, comments)."""
+    import hmac
+
+    from zscan.ciphers import aes_cbc_encrypt
+    hash_new = getattr(hashlib, hash_name.lower().replace("-", ""))
+    size, n = hash_new().digest_size, key_bits // 8
+    rnd = _random(seed + package + password.encode() + hash_name.encode())
+    key_salt, pw_salt, secret, verifier, hmac_key = rnd(salt_size), rnd(salt_size), rnd(n), rnd(salt_size), rnd(size)
+    h = _office_hash(password, pw_salt, spins, hash_new)
+
+    def wrapped(block: str, data: bytes) -> bytes:
+        k = (hash_new(h + bytes.fromhex(block)).digest() + b"\x36" * n)[:n]
+        return aes_cbc_encrypt(k, _iv16(pw_salt), _pad16(data))
+    body = b"".join(aes_cbc_encrypt(secret, _iv16(hash_new(key_salt + struct.pack("<I", i)).digest()),
+                                    _pad16(package[at:at + 4096]))
+                    for i, at in enumerate(range(0, len(package), 4096)))
+    encrypted = struct.pack("<Q", len(package)) + body
+    hmac_value = hmac.new(hmac_key, encrypted, hash_new).digest()
+
+    def b64(data: bytes) -> str:
+        return base64.b64encode(data).decode()
+
+    def integrity(block: str, data: bytes) -> str:
+        return b64(aes_cbc_encrypt(secret, _iv16(hash_new(key_salt + bytes.fromhex(block)).digest()), _pad16(data)))
+    common = (f'saltSize="{salt_size}" blockSize="16" keyBits="{key_bits}" hashSize="{size}" cipherAlgorithm="AES" '
+              f'cipherChaining="ChainingModeCBC" hashAlgorithm="{hash_name}"')
+    xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<encryption '
+           'xmlns="http://schemas.microsoft.com/office/2006/encryption" '
+           'xmlns:p="http://schemas.microsoft.com/office/2006/keyEncryptor/password" '
+           'xmlns:c="http://schemas.microsoft.com/office/2006/keyEncryptor/certificate">').encode() + before + (
+        f'<keyData {common} saltValue="{b64(key_salt)}"/>'
+        f'<dataIntegrity encryptedHmacKey="{integrity("5fb2ad010cb9e1f6", hmac_key)}" '
+        f'encryptedHmacValue="{integrity("a0677f02b22c8433", hmac_value)}"/>'
+        '<keyEncryptors><keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">'
+        f'<p:encryptedKey spinCount="{spins}" {common} saltValue="{b64(pw_salt)}" '
+        f'encryptedVerifierHashInput="{b64(wrapped("fea7d2763b4b9e79", verifier))}" '
+        f'encryptedVerifierHashValue="{b64(wrapped("d7aa0f6d3061344e", hash_new(verifier).digest()))}" '
+        f'encryptedKeyValue="{b64(wrapped("146e0be7abacd0d6", secret))}"/>'
+        '</keyEncryptor></keyEncryptors></encryption>').encode()
+    return struct.pack("<HHI", 4, 4, 0x40) + xml, encrypted
+
+
+def standard_info(package: bytes, password: str, *, key_bits: int = 128, seed: bytes = b"") -> tuple:
+    """The EncryptionInfo and EncryptedPackage streams of Standard encryption (2.3.4.5): AES-ECB, a
+    SHA-1 key of 50,000 rounds, as Office 2007 and LibreOffice write it."""
+    from zscan.ciphers import aes_ecb_encrypt
+    rnd = _random(seed + package + password.encode() + b"standard")
+    salt, verifier = rnd(16), rnd(16)
+    h = hashlib.sha1(_office_hash(password, salt, 50_000, hashlib.sha1) + bytes(4)).digest().ljust(64, b"\0")
+    key = (hashlib.sha1(bytes(b ^ 0x36 for b in h)).digest()
+           + hashlib.sha1(bytes(b ^ 0x5C for b in h)).digest())[:key_bits // 8]
+    csp = "Microsoft Enhanced RSA and AES Cryptographic Provider".encode("utf-16-le") + b"\0\0"
+    alg = {128: 0x660E, 192: 0x660F, 256: 0x6610}[key_bits]
+    header = struct.pack("<8I", 0x24, 0, alg, 0x8004, key_bits, 0x18, 0, 0) + csp
+    info = (struct.pack("<HHII", 4, 2, 0x24, len(header)) + header + struct.pack("<I", 16) + salt
+            + aes_ecb_encrypt(key, verifier) + struct.pack("<I", 20)
+            + aes_ecb_encrypt(key, hashlib.sha1(verifier).digest().ljust(32, b"\0")))
+    return info, struct.pack("<Q", len(package)) + aes_ecb_encrypt(key, _pad16(package))
+
+
+def encrypt_office(package: bytes, password: str, method: str = "agile", **kw) -> bytes:
+    """An Office 2007+ document (package: its zip) encrypted with password: an OLE file with the
+    streams EncryptionInfo and EncryptedPackage. method: "agile" or "standard"; kw as for
+    agile_info or standard_info."""
+    info, encrypted = (standard_info if method == "standard" else agile_info)(package, password, **kw)
+    return build_cfb({"EncryptionInfo": info, "EncryptedPackage": encrypted})
+
+
+def encrypt_workbook(stream: bytes, password: str, method: str = "rc4", key_bits: int = 128) -> bytes:
+    """A BIFF8 Workbook stream encrypted as Excel 97-2003 does it: a FilePass record after BOF, then
+    each record's data RC4-encrypted with the key stream at its place in the stream, the key changing
+    every 1024 bytes (record headers, the records that are never encrypted and the stream position
+    BoundSheet8 starts with stay as they are). method: "rc4" (MD5 key, MS-OFFCRYPTO 2.3.6) or
+    "cryptoapi" (SHA-1 key of key_bits, 2.3.5)."""
+    from zscan.ciphers import rc4
+    rnd = _random(stream + password.encode() + method.encode())
+    salt, verifier = rnd(16), rnd(16)
+    if method == "rc4":
+        base = hashlib.md5((hashlib.md5(password.encode("utf-16-le")).digest()[:5] + salt) * 16).digest()[:5]
+
+        def key(block: int) -> bytes:
+            return hashlib.md5(base + struct.pack("<I", block)).digest()
+        settings = struct.pack("<HHH", 1, 1, 1) + salt + rc4(key(0), verifier + hashlib.md5(verifier).digest())
+    else:
+        n = key_bits // 8
+        h0 = hashlib.sha1(salt + password.encode("utf-16-le")).digest()
+
+        def key(block: int) -> bytes:
+            k = hashlib.sha1(h0 + struct.pack("<I", block)).digest()[:n]
+            return k + bytes(11) if n == 5 else k
+        check = rc4(key(0), verifier + hashlib.sha1(verifier).digest())
+        csp = "Microsoft Enhanced Cryptographic Provider v1.0".encode("utf-16-le") + b"\0\0"
+        header = struct.pack("<8I", 0x04, 0, 0x6801, 0x8004, key_bits, 1, 0, 0) + csp
+        settings = (struct.pack("<HHHII", 1, 4, 2, 0x04, len(header)) + header + struct.pack("<I", 16) + salt
+                    + check[:16] + struct.pack("<I", 20) + check[16:])
+    bof = 4 + struct.unpack_from("<H", stream, 2)[0]
+    plain = stream[:bof] + biff_record(0x002F, settings) + stream[bof:]
+    flat = b"".join(rc4(key(b), plain[at:at + 1024]) for b, at in enumerate(range(0, len(plain), 1024)))
+    out, pos = bytearray(plain), 0
+    while pos + 4 <= len(plain):
+        rtype, size = struct.unpack_from("<HH", plain, pos)
+        start, end = pos + 4 + (4 if rtype == 0x0085 else 0), min(pos + 4 + size, len(plain))
+        if rtype not in XLS_PLAIN_RECORDS and start < end:
+            out[start:end] = flat[start:end]
+        pos += 4 + size
+    return bytes(out)
+
+
+def encrypted_doc() -> bytes:
+    """A Word 97-2003 document marked encrypted (FibBase.fEncrypted)."""
+    fib = b"\xec\xa5" + struct.pack("<HHHHH", 0xC1, 0, 0x409, 0, 0x0100)
+    return build_cfb({"WordDocument": fib.ljust(4096, b"\0"), "1Table": b"\0" * 512})
+
+
+def encrypted_ppt(token: bool = True, summary: bool = False) -> bytes:
+    """A PowerPoint 97-2003 presentation marked encrypted: by its CurrentUserAtom's header token, or
+    by an EncryptedSummary stream."""
+    atom = struct.pack("<HHI", 0, 0x0FF6, 20) + struct.pack("<I", 20) + (
+        b"\xdf\xc4\xd1\xf3" if token else b"\x5f\xc0\x91\xe3") + b"\0" * 16
+    tree = {"PowerPoint Document": b"\0" * 512, "Current User": atom}
+    if summary:
+        tree["EncryptedSummary"] = b"\0" * 64
+    return build_cfb(tree)

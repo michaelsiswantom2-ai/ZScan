@@ -70,6 +70,8 @@ class Budget:
         self.passwords: tuple[str, ...] = ()
         self.decrypted = 0
         self.misses = 0
+        # Hash rounds spent trying passwords on encrypted Office documents (see officecrypt.py).
+        self.spins = 0
 
     def take(self, n: int) -> bool:
         if self.used + n > self.limits.max_total_bytes:
