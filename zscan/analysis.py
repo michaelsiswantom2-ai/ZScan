@@ -17,6 +17,8 @@ try:
 except ImportError:  # pragma: no cover
     pefile = None
 
+from . import media
+
 
 # Sources of ZScan's own general warning signs (as opposed to malware rules, hash lists or the
 # ML check). On a validly signed program they are reported but not counted.
@@ -149,6 +151,11 @@ MAGIC = [
     (b"\x78\x9f\x3e\x22", "tnef"),          # winmail.dat: Outlook's attachments, wrapped
 ]
 _BZIP2_LEVELS = {bytes([c]) for c in b"123456789"}
+# What one file can hide inside another: programs (with the extension a copy taken out gets) and archives.
+PROGRAM_EXT = {"pe": ".exe", "elf": ".elf", "macho": ".macho", "macho-fat": ".macho"}
+PROGRAM_WORDS = {"pe": "a Windows program", "elf": "a Linux program", "macho": "a Mac program",
+                 "macho-fat": "a Mac program"}
+HIDDEN_ARCHIVES = {"zip", "rar", "7z", "gzip", "bzip2", "xz", "zstd", "cab", "iso", "tar"}
 
 
 def detect_type(data: bytes) -> str:
@@ -162,6 +169,8 @@ def detect_type(data: bytes) -> str:
             return "dos"
     for magic, name in MAGIC:
         if data.startswith(magic):
+            if name == "script" and data.startswith(b"#!AMR") and not _looks_like_text(data):
+                return "amr"        # voice recordings from older phones: binary, after a "#!AMR" line
             return name
     if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and 0 < int.from_bytes(data[4:8], "big") <= 30:
         return "macho-fat"     # a universal Mac binary; Java class files start the same, then a version >= 45
@@ -178,7 +187,9 @@ def detect_type(data: bytes) -> str:
         return "tar"
     if _looks_like_text(data):
         return "text"
-    return "data"
+    # Pictures, sound, video and fonts. After the text check: a script that starts like a GIF or a
+    # Flash file is still a script.
+    return media.detect(data) or "data"
 
 
 _SCRIPT_MARKERS = [(b"<hta:application", "HTA"), (b"<script", "HTML/HTA with script"),

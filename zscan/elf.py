@@ -14,7 +14,7 @@ ET_EXEC, ET_DYN = 2, 3
 PT_LOAD = 1
 PF_X, PF_W = 1, 2
 SHT_NOBITS, SHT_DYNSYM = 8, 11
-SHF_EXECINSTR = 4
+SHF_ALLOC, SHF_EXECINSTR, SHF_COMPRESSED = 2, 4, 0x800
 MAX_HEADERS = 4096
 MAX_SYMBOLS = 200_000
 ENTROPY_SAMPLE = 4 * 1024 * 1024    # bytes of a code section to measure
@@ -131,6 +131,25 @@ def parse(data: bytes) -> Elf | None:
 
 
 EXEC_CALLS = {"execve", "execv", "execvp", "execl", "execlp", "system", "popen"}
+
+
+def entropy(data: bytes) -> float:
+    """The file's entropy, leaving out compressed sections the program never loads: debug
+    information that compilers squeeze (gcc -gz, Ruby's own libraries, separate .debug files)."""
+    elf = parse(data)
+    skip = [] if elf is None else sorted(
+        (s.offset, s.offset + s.size) for s in elf.sections
+        if s.type != SHT_NOBITS and not s.flags & SHF_ALLOC and s.size and s.offset + s.size <= len(data)
+        and (s.flags & SHF_COMPRESSED or s.name.startswith(".zdebug")))
+    if not skip:
+        return shannon_entropy(data)
+    parts, at = [], 0
+    for start, end in skip:
+        if start > at:
+            parts.append(data[at:start])
+        at = max(at, end)
+    parts.append(data[at:])
+    return shannon_entropy(b"".join(parts))
 
 
 def elf_findings(data: bytes) -> list[Finding]:
