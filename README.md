@@ -12,7 +12,7 @@ opened in memory, never extracted to disk.
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
 | Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
-| Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected zip or PDF sent with its password in the message is opened with that password and scanned, and is MED (see "Saved email" below). |
+| Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected zip, PDF or Office document sent with its password in the message is opened with that password and scanned, and is MED (see "Saved email" below). |
 | PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED. Encrypted documents that open without a password, as most do, are decrypted first, and so are ones that need a password the message carrying them gives (see "PDF files" below). |
 | Pictures, sound, video and fonts | Recognised by their content, not their name (40 kinds: PNG, JPEG, GIF, WebP, HEIC, icons, game textures, MP3, WAV, MP4, MOV, MKV, Windows Media, Flash, TrueType, OpenType and more), and followed to where they really end. A program or archive after that end, or a Windows program stored whole inside, is MED; a program written into the file as base64 text (how current malware loaders hide their next stage in a downloaded picture) is HIGH. Each is taken out and scanned like a file of its own (`photo.jpg!after-end-of-file.exe`). Their compression is not taken for packing (see "Pictures, sound, video and fonts" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
@@ -25,7 +25,7 @@ opened in memory, never extracted to disk.
 | Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
 | Mac installers and launch items | Mac installer packages (`.pkg`) are unpacked down to the files they install and the scripts they run as root; Installer JavaScript that runs programs as soon as the package is opened is MED, HIGH when it runs a shell, a download or a decoder, and install scripts that download and run code or run encoded commands are MED. Launch agents and daemons (the property lists that make macOS start a program by itself, XML or binary) are MED when they start a program from a temporary, shared or hidden folder, load a library into the program, or pose as part of macOS, and HIGH when they run a command that downloads or decodes code (see "Mac installer packages and launch items" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
-| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Needs `olefile` (installed with zscan). |
+| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
@@ -89,7 +89,7 @@ Scanned 3 file(s) in 0:00:00: 0 clean, 2 suspicious, 1 malicious, 0 skipped, 0 e
 A "clean" verdict only covers what zscan could look at. When it could not check something, it
 says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and keeps the verdict
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
-them without libarchive), password-protected archive members it could not open, oversized ones, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), email attachments that are only a link to a file stored elsewhere, and YARA rules that timed out.
+them without libarchive), password-protected archive members and encrypted Office documents it could not open, oversized ones, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), email attachments that are only a link to a file stored elsewhere, and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
 ### Where a flagged file came from
@@ -549,7 +549,8 @@ Warning signs of the message itself, which count once, at the strongest:
   password is there so that mail filters can't look inside, not to keep the reader out, so ZScan
   opens the attachment with it and scans what is inside like any other attachment
   (`invoice.eml!docs.zip!invoice.js`). A password-protected archive that the password in the message
-  doesn't open is MED all the same.
+  doesn't open is MED all the same; a PDF or Office document that stays locked is not, since banks
+  and payroll send those.
 
 The sender, subject and number of attachments are noted as INFO. With `--no-unpack` a saved
 message is read as plain text.
@@ -557,13 +558,14 @@ message is read as plain text.
 **Password-protected attachments.** ZScan opens zip archives encrypted the classic PKWARE way
 ("ZipCrypto", which Windows' own zip folders open, and so what mailed malware uses) or with WinZip's
 AES (128, 192 and 256 bits, AE-1 and AE-2, as 7-Zip and WinZip write it), stored, deflated or
-compressed with bzip2, also inside each other; and PDFs, with the user or the owner password (see
-"PDF files"). Each password is tried as written and without a full stop or comma after it, in UTF-8
+compressed with bzip2, also inside each other; PDFs, with the user or the owner password (see
+"PDF files"); and Office documents (see "Encrypted Office documents"). Each password is tried as written and without a full stop or comma after it, in UTF-8
 and the Windows and DOS code pages; up to 8 from one message, and those of a message it was
 forwarded in. A password one message in a mailbox gives is not tried on another message's
 attachments, nor on a file next to the message in an archive. A wrong password fails the zip's own
 check, and a password counts as right only when the content then matches its checksum or
-authentication code, so nothing is made of a bank's "your password is your date of birth". What a
+authentication code (for PDFs and Office documents, its own password check), so nothing is made of
+a bank's "your password is your date of birth". What a
 password opens is noted as INFO (`Opened with a password given in the message`).
 
 Trying passwords is kept cheap: at most 32 MiB of encrypted zip data is decrypted for one file
@@ -632,6 +634,45 @@ the `cryptography` package is installed (`pip install -e '.[crypto]'`), many tim
 looks like one.
 
 With `--no-unpack` a PDF is read as plain bytes.
+
+### Encrypted Office documents
+
+A Word, Excel or PowerPoint file saved with a password is encrypted whole, macros and all, so no
+check sees inside it. Excel opens a file encrypted with the password `VelvetSweatshop` without
+asking for one, and exploit documents and malware droppers use that to get past mail filters;
+others come with their password in the message that carries them. ZScan tries both, Excel's own
+password first:
+
+- Office 2007 and later (`.docx`, `.xlsx`, `.pptx` and their macro versions): the document's zip is
+  decrypted (Agile encryption, as Office 2010 and later write it: AES with SHA-1 to SHA-512;
+  Standard encryption, as Office 2007 and LibreOffice write it: AES with 128 to 256 bits) and scanned
+  as the document itself (`invoice.xlsx!decrypted.xlsm!xl/vbaProject.bin!VBA/ThisWorkbook`). It
+  doesn't count as a level of nesting, so a document in a zip in a message still has its macros
+  opened;
+- Excel 97-2003 (`.xls`, RC4 with an MD5 key or through CryptoAPI): the workbook's records are
+  decrypted, so its Excel 4.0 macro sheets are checked as in any other workbook, and the decrypted
+  records get the string checks (`budget.xls!Workbook (decrypted)`). Its VBA project is not
+  encrypted and is checked either way. (Before, the sheet list of an encrypted workbook was read
+  encrypted, and about one in 256 seemed to hold a hidden macro sheet.)
+
+`VelvetSweatshop` on an Office 2007+ file is MED: Office doesn't encrypt those with it, so the
+encryption is only there to keep scanners out. On an `.xls` it is INFO, because ordinary workbooks
+are saved that way: LibreOffice does it to every `.xls` whose structure is protected with a
+password. A document that opens with a password the message gives is noted as INFO (`Opened with a
+password given in the message`) and makes the message MED (see "Saved email"). One that needs a
+password ZScan doesn't have is INFO (`Password-protected Office document`) and listed as not fully
+scanned, and so are Word and PowerPoint 97-2003 files, which are recognised as encrypted but not
+decrypted, and documents protected with Rights Management.
+
+Office's password check hashes the password 100,000 times, about a tenth of a second in Python. At
+most 2 million rounds are spent on one document and 20 million on one file scanned (an archive full
+of encrypted documents), and a document is decrypted only once a password passes the check: up to
+16 MiB of it in plain Python, 256 MiB with the `cryptography` package. The encryption settings are
+read with an XML parser, so settings hidden in comments, processing instructions or CDATA are no
+settings, and a `>` inside a value doesn't end the element. Readers differ on settings written
+twice (LibreOffice uses the last, wherever it is and whatever its namespace), so ZScan tries each
+password key it finds, a certificate's being no password key, and decrypts with the settings that
+make the document a zip: decoys don't stop the decryption.
 
 ### Pictures, sound, video and fonts
 
@@ -913,12 +954,14 @@ Decryption is tested both ways, in plain Python and with the `cryptography` pack
 against the standard test vectors (FIPS-197 and NIST SP 800-38A for AES, RFC 6229 for RC4,
 `tests/test_ciphers.py`), PDFs and zip archives on files the tests encrypt themselves, and on files
 real tools made, as a check that doesn't share ZScan's mistakes: six tiny documents encrypted by
-qpdf (a one-line script and a fake attachment, `tests/qpdf_samples.py`) and eight small zips
-locked by 7-Zip, Info-ZIP and bsdtar (`tests/zip_samples.py`).
+qpdf (a one-line script and a fake attachment, `tests/qpdf_samples.py`), eight small zips
+locked by 7-Zip, Info-ZIP and bsdtar (`tests/zip_samples.py`), and six Office files encrypted by
+LibreOffice and msoffcrypto-tool (`tests/office_samples.py`). Office files the tests encrypt
+themselves were checked the other way round: LibreOffice and msoffcrypto-tool open them.
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -949,6 +992,8 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | PDF decryption: 324 of those PDFs encrypted by qpdf in 6 ways (RC4 with 40 and 128 bits, also with crypt filters; AES with 128 bits; AES with 256 bits, with and without encrypted metadata) | The same scripts, attached files and findings as the unencrypted copies in all 1,944 documents, in plain Python and with the `cryptography` package. In plain Python, AES-256 adds about 0.2 s per document (its password check is slow on purpose), the others a few milliseconds |
 | The 3,546 PDFs above, against ZScan 0.41 | Only the 3 encrypted ones it couldn't read before changed: the government form now opens (one LOW more, for its scripts that run when it opens; its XFA form parts are no longer listed as unreadable attachments), and the 2 that need a password are reported as before. No slower |
 | Password-protected zips: 8 small ones locked by 7-Zip 23.01, Info-ZIP Zip 3.0 and bsdtar 3.7.2 (the classic method, and AES with 128, 192 and 256 bits, AE-1 and AE-2; ASCII and non-ASCII passwords), and 5 of 3 to 4 MB | All open with the right password and none with a wrong one, in plain Python and with the `cryptography` package; the 3 MB ones in 0.3 to 1.4 s. 7-Zip accepts all 48 kinds of zip the tests encrypt themselves (each method with each compression, with and without a data descriptor), and bsdtar the 32 without bzip2, which it can't unpack when encrypted |
+| Encrypted Office files that LibreOffice 24.2 wrote (Standard encryption for `.xlsx` and `.docx`, RC4 for `.xls`; with an ASCII password, a non-ASCII one and `VelvetSweatshop`, and a workbook whose structure is protected) and msoffcrypto-tool 6.1 (Agile: AES-256, SHA-512, 100,000 rounds) | ZScan decrypts all of them to exactly what msoffcrypto-tool does (for `.xls`, apart from the FilePass record msoffcrypto-tool blanks out), in under 0.2 s each. The other way round, of 24 files encrypted the way the tests do it, LibreOffice opens those of the 7 kinds it supports (without asking, when the password is `VelvetSweatshop`, as Excel does) and msoffcrypto-tool those of its 10; AES-192 and AES-256 Standard encryption and 40- and 56-bit RC4 are beyond LibreOffice, 32-byte salts and AES-192 Agile encryption beyond msoffcrypto-tool |
+| 19 files encrypted with `VelvetSweatshop` (Agile) whose settings are written in unusual ways: a `>` inside a value, settings written twice (before and after the real ones, nested, in another namespace), UTF-16 without a byte order mark, no namespace, junk after the settings or their end tags missing | LibreOffice 24.2 opens 12 of them without asking for a password; ZScan decrypts all 19 to the document that was encrypted |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -981,6 +1026,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   files are not scanned; neither is what lies beyond the first 16 MiB that ZScan decrypts of one
   document (256 MiB with the `cryptography` package). Exploits hidden in fonts and images (JBIG2,
   TIFF, U3D) are not looked for, and images are not decoded.
+- Encrypted Office documents: Word and PowerPoint 97-2003 files and Excel 5/95 workbooks (XOR
+  obfuscation) are recognised but not decrypted, and neither are documents encrypted for a
+  certificate, with a cipher other than AES (Office 2007+), with add-on ("extensible") encryption,
+  or with Rights Management.
 - Pictures, sound and video: exploits in the picture or sound data itself (a malformed image that attacks the program showing it, like the 2023 WebP flaw) are not looked for, and pictures are not decoded, so data hidden in the pixels is not found. Base64 text cut up by the file's own structure (a GIF comment's 255-byte blocks) is missed.
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.

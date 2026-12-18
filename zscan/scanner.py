@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, documents, elf, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
-               obfuscation, packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature,
-               smuggling, wmi)
+               obfuscation, officecrypt, packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles,
+               signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNLOCKED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
@@ -423,6 +423,8 @@ class Scanner:
                 self._appended(rep, data, extra, budget, depth)
             elif rep.file_type in media.TYPES:
                 self._media(rep, data, budget, depth)
+            if rep.file_type == "ole":
+                self._office(rep, data, budget, depth)
             if rep.file_type == "ole" and msi.is_msi(data):
                 # Installer package: its cabinets and the scripts and programs of its custom actions.
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
@@ -454,6 +456,24 @@ class Scanner:
         doc = pdf.Pdf(data)
         self._unpack(rep, data, budget, depth, members=doc.members(budget))
         rep.findings += doc.findings(rep.path, rep.children)
+
+    def _office(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """An encrypted Office document, decrypted when it opens with Excel's built-in password or
+        one the message gives. What it decrypts to is the document itself, so it is scanned at the
+        same depth; an Excel workbook's Excel 4.0 macros are read from its decrypted records."""
+        doc = officecrypt.Encrypted(data)
+        if doc.kind is None:
+            return
+        for m in doc.members(budget):
+            if analysis.detect_type(m.data) == "ole":
+                # Not what Office opens: an OLE file in one counts as a level of nesting, as in archives.
+                self._unpack(rep, data, budget, depth, members=iter([m]))
+            else:
+                rep.children.append(self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth))
+        if doc.workbook is not None:
+            rep.findings += documents.biff_xlm_findings(doc.workbook, decrypted=True)
+        rep.findings += doc.found
+        rep.unscanned += doc.notes
 
     def _media(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """A picture, sound, video or font: the programs and archives hidden in it."""
