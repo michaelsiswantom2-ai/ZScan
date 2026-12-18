@@ -28,6 +28,7 @@ from typing import Iterator
 
 from .analysis import Finding
 from .archives import ENCRYPTED, UNLOCKED, Budget, Member
+from .oleobjects import packaged
 
 TYPES = ("email", "mbox", "tnef")      # file types of their own; an Outlook .msg file stays "ole"
 ATTACHMENT = "mail-attachment"          # group: what a message carries counts once
@@ -656,19 +657,8 @@ def _ole10_native(ole, base: list) -> tuple[str, bytes] | None:
     p = _msg_stream(ole, base + ["\x01Ole10Native"])
     if p is None or ole.get_size(p) > 64 << 20:
         return None
-    raw = ole.openstream(p).read()
-    try:
-        at = raw.index(b"\0", 6) + 1           # total size, a flags word, then the label
-        label = raw[6:at - 1].decode("cp1252", "replace")
-        at = raw.index(b"\0", at) + 1           # the original path
-        at += 4                                  # unknown
-        n, = struct.unpack_from("<I", raw, at)
-        at += 4 + n                              # temporary path
-        size, = struct.unpack_from("<I", raw, at)
-        data = raw[at + 4:at + 4 + size]
-        return (label, data) if len(data) == size else None
-    except (ValueError, struct.error):
-        return None
+    found = packaged(ole.openstream(p).read())
+    return None if found is None else (found.label, found.data)
 
 
 # ---------------------------------------------------------------- winmail.dat (TNEF) helpers

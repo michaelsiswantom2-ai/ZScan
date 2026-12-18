@@ -12,9 +12,13 @@ from zscan.cli import main
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
-from samples import (EICAR, benign_pe, build_elf, build_eml, build_jpeg, build_mbox, build_mp4, build_msg, build_png,
-                     build_tnef, mail_message, make_tar, make_zip, msg_tree, object_stream, packed_like_pe,
-                     pdf_attachment, pdf_document, pdf_stream)
+from samples import (EICAR, PACKAGE_CLSID, benign_pe, build_cfb, build_elf, build_eml, build_jpeg, build_mbox, build_mp4,
+                     build_msg, build_png, build_ppt, build_tnef, equation_native, equation_object, mail_message,
+                     make_tar, make_zip, msg_tree, object_stream, ole1_object, ole10_native, package_object,
+                     packed_like_pe, pdf_attachment, pdf_document, pdf_stream, rtf_object)
+
+# An equation: a LINE holding a matrix of one cell and an embellished character.
+MTEF = bytes.fromhex("0301010300" "0a01" "050000000101000000" "0102836100" "00" "22837800" "0602" "00" "00" "00")
 
 SEEDS = {
     "pe": benign_pe(),
@@ -44,6 +48,14 @@ SEEDS = {
         tail=make_zip({"d.txt": b"x" * 100})),
     "media": build_jpeg(exif=build_jpeg(), comment=base64.b64encode(benign_pe())) + build_mp4()
              + build_png(chunks=[(b"prVt", benign_pe())]) + make_zip({"e.com": EICAR}),
+    "doc-objects": build_cfb({"WordDocument": bytes(512), "ObjectPool": {
+        "_1": package_object("a.js", b"var a;", wide=True), "_2": equation_object(MTEF),
+        "_3": package_object("e.com", EICAR)}}),
+    "ppt-objects": build_ppt([build_cfb(dict(package_object("a.js", b"var a;")), root_clsid=PACKAGE_CLSID),
+                              build_cfb(dict(equation_object(MTEF)))]),
+    "rtf-objects": rtf_object(ole1_object("Package", ole10_native("a.js", b"var a;", sized=False)), "Package")
+                   + rtf_object(ole1_object("Equation.3", equation_native(MTEF)))
+                   + rtf_object(ole1_object("Equation.3", build_cfb(dict(equation_object(MTEF))))),
 }
 
 
