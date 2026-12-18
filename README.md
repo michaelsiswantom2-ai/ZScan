@@ -18,7 +18,7 @@ opened in memory, never extracted to disk.
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
-| Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too. Not for pictures, sound and video, which are compressed by design, nor for the compressed debug information in Linux programs |
+| Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too. Not for pictures, sound and video, which are compressed by design, nor for the compressed debug information in Linux programs. Files over 1 MiB are measured on a 1 MiB sample spread through them |
 | Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
@@ -291,6 +291,29 @@ one that does it. That file is reported as an error and listed under "Files that
 worker" (`crashed_files` in JSON), and the scan carries on. Only if a fresh worker cannot even scan a
 few harmless bytes does zscan stop, with exit code 4 and the summary of what it did scan. This needs
 `-j 2` or more: with `-j 1` everything runs in one process, so such a crash ends the scan.
+
+### Speed
+
+Most of the time spent on each file goes into three things: the string checks, counting its bytes
+for the entropy, and the YARA rules. Since 0.41 the first two, and the reading of Windows programs,
+skip work that never changed a result:
+
+- **String checks:** each runs only on a file that contains one of its words (`vssadmin`, `.onion`,
+  `mimikatz`...): looking for a plain word is many times faster than a pattern search through a big
+  file. The base64 check marks the base64 letters first and tries its pattern only where 240 or more
+  of them are in a row.
+- **Entropy:** files over 1 MiB are measured on 4,096 pieces of 256 bytes, placed by the golden ratio.
+  Evenly spaced pieces would all land on the same spot of every 4 KiB page of a file built from pages,
+  and measured 7.2 where the truth was 0.8. On 822 real files of 1 to 64 MiB the estimate was within
+  0.03 of the exact value.
+- **Windows programs:** only the import and export tables are read, which is all the checks use. A
+  full load also parses the relocations, resources and exception table (a million entries in a big
+  DLL), counts every byte of the file once more, and runs a full garbage collection.
+
+On 39,498 files (8.7 GB: this test machine, the PDF and media test sets, and Windows DLLs and
+programs from Python packages) a scan took 385 s of processor time instead of 825 s, and 6.0 s
+instead of 34.7 s for the 48 Windows programs. Findings, verdicts and scores were the same on every
+file that didn't change between the two runs (all but 2); 7 entropy figures moved in the third decimal.
 
 ### Scanning a whole computer
 
@@ -880,6 +903,7 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | PDF files: all 3,407 manuals in TeX Live's `texlive-latex-extra-doc` (775 MB, some with JavaScript, video, Flash and 3D) | All clean, in 33 s of processor time for the lot; the slowest file (13 MB) takes under a second. LOW only for what is really there: 14 documents whose scripts run by themselves (AcroTeX exercise sheets), 4 with Flash or video, and the high entropy of the compressed 3D model one carries. The 15 video, Flash, sound and picture files they carry are recognised as such |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
+| Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
 | "Very high file entropy" on the whole machine | 1,084 warnings with ZScan 0.39, 245 now: the 559 media files and 280 Linux libraries whose debug information is compressed (Ruby's, separate `.debug` files) no longer get one. The rest are compressed data files (git objects, Java modules, browser resource packs) and 2 libraries made mostly of lookup tables |
 | Installer package reader against `bsdtar` | Packages, xar archives (no compression, gzip, bzip2, xz) and cpio archives (odc and newc) made by bsdtar give the same files, and bsdtar reads and verifies the test packages zscan's tests build |
 
