@@ -676,9 +676,7 @@ def _pe_end(data: bytes, at: int) -> int:
         return len(data)
     piece = data[at:]
     try:
-        pe = pefile.PE(data=piece, fast_load=True)
-        start = pe.get_overlay_data_start_offset()
-        pe.close()
+        start = pefile.PE(data=piece, fast_load=True).get_overlay_data_start_offset()
     except Exception:  # noqa: BLE001 - hostile headers: take the rest of the file
         return len(data)
     if start is None:
