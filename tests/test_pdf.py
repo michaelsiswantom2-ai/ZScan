@@ -9,13 +9,13 @@ import zlib
 
 import pytest
 
-from zscan import pdf
+from zscan import pdf, pdfcrypt
 from zscan.archives import Budget, Limits, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
-from samples import (EICAR, benign_pe, build_elf, lzw_encode, make_zip, object_stream, pdf_attachment,
-                     pdf_document, pdf_stream, rle_encode)
+from samples import (EICAR, PDF_ENCRYPTIONS, benign_pe, build_elf, build_pdf, encrypt_pdf, lzw_encode, make_zip,
+                     object_stream, pdf_attachment, pdf_document, pdf_objects, pdf_stream, rle_encode)
 
 
 @pytest.fixture(scope="module")
@@ -636,19 +636,175 @@ def test_disguised_keywords():
     assert "PDF keywords disguised with escape codes" not in found(pdf_document(page=b"/Name#20Tag 1"))
 
 
-def test_encrypted_document():
-    objects = {5: js_action(b"\x8a\x9b\x0c"), **pdf_attachment(6, b"\x13\x9f", b"MZ\x90\x00"),
-               8: object_stream({9: b"<< /Type /Annot >>"}),
-               10: b"<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>"}
-    data = pdf_document(catalog=OPENING + b" /Names << /EmbeddedFiles << /Names [(a) 6 0 R] >> >>", objects=objects,
-                        trailer=b"/Encrypt 10 0 R /ID [<00> <00>]")
-    doc, parts = opened(data)
-    assert parts == [
-        ("", "encrypted: the 1 compressed object stream(s) could not be read (decrypting PDFs is not supported yet)"),
-        ("", "encrypted: 1 script(s) could not be read (decrypting PDFs is not supported yet)"),
-        ("attachment-7", "encrypted, not read")]
+# ---------------------------------------------------------------- encrypted documents
+
+@pytest.fixture(params=["plain", "fast"])
+def backend(request, monkeypatch):
+    """Decrypting in plain Python, and with the cryptography package (when it is installed)."""
+    if request.param == "plain":
+        monkeypatch.setattr(pdfcrypt, "_backend", ())
+    else:
+        pytest.importorskip("cryptography")
+        monkeypatch.setattr(pdfcrypt, "_backend", None)
+    return request.param
+
+
+# Everything the checks look for, in strings, streams and an object stream: scripts (one in a
+# string, one in a stream), an attached program a script saves and opens, a launch action, a web
+# page opened on opening, and a program hidden in a stream.
+WARNING_SIGNS = pdf_objects(
+    catalog=b"/OpenAction 5 0 R /Names << /EmbeddedFiles << /Names [(a) 6 0 R] >> /JavaScript << /Names [(b) 11 0 R] >> >>",
+    page=b"/Annots [10 0 R] /AA << /O 14 0 R >>",
+    objects={5: js_action(b"app.alert('opened');"), **pdf_attachment(6, b"invoice.exe", b"MZ\x90\x00" + bytes(60)),
+             8: object_stream({9: launch(win=b"/F (cmd.exe) /P (/c calc)")}),
+             10: b"<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A 9 0 R >>",
+             11: b"<< /S /JavaScript /JS 12 0 R >>",
+             12: pdf_stream(b"this.exportDataObject({cName: 'invoice.exe', nLaunch: 2});", filters=("FlateDecode",)),
+             13: pdf_stream(benign_pe(), filters=("FlateDecode",)),
+             14: b"<< /S /URI /URI (https://example.com/a\\(b\\)) >>"})
+WARNING_TITLES = {"PDF runs JavaScript automatically", "PDF script saves an attached file and opens it",
+                  "PDF starts a program", "PDF attachment is a program or installer", "Program hidden inside the PDF"}
+
+
+def test_document_with_every_warning_sign():
+    doc, parts = opened(build_pdf(WARNING_SIGNS))
+    assert {f.title for f in doc.findings("x.pdf", [])} == WARNING_TITLES
+    assert [n for n, _ in parts] == ["invoice.exe", "javascript.js", "launch-1.txt", "object-13.exe"]
+
+
+@pytest.mark.parametrize("method", sorted(PDF_ENCRYPTIONS))
+def test_encrypted_documents_are_read_like_any_other(backend, method):
+    plain, encrypted = opened(build_pdf(WARNING_SIGNS)), opened(encrypt_pdf(WARNING_SIGNS, method))
+    assert encrypted[0].encrypted and not encrypted[0].locked
+    assert encrypted[1] == plain[1]
+    assert encrypted[0].findings("x.pdf", []) == plain[0].findings("x.pdf", [])
+
+
+def test_encrypted_document_on_disk(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, encrypt_pdf(pdf_objects(catalog=EMBEDDED, objects=pdf_attachment(5, b"eicar.com", EICAR))))
+    assert rep.verdict == "malicious" and children(rep)["eicar.com"].verdict == "malicious"
+
+
+def test_strings_stay_encrypted_until_read(backend):
+    doc, _ = opened(encrypt_pdf(WARNING_SIGNS, "AES-128"))
+    sealed = doc.objects[5]["JS"]
+    assert isinstance(sealed, pdf._Sealed) and not isinstance(sealed, bytes) and sealed.num == 5
+    assert doc._string(sealed) == "app.alert('opened');"
+    assert doc._string(doc.objects[14]["URI"]) == "https://example.com/a(b)"
+    assert isinstance(doc.resolve(pdf.Ref(9, 0))["Win"]["F"], bytes)    # in an object stream: not encrypted again
+    assert all(isinstance(i, bytes) for i in doc.trailers[0]["ID"])     # nor is the trailer's /ID
+
+
+def test_password_protected_document():
+    doc, parts = opened(encrypt_pdf(WARNING_SIGNS, "AES-128", user=b"secret"))
+    assert doc.locked == "needs a password"
+    assert parts == [("", "encrypted (needs a password): the 1 compressed object stream(s) could not be read"),
+                     ("", "encrypted (needs a password): 2 script(s) could not be read"),
+                     ("attachment-7", "encrypted (needs a password), not read")]
     f = {x.title: x for x in doc.findings("x.pdf", [])}
-    assert f["PDF runs JavaScript automatically"].detail == "1 encrypted script(s); one runs when the document opens"
+    assert f["PDF runs JavaScript automatically"].detail == "2 encrypted script(s); one runs when the document opens"
+    launched = opened(encrypt_pdf(pdf_objects(catalog=OPENING, objects=[launch(f=b"(x.exe)")]), "RC4-40", user=b"pw"))
+    assert {x.title: x.detail for x in launched[0].findings("x.pdf", [])} == {
+        "PDF opens a file of an unknown kind": "its target is encrypted (when the document opens)"}
+
+
+@pytest.mark.parametrize("method", ["RC4-40", "RC4-128", "AES-128", "AES-256"])
+def test_empty_owner_password(backend, method):
+    """The owner password unlocks the user password kept in /O, so a document whose owner password
+    is empty is read all the same (pypdf makes those when told owner_password=""). Without an owner
+    password the user password is the owner password too (qpdf's way, as the standard says)."""
+    objects = pdf_objects(catalog=OPENING, objects=[js_action(b"app.alert('owner');")])
+    doc, parts = opened(encrypt_pdf(objects, method, user=b"secret", owner=b""))
+    assert not doc.locked and b"app.alert('owner');" in dict(parts)["javascript.js"]
+    assert opened(encrypt_pdf(objects, method, user=b"secret", owner=None))[0].locked == "needs a password"
+
+
+def test_later_generations_and_default_key_length():
+    objects = pdf_objects(catalog=OPENING, objects={
+        5: b"<< /S /JavaScript /JS (app.alert('generation 3');) /Next 6 0 R >>",
+        6: b"<< /S /JavaScript /JS 7 0 R >>", 7: pdf_stream(b"app.alert('generation 2');", filters=("FlateDecode",))})
+    for method in ("RC4-40-R3", "AES-128"):
+        data = encrypt_pdf(objects, method, gens={5: 3, 7: 2})
+        assert b"\n5 3 obj\n" in data and b"\n7 2 obj\n" in data
+        code = dict(opened(data)[1])["javascript.js"]
+        assert b"'generation 3'" in code and b"'generation 2'" in code
+    unsized = re.sub(rb"(/V 2 /R 3 )/Length 40 ", rb"\1", encrypt_pdf(objects, "RC4-40-R3"))
+    assert b"/Length 40" not in unsized and b"'generation 2'" in dict(opened(unsized)[1])["javascript.js"]
+
+
+def test_only_what_the_limit_lets_through_is_decrypted():
+    big = pdf_objects(catalog=EMBEDDED, objects=pdf_attachment(5, b"big.bin", bytes(200_000), filters=()))
+    doc, parts = opened(encrypt_pdf(big, "AES-128"), Limits(max_member_bytes=1000))
+    assert parts == [("big.bin", "too large, skipped")] and doc.decrypted < 2000
+
+
+@pytest.mark.parametrize("settings, reason", [
+    (b"<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>", "damaged settings"),
+    (b"99 0 R", "damaged settings"),
+    (b"<< /Filter /Adobe.PubSec /V 4 /R 4 /SubFilter /adbe.pkcs7.s5 >>", "only for the holders of certain certificates"),
+    (b"<< /Filter /FOPN_fLock /V 2 /R 3 >>", "unknown method /FOPN_fLock"),
+])
+def test_encryption_zscan_cannot_open(settings, reason):
+    doc, parts = opened(pdf_document(catalog=OPENING, objects=[js_action(b"app.alert(1);")],
+                                     trailer=b"/Encrypt " + settings + b" /ID [<00> <00>]"))
+    assert doc.locked == reason and parts == [("", f"encrypted ({reason}): 1 script(s) could not be read")]
+
+
+def test_crypt_filters():
+    """Revision 4 and later name how strings, streams and attached files are encrypted (or not), and
+    a stream can name its own way."""
+    objects = pdf_objects(catalog=OPENING + EMBEDDED, objects={
+        5: js_action(b"app.alert('string');"), **pdf_attachment(6, b"a.exe", b"MZ attached"),
+        8: pdf_stream(b"<x:xmpmeta/>", b"/Type /Metadata /Subtype /XML"),
+        9: pdf_stream(zlib.compress(b"app.alert('own filter');"),
+                      b"/Filter [/Crypt /FlateDecode] /DecodeParms [<< /Type /CryptFilterDecodeParms /Name /Identity >> null]"),
+        10: pdf_stream(b"app.alert('no name');", b"/Filter /Crypt"),
+        11: b"<< /S /JavaScript /JS 9 0 R /Next << /S /JavaScript /JS 10 0 R >> >>",
+        12: pdf_stream(b"\x01\x00\x0f\x00", b"/Type /XRef /W [1 2 1] /Size 1")})    # never encrypted
+    objects[1] = objects[1].replace(b"/OpenAction 5 0 R", b"/OpenAction [5 0 R 11 0 R]")
+    for kw in ({}, {"strings": "Identity"}, {"files": "Identity"}, {"files": "V2"}, {"metadata": False}):
+        doc, parts = opened(encrypt_pdf(objects, "AES-128", plain=(9, 10), **kw))
+        found_parts = dict(parts)
+        assert found_parts["a.exe"] == b"MZ attached", kw
+        assert all(code in found_parts["javascript.js"] for code in (b"'string'", b"'own filter'", b"'no name'")), kw
+        if "metadata" in kw:
+            assert doc.decode(doc.objects[8], 100) == (b"<x:xmpmeta/>", "")
+        assert doc.decode(doc.objects[12], 100) == (b"\x01\x00\x0f\x00", "")
+
+
+def test_encryption_noticed_however_it_is_written():
+    data = encrypt_pdf(pdf_objects(catalog=OPENING, objects=[js_action(b"app.alert('hidden key');")]), "RC4-128")
+    doc, parts = opened(data.replace(b"/Encrypt ", b"/Encr#79pt "))
+    assert doc.crypt is not None and b"app.alert('hidden key');" in dict(parts)["javascript.js"]
+    assert parts == opened(data)[1] and not doc.notes
+    plain, parts = opened(pdf_document(catalog=OPENING, objects=[js_action(b"app.alert('/Encrypt');")]))
+    assert plain.sealed and not plain.encrypted and b"app.alert('/Encrypt');" in dict(parts)["javascript.js"]
+
+
+def test_only_the_start_of_each_stream_is_decrypted(backend):
+    """To look for programs hidden in streams, zscan decrypts only their first few hundred bytes,
+    unless one begins like a program."""
+    noise = random.Random(5)
+    streams = {5 + i: pdf_stream(noise.randbytes(32768), filters=("FlateDecode",)) for i in range(20)}
+    streams[30] = pdf_stream(zlib.compress(png_rows(benign_pe(), 16, 1)),
+                             b"/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 16 >>")
+    for data in (build_pdf(pdf_objects(objects=streams)), encrypt_pdf(pdf_objects(objects=streams), "AES-128")):
+        doc, parts = opened(data)
+        assert [n for n, _ in parts] == ["object-30.exe"] and dict(parts)["object-30.exe"] == benign_pe()
+    assert doc.decrypted < 50_000      # of 690 KB
+
+
+def test_decryption_limit(monkeypatch):
+    monkeypatch.setattr(pdfcrypt, "_backend", ())
+    monkeypatch.setattr(pdf, "MAX_DECRYPT_PLAIN", 16 << 10)
+    noise = random.Random(6)
+    big = pdf_objects(catalog=EMBEDDED, objects=pdf_attachment(5, b"big.bin", noise.randbytes(40 << 10), filters=()))
+    _, parts = opened(encrypt_pdf(big, "RC4-128"))
+    limit = "zscan decrypts at most 16 KiB of one PDF (256 MiB with the cryptography package installed)"
+    assert parts == [("big.bin", f"encrypted, not read: {limit}")]
+    packed = pdf_objects(catalog=b"/OpenAction 6 0 R", objects={5: object_stream(
+        {6: js_action(b"app.alert('packed');"), 7: b"(" + noise.randbytes(20 << 10).hex().encode() + b")"})})
+    assert opened(encrypt_pdf(packed, "RC4-128"))[1] == [("", f"encrypted: some of it was not checked, because {limit}")]
 
 
 # ---------------------------------------------------------------- the scanner and its limits

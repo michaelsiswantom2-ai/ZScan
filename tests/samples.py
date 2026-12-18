@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import os
+import re
 import struct
 import tarfile
 import zipfile
@@ -1517,16 +1518,22 @@ def build_pdf(objects, root: int = 1, trailer: bytes = b"", tail: bytes = b"",
     return bytes(out) + tail
 
 
-def pdf_document(catalog: bytes = b"", objects=(), page: bytes = b"", text: bytes = b"Hello", **kw) -> bytes:
-    """A one-page document. catalog and page: more entries for those dictionaries; objects: more
-    objects, {number: body} or a list numbered from 5 (1-4 are the catalog, page tree, page, text)."""
+def pdf_objects(catalog: bytes = b"", objects=(), page: bytes = b"", text: bytes = b"Hello") -> dict:
+    """The objects of a one-page document, {number: body}. catalog and page: more entries for those
+    dictionaries; objects: more objects, {number: body} or a list numbered from 5 (1-4 are the
+    catalog, page tree, page and text)."""
     objs = {1: b"<< /Type /Catalog /Pages 2 0 R " + catalog + b" >>",
             2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << "
                b"/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> " + page + b" >>",
             4: pdf_stream(b"BT /F1 24 Tf 72 700 Td (" + text + b") Tj ET", filters=("FlateDecode",))}
     objs.update(objects if isinstance(objects, dict) else enumerate(objects, 5))
-    return build_pdf(objs, **kw)
+    return objs
+
+
+def pdf_document(catalog: bytes = b"", objects=(), page: bytes = b"", text: bytes = b"Hello", **kw) -> bytes:
+    """A one-page document (see pdf_objects); kw: for build_pdf."""
+    return build_pdf(pdf_objects(catalog, objects, page, text), **kw)
 
 
 def object_stream(objects: dict, filters=("FlateDecode",), info: bytes = b"") -> bytes:
@@ -1545,6 +1552,167 @@ def pdf_attachment(num: int, name: bytes, data: bytes, filters=("FlateDecode",),
     num + 1 (the /EmbeddedFile stream)."""
     return {num: b"<< /Type /Filespec /F (%s) /UF (%s) /EF << /F %d 0 R >> %s >>" % (name, name, num + 1, spec),
             num + 1: pdf_stream(data, b"/Type /EmbeddedFile", filters)}
+
+
+# The standard security handler from the writing side (ISO 32000-2, 7.6.4), to make encrypted PDFs.
+# It uses zscan's RC4 and AES, which test_pdfcrypt.py checks against the standards' test vectors;
+# the documents qpdf encrypted (qpdf_samples.py) check the rest independently.
+PDF_ENCRYPTIONS = {     # method: (revision, /V, key bits, crypt filter method)
+    "RC4-40": (2, 1, 40, None), "RC4-40-R3": (3, 2, 40, None), "RC4-128": (3, 2, 128, None), "RC4-128-CF": (4, 4, 128, "V2"),
+    "AES-128": (4, 4, 128, "AESV2"), "AES-256-R5": (5, 5, 256, "AESV3"), "AES-256": (6, 5, 256, "AESV3")}
+_CIPHERS = {"V2": "RC4", "AESV2": "AES-128", "AESV3": "AES-256"}
+_ESCAPED = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
+
+
+def _pdf_strings(body: bytes, seal) -> bytes:
+    """body (a dictionary or other value) with each string in it, (literal) or <hex>, replaced by
+    <seal(its bytes)>."""
+    out, i = bytearray(), 0
+    while i < len(body):
+        if body.startswith((b"<<", b">>"), i):
+            out += body[i:i + 2]
+            i += 2
+        elif body[i:i + 1] == b"<":
+            end = body.index(b">", i)
+            digits = bytes(c for c in body[i + 1:end] if c not in b" \t\r\n")
+            out += b"<" + seal(bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode())).hex().encode() + b">"
+            i = end + 1
+        elif body[i:i + 1] == b"(":
+            raw, depth, i = bytearray(), 1, i + 1
+            while True:
+                c = body[i:i + 1]
+                if c == b"\\":
+                    octal = re.match(rb"[0-7]{1,3}", body[i + 1:i + 4])
+                    if octal:
+                        raw.append(int(octal.group(), 8) & 0xFF)
+                        i += 1 + len(octal.group())
+                        continue
+                    raw += _ESCAPED.get(body[i + 1:i + 2], body[i + 1:i + 2])
+                    i += 2
+                    continue
+                depth += {b"(": 1, b")": -1}.get(c, 0)
+                i += 1
+                if depth == 0:
+                    break
+                raw += c
+            out += b"<" + seal(bytes(raw)).hex().encode() + b">"
+        else:
+            out += body[i:i + 1]
+            i += 1
+    return bytes(out)
+
+
+def encrypt_pdf(objects, method: str = "AES-256", user: bytes = b"", owner: bytes | None = b"owner",
+                trailer: bytes = b"", metadata: bool = True, strings: str | None = None, files: str | None = None,
+                plain=(), gens=None, file_id: bytes = b"\x8f\x03" * 8, **kw) -> bytes:
+    """A PDF of objects ({number: body}, as for build_pdf) encrypted with method (see
+    PDF_ENCRYPTIONS), the /Encrypt dictionary being the object after the last. owner=None: no owner
+    password (before AES-256, the user password is then the owner password too). strings, files: a
+    crypt filter method ("V2", "AESV2", "AESV3") or "Identity" for strings or for attached files
+    instead (revision 4 and later); plain: objects whose stream data is not encrypted (they name a
+    crypt filter of their own); metadata=False: metadata streams are not encrypted either; gens:
+    {number: generation} for objects of a later generation than 0 (at most 9)."""
+    gens = gens or {}
+    from zscan.pdfcrypt import PAD, _hash_r6, aes_cbc_encrypt, rc4
+
+    revision, v, bits, cfm = PDF_ENCRYPTIONS[method]
+    n, p = bits // 8, -3392
+
+    def pad(password):
+        return (password + PAD)[:32]
+
+    if revision <= 4:
+        digest = hashlib.md5(pad(user if owner is None else owner)).digest()
+        for _ in range(50 if revision >= 3 else 0):
+            digest = hashlib.md5(digest).digest()
+        o = pad(user)
+        for i in range(20) if revision >= 3 else (0,):
+            o = rc4(bytes(b ^ i for b in digest[:n]), o)
+        digest = hashlib.md5(pad(user) + o + struct.pack("<i", p) + file_id
+                             + (b"" if revision < 4 or metadata else b"\xff" * 4)).digest()
+        for _ in range(50 if revision >= 3 else 0):
+            digest = hashlib.md5(digest[:n]).digest()
+        key = digest[:n]
+        if revision == 2:
+            u = rc4(key, PAD)
+        else:
+            u = rc4(key, hashlib.md5(PAD + file_id).digest())
+            for i in range(1, 20):
+                u = rc4(bytes(b ^ i for b in key), u)
+            u += bytes(16)
+        settings = b"/O <%s> /U <%s>" % (o.hex().encode(), u.hex().encode())
+    else:
+        key = hashlib.sha256(b"file key " + method.encode()).digest()
+
+        def digest(password, salt, udata=b""):
+            return hashlib.sha256(password + salt + udata).digest() if revision == 5 else _hash_r6(password, salt, udata)
+
+        u = digest(user, b"uvalsalt") + b"uvalsalt" + b"ukeysalt"
+        owner = user if owner is None else owner
+        o = digest(owner, b"ovalsalt", u) + b"ovalsalt" + b"okeysalt"
+        ue = aes_cbc_encrypt(digest(user, b"ukeysalt"), bytes(16), key)
+        oe = aes_cbc_encrypt(digest(owner, b"okeysalt", u), bytes(16), key)
+        perms = aes_cbc_encrypt(key, bytes(16), struct.pack("<i", p) + b"\xff" * 4 + (b"T" if metadata else b"F")
+                                + b"adb" + bytes(4))
+        settings = b"/O <%s> /U <%s> /OE <%s> /UE <%s> /Perms <%s>" % tuple(x.hex().encode() for x in (o, u, oe, ue, perms))
+
+    def seal(data: bytes, num: int, cipher: str) -> bytes:
+        if cipher == "Identity":
+            return data
+        if cipher == "AES-256":
+            k = key
+        else:
+            k = hashlib.md5(key + num.to_bytes(3, "little") + gens.get(num, 0).to_bytes(2, "little")
+                            + (b"sAlT" if cipher == "AES-128" else b"")).digest()[:min(n + 5, 16)]
+        if cipher == "RC4":
+            return rc4(k, data)
+        iv = hashlib.md5(b"iv %d %d" % (num, len(data))).digest()
+        fill = 16 - len(data) % 16
+        return iv + aes_cbc_encrypt(k, iv, data + bytes([fill]) * fill)
+
+    default = _CIPHERS.get(cfm, "RC4")
+    for_strings = _CIPHERS.get(strings, strings) or default
+    for_files = _CIPHERS.get(files, files) or default
+    out = {}
+    for num, body in objects.items():
+        m = re.search(rb">>\s*stream\r?\n", body)
+        head = body[:m.end()] if m else body
+        head = _pdf_strings(head, lambda s, num=num: seal(s, num, for_strings))
+        if m:
+            data = body[m.end():body.rindex(b"\nendstream")]
+            if num not in plain and b"/Type /XRef" not in head and not (b"/Type /Metadata" in head and not metadata):
+                data = seal(data, num, for_files if b"/Type /EmbeddedFile" in head else default)
+            head = re.sub(rb"/Length \d+(?= )", b"/Length %d" % len(data), head)
+            body = head + data + b"\nendstream"
+        else:
+            body = head
+        out[num] = body
+    if revision <= 3:
+        crypt = b"/Filter /Standard /V %d /R %d /Length %d " % (v, revision, bits)
+    else:
+        filters = {b"StdCF": cfm}
+        named = {}
+        for which, choice in ((b"StrF", strings), (b"EFF", files)):
+            if choice == "Identity":
+                named[which] = b"Identity"
+            elif choice:
+                filters[which + b"CF"] = choice
+                named[which] = which + b"CF"
+        table = b" ".join(b"/%s << /CFM /%s /AuthEvent /DocOpen /Length %d >>" % (name, c.encode(), n)
+                          for name, c in filters.items())
+        crypt = (b"/Filter /Standard /V %d /R %d /Length %d /CF << %s >> /StmF /StdCF /StrF /%s "
+                 % (v, revision, bits, table, named.get(b"StrF", b"StdCF")))
+        if b"EFF" in named:
+            crypt += b"/EFF /%s " % named[b"EFF"]
+        if not metadata:
+            crypt += b"/EncryptMetadata false "
+    number = max(out) + 1
+    out[number] = b"<< " + crypt + settings + b" /P %d >>" % p
+    ids = b"<%s>" % file_id.hex().encode()
+    data = build_pdf(out, trailer=b"/Encrypt %d 0 R /ID [%s %s] " % (number, ids, ids) + trailer, **kw)
+    for num, gen in gens.items():
+        data = data.replace(b"\n%d 0 obj\n" % num, b"\n%d %d obj\n" % (num, gen), 1)
+    return data
 
 
 # ---------------------------------------------------------------- pictures, sound, video, fonts
