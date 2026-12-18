@@ -14,10 +14,11 @@ opened in memory, never extracted to disk.
 | Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected archive sent with its password in the message is MED (see "Saved email" below). |
 | PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED (see "PDF files" below). |
+| Pictures, sound, video and fonts | Recognised by their content, not their name (40 kinds: PNG, JPEG, GIF, WebP, HEIC, icons, game textures, MP3, WAV, MP4, MOV, MKV, Windows Media, Flash, TrueType, OpenType and more), and followed to where they really end. A program or archive after that end, or a Windows program stored whole inside, is MED; a program written into the file as base64 text (how current malware loaders hide their next stage in a downloaded picture) is HIGH. Each is taken out and scanned like a file of its own (`photo.jpg!after-end-of-file.exe`). Their compression is not taken for packing (see "Pictures, sound, video and fonts" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
-| Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too |
+| Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too. Not for pictures, sound and video, which are compressed by design, nor for the compressed debug information in Linux programs |
 | Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
 | ELF heuristics (Linux) | Writable+executable segments, entry point outside the executable segments, missing or out-of-file section table, high-entropy code sections, weak import hints (reverse-shell shape, `ptrace`). Uses a small built-in ELF reader (32/64-bit, both byte orders). |
@@ -571,6 +572,40 @@ Warning signs of the document itself:
 Encrypted PDFs are not decrypted yet: their scripts and attached files are listed as not scanned.
 With `--no-unpack` a PDF is read as plain bytes.
 
+### Pictures, sound, video and fonts
+
+A picture is a handy place to hide a program: mail filters and people let pictures through, and a
+picture with something added still opens as a picture. Current malware loaders download a
+harmless-looking photo from a public site and decode their next stage from base64 text inside it.
+
+ZScan recognises 40 kinds of picture, sound, video and font file by their content and works out
+where each really ends: it follows a PNG's chunks to the last one, a JPEG's markers to its end
+marker (stepping over the thumbnail inside), a GIF's blocks to its trailer, the boxes of an MP4,
+MOV or HEIC file, the pages of an Ogg file, the tags of a Flash video, the size in a RIFF (WAV, AVI,
+WebP) or font header, and so on. Phones store more after the picture (an HDR gain map, which is a
+second JPEG, or the video of a motion photo); that is followed too.
+
+What it takes out and scans like a file of its own:
+
+- a program, archive, document or text after the real end (`photo.jpg!after-end-of-file.zip`);
+  other leftovers, such as the extra data some phones and cameras write there, are left alone;
+- a Windows program stored whole inside the file (`photo.png!program-at-4096.exe`);
+- a program or archive written into it as base64 text, forwards or backwards, with or without line
+  breaks (`photo.jpg!base64-at-2316.exe`).
+
+Warning signs:
+
+- a program or archive after the end of the picture, sound, video or font: MED;
+- a Windows program stored inside it: MED;
+- a program written into it as base64 text: HIGH; an archive: MED.
+
+Several of these in one file count once. Media files are compressed by design, so they get no "Very
+high file entropy" warning. The string checks still run on them, one level lower as on other binary
+data, and so do the checks for shortcut, registry and WMI files, which Windows reads however they
+start. MP3, FLAC, TIFF, Photoshop, DDS, MPEG and some other files don't say where they end, so in those only a
+program stored whole inside, or written as base64 text, is found. With `--no-unpack` media files are
+not looked into.
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -841,8 +876,11 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Saved email: 32 real messages from the mail-parser project's tests (newsletters, bounces, deliberately malformed mail, spam, an Outlook `.msg`) | 4 are phishing mails that carry malware (a `.js` in a zip in a zip, twice; an `.exe` in a zip, twice): all 4 suspicious, the other 28 clean. ZScan 0.37 found all 32 clean |
 | Recognising saved mail by its content, on the whole machine (199,751 files, none of them mail) | None taken for mail |
 | `winmail.dat` reader against the tnefparse project's 19 test files | Same attachment names on all 18 it lists (the 19th only holds an attached distribution list), every compressed RTF body unpacks to its stated size with a matching checksum, and all 19 scan clean |
-| PDF files: 139 test documents from the pypdf, pikepdf and pdfx projects (damaged and encrypted files, forms, attachments, a US government form full of JavaScript) | All clean. 2 LOW for scripts that run by themselves, which those documents really have, and 1 LOW for the high entropy of an attached picture |
-| PDF files: all 3,407 manuals in TeX Live's `texlive-latex-extra-doc` (775 MB, some with JavaScript, video, Flash and 3D) | All clean, in 33 s of processor time for the lot; the slowest file (13 MB) takes under a second. LOW only for what is really there: 14 documents whose scripts run by themselves (AcroTeX exercise sheets), 4 with Flash or video, and the high entropy of 16 video and Flash files they carry |
+| PDF files: 139 test documents from the pypdf, pikepdf and pdfx projects (damaged and encrypted files, forms, attachments, a US government form full of JavaScript) | All clean. 2 LOW for scripts that run by themselves, which those documents really have |
+| PDF files: all 3,407 manuals in TeX Live's `texlive-latex-extra-doc` (775 MB, some with JavaScript, video, Flash and 3D) | All clean, in 33 s of processor time for the lot; the slowest file (13 MB) takes under a second. LOW only for what is really there: 14 documents whose scripts run by themselves (AcroTeX exercise sheets), 4 with Flash or video, and the high entropy of the compressed 3D model one carries. The 15 video, Flash, sound and picture files they carry are recognised as such |
+| Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
+| Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
+| "Very high file entropy" on the whole machine | 1,084 warnings with ZScan 0.39, 245 now: the 559 media files and 280 Linux libraries whose debug information is compressed (Ruby's, separate `.debug` files) no longer get one. The rest are compressed data files (git objects, Java modules, browser resource packs) and 2 libraries made mostly of lookup tables |
 | Installer package reader against `bsdtar` | Packages, xar archives (no compression, gzip, bzip2, xz) and cpio archives (odc and newc) made by bsdtar give the same files, and bsdtar reads and verifies the test packages zscan's tests build |
 
 With ZScan 0.7.0, 27 files on that machine were reported as not fully scanned: deliberately
@@ -866,6 +904,7 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - PDF files: encrypted documents are not decrypted, so their scripts and attached files are not
   scanned. Exploits hidden in fonts and images (JBIG2, TIFF, U3D) are not looked for, and images are
   not decoded.
+- Pictures, sound and video: exploits in the picture or sound data itself (a malformed image that attacks the program showing it, like the 2023 WebP flaw) are not looked for, and pictures are not decoded, so data hidden in the pixels is not found. Base64 text cut up by the file's own structure (a GIF comment's 255-byte blocks) is missed.
 - Android apps: the manifest and the files in the APK are checked, but the app's code is not
   decompiled, and code it downloads or decrypts at run time is out of reach.
 - The ML check covers ELF, PDF and APK files only (not Windows programs, scripts or Office files) and

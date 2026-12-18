@@ -25,7 +25,7 @@ from collections import namedtuple
 from typing import Iterator
 
 from . import mail
-from .analysis import Finding, detect_type
+from .analysis import HIDDEN_ARCHIVES, PROGRAM_EXT, PROGRAM_WORDS, Finding, detect_type
 from .archives import Budget, Member
 
 TYPE = "pdf"
@@ -532,12 +532,11 @@ _LAUNCH_PROGRAMS = re.compile(
 _DOCUMENTS = {"pdf", "fdf", "xfdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf",
               "txt", "csv", "htm", "html", "xml", "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "mp3",
               "mp4", "wav", "avi", "mov", "wmv", "mpg", "mpeg"}
-PROGRAMS = {"pe": ".exe", "elf": ".elf", "macho": ".macho", "macho-fat": ".macho"}
+PROGRAMS = PROGRAM_EXT
 _PROGRAM_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
                   b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
-_KIND_WORDS = {"pe": "a Windows program", "elf": "a Linux program", "macho": "a Mac program",
-               "macho-fat": "a Mac program"}
-_TAIL_ARCHIVES = {"zip", "rar", "7z", "gzip", "bzip2", "xz", "zstd", "cab", "iso", "tar"}
+_KIND_WORDS = PROGRAM_WORDS
+_TAIL_ARCHIVES = HIDDEN_ARCHIVES
 _TAIL_KINDS = set(PROGRAMS) | _TAIL_ARCHIVES
 
 

@@ -157,12 +157,13 @@ def make_zip(files, compression=zipfile.ZIP_DEFLATED):
 
 
 def build_elf(*, bits=64, big=False, load_flags=5, entry=None, text=None, imports=(),
-              with_sections=True, shoff_delta=0, etype=2):
+              with_sections=True, shoff_delta=0, etype=2, extra=()):
     """Tiny, non-runnable ELF image for parser tests.
 
     One PT_LOAD segment covers the whole file at 0x400000 with `load_flags`
     (R=4, W=2, X=1, so 5 is the normal read+execute). Sections: null, .text,
-    optionally .dynsym/.dynstr holding `imports` as undefined symbols, .shstrtab.
+    optionally .dynsym/.dynstr holding `imports` as undefined symbols, then
+    `extra` sections given as (name, type, flags, data), and .shstrtab.
     """
     e = ">" if big else "<"
     eh, ph, sh, sym = (64, 56, 64, 24) if bits == 64 else (52, 32, 40, 16)
@@ -191,6 +192,8 @@ def build_elf(*, bits=64, big=False, load_flags=5, entry=None, text=None, import
         dynstr_index = len(secs) + 1
         secs.append((b".dynsym", 11, 2, add(syms), len(syms), dynstr_index, sym))
         secs.append((b".dynstr", 3, 2, add(dynstr), len(dynstr), 0, 0))
+    for name, typ, flags, data in extra:
+        secs.append((name, typ, flags, add(data), len(data), 0, 0))
     shstr = b"\0" + b"".join(s[0] + b"\0" for s in secs[1:]) + b".shstrtab\0"
     shstr_off = add(shstr)
     secs.append((b".shstrtab", 3, 0, shstr_off, len(shstr), 0, 0))
@@ -1542,3 +1545,158 @@ def pdf_attachment(num: int, name: bytes, data: bytes, filters=("FlateDecode",),
     num + 1 (the /EmbeddedFile stream)."""
     return {num: b"<< /Type /Filespec /F (%s) /UF (%s) /EF << /F %d 0 R >> %s >>" % (name, name, num + 1, spec),
             num + 1: pdf_stream(data, b"/Type /EmbeddedFile", filters)}
+
+
+# ---------------------------------------------------------------- pictures, sound, video, fonts
+# Laid out the way each format is, so that ZScan can tell what they are and where they end; the
+# pictures and sounds in them are a few bytes of nothing.
+
+def png_chunk(ctype: bytes, body: bytes) -> bytes:
+    return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", zlib.crc32(ctype + body))
+
+
+def build_png(chunks=(), pixels: bytes | None = None) -> bytes:
+    """A 2x2 PNG; chunks: more (type, body) chunks before the picture data."""
+    raw = pixels if pixels is not None else b"\0\x80\x80\x80\x80\x80\x80" * 2
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + b"".join(png_chunk(t, b) for t, b in chunks) + png_chunk(b"IDAT", zlib.compress(raw))
+            + png_chunk(b"IEND", b""))
+
+
+def jpeg_segment(marker: int, body: bytes) -> bytes:
+    return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
+
+
+def build_jpeg(exif: bytes = b"", comment: bytes = b"", scans: int = 1) -> bytes:
+    """A JPEG's markers in order. exif: an APP1 body (a thumbnail in it has its own start and end
+    markers); scans > 1 makes it progressive. The compressed data has stuffed 0xFF bytes and a
+    restart marker in it, as real ones do."""
+    out = b"\xff\xd8" + jpeg_segment(0xE0, b"JFIF\0\1\1\0\0\1\0\1\0\0")
+    if exif:
+        out += jpeg_segment(0xE1, b"Exif\0\0" + exif)
+    if comment:
+        out += jpeg_segment(0xFE, comment)
+    out += jpeg_segment(0xDB, bytes(65)) + jpeg_segment(0xC2 if scans > 1 else 0xC0, b"\x08\0\x02\0\x02\x01\x01\x11\0")
+    for _ in range(scans):
+        out += (jpeg_segment(0xC4, bytes(17) + b"\0") + jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+                + b"\x12\x34\xff\x00\x56" + b"\xff\xd0" + b"\x78\xff\x00\x9a")
+    return out + b"\xff\xd9"
+
+
+def _gif_blocks(data: bytes) -> bytes:
+    return b"".join(bytes([len(data[i:i + 255])]) + data[i:i + 255] for i in range(0, len(data), 255)) + b"\0"
+
+
+def build_gif(frames: int = 1, comment: bytes = b"") -> bytes:
+    out = b"GIF89a" + struct.pack("<HHBBB", 2, 2, 0x80, 0, 0) + b"\0\0\0\xff\xff\xff"
+    if comment:
+        out += b"\x21\xfe" + _gif_blocks(comment)
+    for _ in range(frames):
+        out += b"\x21\xf9\x04\x00\x0a\x00\x00\x00"
+        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, 2, 2, 0) + b"\x02" + _gif_blocks(b"\x44\x01")
+    return out + b"\x3b"
+
+
+def riff(form: bytes, chunks=(), magic: bytes = b"RIFF") -> bytes:
+    """A RIFF file (WAV, AVI, WebP, animated cursor) of (id, data) chunks."""
+    e = ">" if magic == b"RIFX" else "<"
+    body = form + b"".join(cid + struct.pack(e + "I", len(d)) + d + b"\0" * (len(d) & 1) for cid, d in chunks)
+    return magic + struct.pack(e + "I", len(body)) + body
+
+
+def build_wav(samples: bytes = bytes(64)) -> bytes:
+    return riff(b"WAVE", [(b"fmt ", struct.pack("<HHIIHH", 1, 1, 8000, 8000, 1, 8)), (b"data", samples)])
+
+
+def build_bmp() -> bytes:
+    pixels = bytes(16)
+    dib = struct.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, len(pixels), 2835, 2835, 0, 0)
+    return b"BM" + struct.pack("<IHHI", 14 + len(dib) + len(pixels), 0, 0, 14 + len(dib)) + dib + pixels
+
+
+def build_ico() -> bytes:
+    picture = build_png()
+    return struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 2, 2, 0, 0, 1, 32, len(picture), 22) + picture
+
+
+def box(btype: bytes, body: bytes = b"") -> bytes:
+    """One box of an ISO media file (MP4, MOV, HEIC ...)."""
+    return struct.pack(">I", 8 + len(body)) + btype + body
+
+
+def build_mp4(brand: bytes = b"isom", compatible=(b"isom", b"mp41"), mdat: bytes = bytes(64)) -> bytes:
+    return (box(b"ftyp", brand + b"\0\0\2\0" + b"".join(compatible)) + box(b"moov", box(b"mvhd", bytes(100)))
+            + box(b"mdat", mdat))
+
+
+def _ebml(eid: bytes, body: bytes) -> bytes:
+    return eid + b"\x01" + len(body).to_bytes(7, "big") + body     # an 8-byte size
+
+
+def build_mkv(doctype: bytes = b"webm") -> bytes:
+    header = _ebml(b"\x1a\x45\xdf\xa3", b"\x42\x82" + bytes([0x80 | len(doctype)]) + doctype)
+    return header + _ebml(b"\x18\x53\x80\x67", _ebml(b"\x15\x49\xa9\x66", bytes(16)))
+
+
+def ogg_page(payload: bytes, serial: int = 1, seq: int = 0, flags: int = 0) -> bytes:
+    lacing = bytes([255] * (len(payload) // 255) + [len(payload) % 255])
+    return (b"OggS\0" + bytes([flags]) + struct.pack("<qIII", 0, serial, seq, 0) + bytes([len(lacing)])
+            + lacing + payload)
+
+
+def build_ogg() -> bytes:
+    return ogg_page(b"\x01vorbis" + bytes(22), flags=2) + ogg_page(bytes(300), seq=1, flags=4)
+
+
+def mp3_frames(count: int = 4) -> bytes:
+    """MPEG-1 layer III frames, 128 kbit/s at 44.1 kHz: 417 bytes each."""
+    return (b"\xff\xfb\x90\x00" + bytes(413)) * count
+
+
+def id3_tag(body: bytes = b"TIT2\0\0\0\x05\0\0\x00Song") -> bytes:
+    n = len(body)
+    return b"ID3\x03\x00\x00" + bytes([(n >> 21) & 0x7F, (n >> 14) & 0x7F, (n >> 7) & 0x7F, n & 0x7F]) + body
+
+
+def build_asf() -> bytes:
+    header = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c") + struct.pack("<QIBB", 30, 0, 1, 2)
+    data = bytes.fromhex("3626b2758e66cf11a6d900aa0062ce6c") + struct.pack("<Q", 24 + 26) + bytes(26)
+    return header + data
+
+
+def build_flv() -> bytes:
+    tag = b"\x09" + (5).to_bytes(3, "big") + bytes(7) + bytes(5)
+    return b"FLV\x01\x05\0\0\0\x09" + bytes(4) + tag + struct.pack(">I", len(tag))
+
+
+def build_swf(kind: bytes = b"CWS") -> bytes:
+    body = b"\x78\x00\x05\x5f\x00\x00\x0f\xa0\x00\x00\x18\x01\x00" + bytes(40) + b"\x40\x00\x00\x00"
+    size = struct.pack("<I", 8 + len(body))
+    if kind == b"FWS":
+        return b"FWS\x0a" + size + body
+    if kind == b"ZWS":
+        import lzma
+        packed = lzma.compress(body, lzma.FORMAT_ALONE)
+        return b"ZWS\x0d" + size + struct.pack("<I", len(packed) - 13) + packed[:5] + packed[13:]
+    return b"CWS\x0a" + size + zlib.compress(body)
+
+
+def build_font(magic: bytes = b"\0\1\0\0", base: int = 0) -> bytes:
+    """A TrueType (or with OTTO an OpenType) font: the table directory, then its tables. base: where
+    the font starts in its file (in a collection, table offsets count from the file's start)."""
+    tables = [(b"OS/2", bytes(96)), (b"cmap", bytes(20)), (b"head", bytes(54)), (b"name", bytes(6))]
+    n = len(tables)
+    search = 16 * (1 << (n.bit_length() - 1))
+    out = magic + struct.pack(">HHHH", n, search, n.bit_length() - 1, n * 16 - search)
+    at, body = 12 + 16 * n, b""
+    for tag, data in tables:
+        out += struct.pack(">4sIII", tag, 0, base + at + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    return out + body
+
+
+def build_pfb() -> bytes:
+    text = b"%!PS-AdobeFont-1.0: Test 001\n/FontName /Test def\ncurrentfile eexec\n"
+    binary = bytes(range(256)) * 2
+    return (b"\x80\x01" + struct.pack("<I", len(text)) + text + b"\x80\x02" + struct.pack("<I", len(binary))
+            + binary + b"\x80\x03")

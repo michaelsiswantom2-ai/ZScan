@@ -1,4 +1,5 @@
 """The scanner is pointed at hostile input, so it must never crash on it."""
+import base64
 import bz2
 import gzip
 import lzma
@@ -11,8 +12,9 @@ from zscan.cli import main
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
-from samples import (EICAR, benign_pe, build_elf, build_eml, build_mbox, build_msg, build_tnef, mail_message, make_tar,
-                     make_zip, msg_tree, object_stream, packed_like_pe, pdf_attachment, pdf_document, pdf_stream)
+from samples import (EICAR, benign_pe, build_elf, build_eml, build_jpeg, build_mbox, build_mp4, build_msg, build_png,
+                     build_tnef, mail_message, make_tar, make_zip, msg_tree, object_stream, packed_like_pe,
+                     pdf_attachment, pdf_document, pdf_stream)
 
 SEEDS = {
     "pe": benign_pe(),
@@ -40,6 +42,8 @@ SEEDS = {
                  9: pdf_stream(b"app.alert(unescape('%u9090%u9090'));", filters=("ASCII85Decode", "LZWDecode")),
                  10: pdf_stream(benign_pe(), filters=("FlateDecode",))},
         tail=make_zip({"d.txt": b"x" * 100})),
+    "media": build_jpeg(exif=build_jpeg(), comment=base64.b64encode(benign_pe())) + build_mp4()
+             + build_png(chunks=[(b"prVt", benign_pe())]) + make_zip({"e.com": EICAR}),
 }
 
 

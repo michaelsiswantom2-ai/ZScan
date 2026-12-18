@@ -11,8 +11,9 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, launchd, lnk, macho, macpkg, mail, motw, msc, msi, obfuscation,
-               packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature, smuggling, wmi)
+from . import (analysis, apk, chm, documents, elf, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
+               obfuscation, packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles, signature,
+               smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
@@ -24,6 +25,11 @@ from .yara_engine import YaraEngine, community_dir
 
 MAX_BYTES_DEFAULT = 64 * 1024 * 1024
 BINARY_TYPES = {"pe", "dos", "elf", "macho", "macho-fat"}
+# Binary data: unknown kinds, and pictures, sound, video and fonts. The checks for text-like files a
+# program parses leniently (shortcuts, .reg, .mof) run on these too, since such a file can start like
+# a picture and still work.
+DATA_TYPES = {"data"} | set(media.TYPES)
+TEXT_OR_DATA = {"text", "script"} | DATA_TYPES
 # File types worth spending a slow VirusTotal lookup on even when they look clean.
 VT_TYPES = BINARY_TYPES | {"script", "ole", "pdf"} | ARCHIVE_TYPES | set(UNSUPPORTED_ARCHIVES)
 ARCHIVE_SEP = "!"   # shown as outer.zip!inner/file.exe
@@ -332,7 +338,7 @@ class Scanner:
         skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (
             self.unpack and (rep.file_type in CONTAINER_TYPES or mail_kind == "msg"))
         strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
-        if rep.file_type in BINARY_TYPES or rep.file_type == "data":
+        if rep.file_type in BINARY_TYPES or rep.file_type in DATA_TYPES:
             # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
             # mention Invoke-Expression), and so do binary data files such as databases and
             # caches (Windows' WMI repository names the Run key), so string hits count less.
@@ -356,15 +362,15 @@ class Scanner:
             f += documents.rtf_findings(data)
         elif rep.file_type == "lnk":
             f += lnk.lnk_findings(data)
-        if rep.file_type in ("text", "script", "data") and rep.size <= shellfiles.MAX_SIZE:
+        if rep.file_type in TEXT_OR_DATA and rep.size <= shellfiles.MAX_SIZE:
             f += shellfiles.findings(data)
-        if rep.file_type in ("text", "script", "data") and rep.size <= msc.MAX_SIZE:
+        if rep.file_type in TEXT_OR_DATA and rep.size <= msc.MAX_SIZE:
             f += msc.findings(data)
         if rep.file_type in ("text", "script"):
             f += packages.findings(rep.path, data)
-        if rep.file_type in ("text", "script", "data") and rep.size <= regfile.MAX_SIZE:
+        if rep.file_type in TEXT_OR_DATA and rep.size <= regfile.MAX_SIZE:
             f += regfile.findings(data)
-        if rep.file_type in ("text", "data") and rep.size <= launchd.MAX_SIZE:
+        if (rep.file_type == "text" or rep.file_type in DATA_TYPES) and rep.size <= launchd.MAX_SIZE:
             f += launchd.findings(data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
@@ -377,10 +383,16 @@ class Scanner:
             f += found
             rep.unscanned += notes
         # Whole-file entropy matters mostly for executables; compressed formats
-        # (zip, gzip, pdf streams) are naturally near 8.0.
+        # (zip, gzip, pdf streams, pictures, sound and video) are naturally near 8.0.
         # A self-extracting archive or PyInstaller bundle is compressed by design and its files are
-        # scanned one by one, so only the program in front of it counts here.
-        entropy = round(analysis.shannon_entropy(data[:extra.start]), 3) if sfx else rep.entropy
+        # scanned one by one, so only the program in front of it counts here; nor does the
+        # compressed debug information a Linux program never loads.
+        if sfx:
+            entropy = round(analysis.shannon_entropy(data[:extra.start]), 3)
+        elif rep.file_type == "elf" and rep.entropy > 7.5:
+            entropy = round(elf.entropy(data), 3)
+        else:
+            entropy = rep.entropy
         if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "macho", "macho-fat", "data", "script"):
             f.append(Finding("entropy", "Very high file entropy", 2,
                              f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
@@ -409,6 +421,8 @@ class Scanner:
                                      "contents not scanned (format not supported)")
             elif extra is not None:
                 self._appended(rep, data, extra, budget, depth)
+            elif rep.file_type in media.TYPES:
+                self._media(rep, data, budget, depth)
             if rep.file_type == "ole" and msi.is_msi(data):
                 # Installer package: its cabinets and the scripts and programs of its custom actions.
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
@@ -420,7 +434,7 @@ class Scanner:
                 self._smuggled(rep, data, budget, depth)
             if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
                 self._scriptlet(rep, data, budget, depth)
-            if rep.file_type in ("text", "script", "data") and rep.size <= wmi.MAX_SIZE:
+            if rep.file_type in TEXT_OR_DATA and rep.size <= wmi.MAX_SIZE:
                 self._mof(rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
@@ -440,6 +454,19 @@ class Scanner:
         doc = pdf.Pdf(data)
         self._unpack(rep, data, budget, depth, members=doc.members(budget))
         rep.findings += doc.findings(rep.path, rep.children)
+
+    def _media(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """A picture, sound, video or font: the programs and archives hidden in it."""
+        try:
+            look = media.Media(data, rep.file_type)
+        except Exception as e:  # noqa: BLE001 - a hostile file must not stop the scan
+            rep.unscanned.append(f"{media.TYPES[rep.file_type]} unreadable ({type(e).__name__}): "
+                                 "not checked for hidden programs")
+            return
+        if look.hidden:
+            self._unpack(rep, data, budget, depth, members=look.members(budget))
+        rep.findings += look.found
+        rep.unscanned += look.notes
 
     def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """Files a web page carries as base64 for its script to save (HTML smuggling)."""
