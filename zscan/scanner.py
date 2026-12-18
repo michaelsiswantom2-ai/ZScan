@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, documents, elf, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
-               obfuscation, officecrypt, packages, pdf, phishing, pyinstaller, regfile, scriptlet, shellfiles,
-               signature, smuggling, wmi)
+               obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
+               shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNLOCKED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
@@ -34,6 +34,9 @@ TEXT_OR_DATA = {"text", "script"} | DATA_TYPES
 VT_TYPES = BINARY_TYPES | {"script", "ole", "pdf"} | ARCHIVE_TYPES | set(UNSUPPORTED_ARCHIVES)
 ARCHIVE_SEP = "!"   # shown as outer.zip!inner/file.exe
 CONTAINER_TYPES = ARCHIVE_TYPES     # members get their own scan once unpacked
+# Files that can carry more files. One found inside a document's embedded objects counts as a level
+# of nesting, as in archives; any other file there is part of the document and scanned at its depth.
+NESTING_TYPES = ARCHIVE_TYPES | {"ole", "rtf"}
 
 # Windows marks files whose contents live elsewhere, such as OneDrive "online-only" files.
 # Reading one makes Windows download it, so a whole-drive scan could pull an entire cloud
@@ -443,6 +446,8 @@ class Scanner:
                 for name, source in macros.modules:
                     rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
                                                            budget, depth + 1))
+        if rep.file_type in ("ole", "rtf") and mail_kind != "msg":     # mail.py takes out what an Outlook item carries
+            self._objects(rep, data, budget, depth)
         return rep
 
     def _mail(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str) -> None:
@@ -474,6 +479,27 @@ class Scanner:
             rep.findings += documents.biff_xlm_findings(doc.workbook, decrypted=True)
         rep.findings += doc.found
         rep.unscanned += doc.notes
+
+    def _objects(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
+        """Objects embedded in an Office document or RTF. The files packaged in it are part of the
+        document and scanned at its depth, except an OLE file, RTF or archive, which counts as a level
+        of nesting; Equation Editor data is checked even when nothing is unpacked."""
+        objects = oleobjects.Objects(data, rep.file_type)
+        nested = []
+        for m in objects.members(budget):
+            if not self.unpack:
+                continue
+            if m.data is None:
+                rep.unscanned.append(f"{m.name}: {m.note}")
+            elif analysis.detect_type(m.data) in NESTING_TYPES:
+                nested.append(m)
+            else:
+                rep.children.append(self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth))
+        if nested:
+            self._unpack(rep, data, budget, depth, members=iter(nested))
+        rep.findings += objects.found
+        if self.unpack:
+            rep.unscanned += objects.notes
 
     def _media(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """A picture, sound, video or font: the programs and archives hidden in it."""

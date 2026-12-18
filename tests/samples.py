@@ -330,23 +330,32 @@ def ovba_compress(data: bytes) -> bytes:
     return bytes(out)
 
 
+class Storage(dict):
+    """A storage for build_cfb that names the class of object it holds."""
+
+    def __init__(self, items=(), clsid: bytes = b"\0" * 16):
+        super().__init__(items)
+        self.clsid = clsid
+
+
 def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
-    """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages).
-    Streams under 4096 bytes go in the mini stream (64-byte sectors), as in real files."""
+    """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages; a Storage
+    gives its class id). Streams under 4096 bytes go in the mini stream (64-byte sectors), as in
+    real files."""
     SECT, MINI, CUTOFF = 512, 64, 4096
     END, FREE, FATSECT, NONE = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
-    entries = []        # [name, type, data, children]
+    entries = []        # [name, type, data, children, class id]
 
     def add(name, value):
         idx = len(entries)
         if isinstance(value, dict):
-            entries.append([name, 1, None, []])
+            entries.append([name, 1, None, [], getattr(value, "clsid", b"\0" * 16)])
             for k in sorted(value, key=lambda n: (len(n), n.upper())):
                 entries[idx][3].append(add(k, value[k]))
         else:
-            entries.append([name, 2, value, []])
+            entries.append([name, 2, value, [], b"\0" * 16])
         return idx
-    entries.append(["Root Entry", 5, None, []])
+    entries.append(["Root Entry", 5, None, [], root_clsid])
     for k in sorted(tree, key=lambda n: (len(n), n.upper())):
         entries[0][3].append(add(k, tree[k]))
     sectors, fat, starts = [], [], {}
@@ -376,7 +385,7 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
         mini_fat += [FREE] * (-len(mini_fat) % 128)
         mini_fat_start = chain(struct.pack(f"<{len(mini_fat)}I", *mini_fat))
     dirs = b""
-    for i, (name, typ, data, kids) in enumerate(entries):
+    for i, (name, typ, data, kids, clsid) in enumerate(entries):
         raw = (name.encode("utf-16-le") + b"\0\0").ljust(64, b"\0")
         child = kids[0] if kids else NONE
         right = NONE
@@ -388,7 +397,7 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
         start = starts.get(i, END)
         size = len(mini) if i == 0 else len(data) if data else 0
         dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
-        dirs += (root_clsid if i == 0 else b"\0" * 16) + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
+        dirs += clsid + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
     dir_start = chain(dirs)
     nfat = 1
     while (len(sectors) + nfat) > nfat * 128:
@@ -1286,13 +1295,77 @@ def compress_rtf(text: bytes) -> bytes:
 MSG_CLSID = bytes.fromhex("0b0d020000000000c000000000000046")
 
 
-def ole10_native(label: str, data: bytes) -> bytes:
-    """An OLE Package object's "\\x01Ole10Native" stream: a file someone dragged into a message."""
-    path = f"C:\\Users\\me\\Desktop\\{label}".encode()
-    temp = f"C:\\Users\\me\\AppData\\Local\\Temp\\{label}".encode() + b"\0"
-    body = (struct.pack("<H", 2) + label.encode() + b"\0" + path + b"\0" + struct.pack("<I", 0x00030000)
-            + struct.pack("<I", len(temp)) + temp + struct.pack("<I", len(data)) + data)
-    return struct.pack("<I", len(body)) + body
+def ole10_native(label: str, data: bytes, temp: str | None = None, wide: bool = False, sized: bool = True) -> bytes:
+    """An OLE Package object's "\\x01Ole10Native" stream: a file someone dragged into a message or
+    document. temp: the name it is saved under when opened (the label's by default); wide: add the
+    Unicode copies of the names that Office 2007 and later write; sized: start with the size of
+    the rest, as the stream does (an RTF object's native data doesn't)."""
+    temp = temp or label
+    path = f"C:\\Users\\me\\Desktop\\{label}"
+    temp_path = f"C:\\Users\\me\\AppData\\Local\\Temp\\{temp}"
+    t = temp_path.encode("cp1252", "replace") + b"\0"
+    body = (struct.pack("<H", 2) + label.encode("cp1252", "replace") + b"\0" + path.encode("cp1252", "replace")
+            + b"\0" + struct.pack("<I", 0x00030000) + struct.pack("<I", len(t)) + t
+            + struct.pack("<I", len(data)) + data)
+    if wide:
+        for text in (temp_path, label, path):
+            body += struct.pack("<I", len(text)) + text.encode("utf-16-le")
+    return struct.pack("<I", len(body)) + body if sized else body
+
+
+PACKAGE_CLSID = bytes.fromhex("0c00030000000000c000000000000046")     # {0003000C-0000-0000-C000-000000000046}
+EQUATION_CLSID = bytes.fromhex("02ce020000000000c000000000000046")    # {0002CE02-0000-0000-C000-000000000046}
+
+
+def package_object(label: str, data: bytes, **kw) -> Storage:
+    """The storage of an OLE Package object holding a file, as Word keeps it under ObjectPool."""
+    return Storage({"\x01Ole10Native": ole10_native(label, data, **kw), "\x03ObjInfo": b"\x00\x00\x03\x00\x0d\x00"},
+                   clsid=PACKAGE_CLSID)
+
+
+def equation_native(mtef: bytes) -> bytes:
+    """An Equation Editor object's "Equation Native" stream: a 28-byte EQNOLEFILEHDR, then MTEF."""
+    return struct.pack("<HIHI", 28, 0x00020000, 0xC1C6, len(mtef)) + bytes(16) + mtef
+
+
+def equation_object(mtef: bytes) -> Storage:
+    return Storage({"Equation Native": equation_native(mtef)}, clsid=EQUATION_CLSID)
+
+
+def ole1_object(cls: str, native: bytes, fmt: int = 2) -> bytes:
+    """An OLE 1.0 object as an RTF \\objdata carries it: version, format (2: embedded), class,
+    topic and item names, then the native data with its size first."""
+    def name(text: str) -> bytes:
+        raw = text.encode() + b"\0" if text else b""
+        return struct.pack("<I", len(raw)) + raw
+    return struct.pack("<II", 0x0501, fmt) + name(cls) + name("") + name("") + struct.pack("<I", len(native)) + native
+
+
+def rtf_object(obj: bytes, objclass: str = "", width: int = 128, extra: bytes = b"") -> bytes:
+    """An RTF document with one embedded object; obj is the OLE 1.0 object, written as hex in lines
+    of width digits, with extra after the control word."""
+    digits = obj.hex()
+    lines = "\n".join(digits[i:i + width] for i in range(0, len(digits), width)).encode()
+    cls = b"{\\*\\objclass " + objclass.encode() + b"}" if objclass else b""
+    return (b"{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\pard See the object below.\\par"
+            b"{\\object\\objemb" + cls + b"\\objw1440\\objh720{\\*\\objdata" + extra + b"\n" + lines
+            + b"\n}{\\result{\\pict\\wmetafile8 0100}}}\\par}")
+
+
+def ppt_record(rtype: int, body: bytes, instance: int = 0, version: int = 0) -> bytes:
+    return struct.pack("<HHI", instance << 4 | version, rtype, len(body)) + body
+
+
+def build_ppt(objects=(), compress: bool = True) -> bytes:
+    """A PowerPoint 97-2003 file whose "PowerPoint Document" stream holds an ExOleObjStg record for each
+    object (an OLE file), zlib-compressed as PowerPoint writes it, after a document container."""
+    records = ppt_record(0x03E8, ppt_record(0x03E9, bytes(40)), version=0xF)       # Document, DocumentAtom
+    for cfb in objects:
+        if compress:
+            records += ppt_record(0x1011, struct.pack("<I", len(cfb)) + zlib.compress(cfb), instance=1)
+        else:
+            records += ppt_record(0x1011, cfb)
+    return build_cfb({"PowerPoint Document": records, "Current User": bytes(20)})
 
 
 def msg_tree(subject="Invoice 4471", sender=("Accounts", "billing@example.com"),
