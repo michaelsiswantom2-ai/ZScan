@@ -10,6 +10,7 @@ import os
 import re
 import struct
 import tarfile
+import uuid
 import zipfile
 import zlib
 
@@ -1339,6 +1340,85 @@ def ole1_object(cls: str, native: bytes, fmt: int = 2) -> bytes:
         raw = text.encode() + b"\0" if text else b""
         return struct.pack("<I", len(raw)) + raw
     return struct.pack("<II", 0x0501, fmt) + name(cls) + name("") + name("") + struct.pack("<I", len(native)) + native
+
+
+def guid_bytes(clsid: str) -> bytes:
+    """A class ID as OLE stores it: its first three parts little-endian."""
+    return uuid.UUID(clsid).bytes_le
+
+
+URL_MONIKER = "79EAC9E0-BAF9-11CE-8C82-00AA004BA90B"
+FILE_MONIKER = "00000303-0000-0000-C000-000000000046"
+ITEM_MONIKER = "00000304-0000-0000-C000-000000000046"
+COMPOSITE_MONIKER = "00000309-0000-0000-C000-000000000046"
+NEW_MONIKER = "ECABAFC6-7F19-11D2-978E-0000F8757E2A"
+SOAP_MONIKER = "ECABB0C7-7F19-11D2-978E-0000F8757E2A"
+SCRIPT_MONIKER = "06290BD3-48AA-11D2-8432-006008C3FBFC"
+STDOLELINK_CLSID = guid_bytes("00000300-0000-0000-C000-000000000046")
+
+
+def url_moniker(url: str, serial: bool = True) -> bytes:
+    """MS-OSHARED 2.3.7.6: its length, the URL in UTF-16 with its NUL, then (as Windows writes it)
+    a serial GUID, a version and flags."""
+    text = url.encode("utf-16-le") + b"\0\0"
+    tail = guid_bytes("F4815879-1D3B-487F-AF2C-825DC4852763") + struct.pack("<II", 0, 0) if serial else b""
+    return guid_bytes(URL_MONIKER) + struct.pack("<I", len(text) + len(tail)) + text + tail
+
+
+def file_moniker(path: str, anti: int = 0, wide: bool = True, extra: bytes = b"") -> bytes:
+    """MS-OSHARED 2.3.7.8: the path in the ANSI code page, then in a block of UTF-16 (extra: the
+    further blocks Windows adds after it, for link tracking)."""
+    ansi = path.encode("cp1252", "replace") + b"\0"
+    body = struct.pack("<HI", anti, len(ansi)) + ansi + struct.pack("<HH", 0xFFFF, 0xDEAD) + bytes(20)
+    if wide:
+        uni = path.encode("utf-16-le")
+        block = struct.pack("<IH", len(uni), 3) + uni + extra
+        body += struct.pack("<I", len(block)) + block
+    else:
+        body += struct.pack("<I", 0)
+    return guid_bytes(FILE_MONIKER) + body
+
+
+def item_moniker(item: str, delimiter: str = "!") -> bytes:
+    """MS-OSHARED 2.3.7.5: a delimiter and an item (a range in a workbook, say), each with its length."""
+    d, i = delimiter.encode() + b"\0", item.encode() + b"\0"
+    return guid_bytes(ITEM_MONIKER) + struct.pack("<I", len(d)) + d + struct.pack("<I", len(i)) + i
+
+
+def composite_moniker(*monikers: bytes) -> bytes:
+    return guid_bytes(COMPOSITE_MONIKER) + struct.pack("<I", len(monikers)) + b"".join(monikers)
+
+
+def moniker(clsid: str, data: bytes = b"") -> bytes:
+    """A moniker of another kind: its class ID, then its data."""
+    return guid_bytes(clsid) + data
+
+
+def ole_link_stream(absolute: bytes, relative: bytes = b"", flags: int = 1, reserved: bytes = b"") -> bytes:
+    """MS-OLEDS 2.3.3: a linked object's \\x01Ole stream. Each moniker stream has its size first,
+    counting the size's own 4 bytes (0: there is none)."""
+    def sized(m: bytes) -> bytes:
+        return struct.pack("<I", len(m) + 4) + m if m else struct.pack("<I", 0)
+    head = struct.pack("<IIII", 0x02000001, flags, 1, 0) + sized(reserved)
+    tail = (struct.pack("<i", -1) + guid_bytes("00020906-0000-0000-C000-000000000046") + struct.pack("<I", 0)
+            + struct.pack("<I", 0xFFFFFFFF) + bytes(24))
+    return head + sized(relative) + sized(absolute) + tail
+
+
+def link_object(absolute: bytes, relative: bytes = b"", **kw) -> Storage:
+    """A linked object's storage, as Word keeps it under ObjectPool (and as the root of the OLE file
+    in an RTF "OLE2Link" object)."""
+    return Storage({"\x01Ole": ole_link_stream(absolute, relative, **kw), "\x03ObjInfo": b"\x00\x00\x03\x00\x01\x00"},
+                   clsid=STDOLELINK_CLSID)
+
+
+def ole1_link(cls: str, topic: str, item: str = "") -> bytes:
+    """An OLE 1.0 linked object (MS-OLEDS 2.2.6), as an RTF \\objdata carries it: version, format 1,
+    class, topic (the file or address it reads), item, network name, reserved, update option."""
+    def name(text: str) -> bytes:
+        raw = text.encode() + b"\0" if text else b""
+        return struct.pack("<I", len(raw)) + raw
+    return struct.pack("<II", 0x0501, 1) + name(cls) + name(topic) + name(item) + name("") + struct.pack("<II", 0, 1)
 
 
 def rtf_object(obj: bytes, objclass: str = "", width: int = 128, extra: bytes = b"") -> bytes:

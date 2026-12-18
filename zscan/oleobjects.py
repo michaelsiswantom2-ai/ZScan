@@ -15,6 +15,8 @@ out and checks them, without opening or running anything:
   (CVE-2018-0798) runs the sender's code. Microsoft removed the program in 2018, but documents
   exploiting it are still among the most sent. The data is followed record by record (MTEF
   version 3) and those shapes are flagged.
+- Linked objects, which point at a file or a web address instead of carrying their data
+  (CVE-2017-0199 and its relatives): see olelinks.py.
 
 Where objects live:
 - .doc: storages under ObjectPool; .xls: root storages named MBD########; Office 2007+:
@@ -35,6 +37,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterator
 
+from . import olelinks
 from .analysis import Finding, detect_type
 from .archives import Budget, Member, name_tricks
 
@@ -368,6 +371,7 @@ class Objects:
         self.found: list[Finding] = []
         self.notes: list[str] = []
         self.equations: list[tuple[str, Equation]] = []
+        self.links: list[tuple[str, list]] = []          # (where, the monikers of each source)
         self.count = 0
         self._limit = 64 << 20
 
@@ -387,6 +391,7 @@ class Objects:
         for severity, title, detail in name_tricks(names):
             self.found.append(Finding("document", title, severity, detail))
         self._equation_findings()
+        self._link_findings()
 
     def _more(self) -> bool:
         """Count one more object; False once there are too many to look at."""
@@ -409,6 +414,9 @@ class Objects:
             low = path[-1].lower()
             if low == "powerpoint document":
                 yield from self._ppt(ole, path)
+                continue
+            if low == "\x01ole":
+                self._link_stream(ole, path)
                 continue
             if low not in _OBJECT_STREAMS or not self._more():
                 continue
@@ -465,7 +473,35 @@ class Objects:
             if blob is None:
                 self.notes.append(f"PowerPoint object at {offset}: too large or damaged, not scanned")
             else:
+                self._peek_links(blob, f"Object {self.count}")
                 yield f"Object {self.count}", blob, None
+
+    def _link_stream(self, ole, path: list, prefix: str = "") -> None:
+        """A linked object's sources, from its \\x01Ole stream (an embedded object's has 20 bytes)."""
+        try:
+            if ole.get_size(path) <= 20 or len(self.links) >= MAX_OBJECTS:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        raw = self._read(ole, path)
+        chains = olelinks.ole_links(raw) if raw is not None else []
+        if chains:
+            self.links.append(("/".join(([prefix] if prefix else []) + path[:-1]), chains))
+
+    def _peek_links(self, cfb: bytes, prefix: str) -> None:
+        """Links in an OLE file the document carries (a PowerPoint or RTF object): reported on the
+        document, which fetches them when it opens, as well as on the object."""
+        try:
+            ole = olefile.OleFileIO(cfb)
+            streams = ole.listdir(streams=True, storages=False)
+        except Exception:  # noqa: BLE001 - a damaged one: look for monikers by their class IDs
+            chains = olelinks.carve(cfb)
+            if chains:
+                self.links.append((prefix, chains))
+            return
+        for path in streams:
+            if path[-1].lower() == "\x01ole":
+                self._link_stream(ole, path, prefix)
 
     # RTF
 
@@ -479,11 +515,21 @@ class Objects:
                 self.notes.append(f"{name}: object data too large or too broken up, not fully read")
             obj = ole1(raw)
             if obj is None:
+                linked = olelinks.ole1_link(raw)            # an OLE 1.0 link: the topic is its source
+                if linked and linked[1]:
+                    self.links.append((f"{name} ({linked[0]})" if linked[0] else name,
+                                       [[olelinks.Link("file", linked[1])]]))
                 continue
             cls, native, _size = obj
             if native[:8] == OLE_MAGIC:
+                self._peek_links(native, name)
                 yield name, native, None
-            elif cls.lower() == "package":
+                continue
+            if cls.lower() == "ole2link":                   # a linked object, its OLE file damaged
+                chains = olelinks.carve(native)
+                if chains:
+                    self.links.append((name, chains))
+            if cls.lower() == "package":
                 found = packaged(native, sized=False)
                 if found is not None:
                     yield f"{name}/{found.names[0] if found.names else 'packaged file'}", found.data, found
@@ -554,3 +600,8 @@ class Objects:
         if old:
             detail += f"; {old} in another format version, not checked"
         self.found.append(Finding("document", "Equation Editor object", 1, detail))
+
+    def _link_findings(self) -> None:
+        for where, chains in self.links:
+            for severity, title, detail in olelinks.rate(where, chains):
+                self.found.append(Finding("document", title, severity, detail, group=olelinks.LINKED))

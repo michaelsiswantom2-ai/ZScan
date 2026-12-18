@@ -25,7 +25,7 @@ opened in memory, never extracted to disk.
 | Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
 | Mac installers and launch items | Mac installer packages (`.pkg`) are unpacked down to the files they install and the scripts they run as root; Installer JavaScript that runs programs as soon as the package is opened is MED, HIGH when it runs a shell, a download or a decoder, and install scripts that download and run code or run encoded commands are MED. Launch agents and daemons (the property lists that make macOS start a program by itself, XML or binary) are MED when they start a program from a temporary, shared or hidden folder, load a library into the program, or pose as part of macOS, and HIGH when they run a command that downloads or decodes code (see "Mac installer packages and launch items" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
-| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
+| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Linked objects are read too: one that loads from a web address or another computer (CVE-2017-0199), or from a local file that runs code, is HIGH, and a SOAP, script or "new" moniker (CVE-2017-8759, CVE-2017-8570) is CRIT (see "Linked objects"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
@@ -711,6 +711,36 @@ objects are looked at in one file. Outlook items (`.msg`) are left to the mail c
 out the files packaged in them itself. With `--no-unpack`, the packaged files are not scanned, but
 the findings on the document (a packaged script, an Equation Editor exploit) are still made.
 
+### Linked objects
+
+An OLE object can be linked instead of embedded: it keeps where its data comes from (a file or a
+web address), and Office fetches it to update the object, often as the document opens. Some of the
+most sent exploit documents work this way. CVE-2017-0199 documents link to a web address whose
+server answers with an HTML application, which Windows runs. CVE-2017-8570 documents combine a link
+to a scriptlet with a "new" moniker that runs it. CVE-2017-8759 documents use the SOAP moniker,
+which builds and runs code from a description it downloads. A link to a share on another computer
+(`\\server\share`) also makes Windows send that computer the user's sign-in hash.
+
+ZScan reads the link of every object it finds (see "Embedded objects"), without fetching anything:
+the monikers in the object's `\x01Ole` stream (MS-OLEDS 2.3.3; URL, file, composite and item
+monikers, MS-OSHARED 2.3.7) and the source of an RTF document's OLE 1.0 links.
+
+| The link points to | Finding |
+|---|---|
+| A web address (`http:`, `https:`, `ftp:`, `ms-word:` ...) or a file on another computer (a UNC or WebDAV path, `file://server/`) | HIGH: `Document fetches a remote object when opened` |
+| A handler that runs code (`mhtml:`, `ms-msdt:`, `script:`, `javascript:` ...) | CRIT: `Document opens an exploit-style link when loaded`, as for Office 2007+ files |
+| A SOAP, script or "new" moniker | CRIT: `OLE link exploit (CVE-2017-8759)`, `(CVE-2017-0199)` or `(CVE-2017-8570)` |
+| A local file that runs code or is a program (`task.sct`, `update.exe`) | HIGH: `Document object is linked to a file that runs code` |
+| More than 64 monikers in one link (no real link needs more; padding could hide where it leads) | MED: `Document object has a link too complex to read` |
+| A moniker of a kind documents don't normally use | LOW |
+| A local document (a chart linked to a workbook, say) | INFO |
+
+The document names what it fetches (`invoice.rtf`: `Object 1: http://203.0.113.7/invoice.hta`),
+even with `--no-unpack`, and so does the object inside it (`invoice.rtf!Object 1`). Office uses a
+link's relative source when there is one, so both the relative and the absolute source are checked.
+Several links in one document count once. When an RTF object's OLE file is damaged, the monikers
+are found by their class IDs.
+
 ### Pictures, sound, video and fonts
 
 A picture is a handy place to hide a program: mail filters and people let pictures through, and a
@@ -1000,7 +1030,7 @@ themselves were checked the other way round: LibreOffice and msoffcrypto-tool op
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files and exploit-shaped (but inert) Equation Editor data, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data and links of every kind, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -1035,6 +1065,7 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | 19 files encrypted with `VelvetSweatshop` (Agile) whose settings are written in unusual ways: a `>` inside a value, settings written twice (before and after the real ones, nested, in another namespace), UTF-16 without a byte order mark, no namespace, junk after the settings or their end tags missing | LibreOffice 24.2 opens 12 of them without asking for a password; ZScan decrypts all 19 to the document that was encrypted |
 | Embedded objects: the 49 test documents of the oletools project's `oleobj` tests (Word, Excel and PowerPoint in every old and new format, templates and add-ins, OpenDocument, Unicode file names; 33 carry a packaged file, 13 link to a remote object) | All 33 packaged files come out with the contents and names oletools expects (their real Unicode names, where Office stored them). The 4 documents carrying `calc.exe` or a shortcut are now flagged (ZScan 0.44 found them clean); the other 32 are clean, and the 13 links are flagged as before |
 | Embedded objects that LibreOffice 24.2 wrote: a packaged file saved in `.doc`, `.docx`, `.xls`, `.ppt` and `.pptx`, and 12 Math formulas saved as Equation Editor objects in `.doc`, `.xls` and `.ppt` | The packaged file comes out of every one, and all 12 equations are followed cleanly to their end, a 3 x 3 matrix among them. (LibreOffice writes an embellishment record in 3 bytes, where the MTEF specification gives 2; ZScan accepts both) |
+| Linked objects: the example in Microsoft's specification (MS-OLEDS 3.2, an object linked to an Excel workbook by file monikers, with a Windows link-tracking block), and a CVE-2017-0199-shaped RTF built from the specification | ZScan reads the example's relative and absolute sources (`..\test.xls`, `E:\oleds\excel\test.xls`) and notes the link as INFO. On the RTF, the oletools project's `rtfobj` agrees: an `OLE2Link` object of class StdOleLink, and the same address. The 104 documents of oletools' test set give exactly the results of ZScan 0.45 (they hold no linked objects), and LibreOffice's objects (20-byte `\x01Ole` streams) are not taken for links |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -1062,9 +1093,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   embedded Word document, say) are listed as not scanned. Links are not followed, so a file a
   message only links to is not seen.
 - Embedded objects: Equation Editor data is checked only in MTEF version 3, the format the Equation
-  Editor itself writes. Linked objects (which load their content from a file or address when the
-  document opens) are not looked at, and neither are Word's XML formats (Flat OPC and Word 2003
-  XML), which carry their objects and macros as base64.
+  Editor itself writes. Word's XML formats (Flat OPC and Word 2003 XML), which carry their objects
+  and macros as base64, are not opened.
+- Linked objects: what a link would load is not fetched, so it is not checked. Links kept outside an
+  object are not read: a PowerPoint 97-2003 file's link records and Word's `LINK` and `DDE` fields.
 - PDF files: documents that need a password to open (unless the message carrying them gives it),
   or that are encrypted with certificates or a security handler other than the standard one, are
   not decrypted, so their scripts and attached
