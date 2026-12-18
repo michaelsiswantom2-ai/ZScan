@@ -16,7 +16,7 @@ from . import (analysis, apk, chm, documents, elf, launchd, lnk, macho, macpkg, 
                smuggling, wmi)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
-from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
+from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNLOCKED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
                        iter_members, name_tricks)
 from .config import cache_dir
 from .elf import elf_findings
@@ -560,14 +560,17 @@ class Scanner:
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, skipped, names = [], [], []
+        encrypted, opened, skipped, names = [], [], [], []
         for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
             if m.name:
                 names.append(m.name)
             if m.encrypted:
                 encrypted.append(m.name)
-            elif m.bomb:
+                if m.data is None:
+                    continue
+                opened.append((m.name, m.password))     # opened with a password the message gives
+            if m.bomb:
                 rep.findings.append(Finding("archive", "Possible zip bomb", m.bomb, label, group=ZIP_BOMB))
                 skipped.append(label)
             elif m.data is None:
@@ -583,8 +586,13 @@ class Scanner:
             rep.findings.append(Finding("archive", ENCRYPTED, 3,
                                         f"{len(named)} encrypted, e.g. {named[0]}" if named
                                         else "even the member names are encrypted"))
-            rep.unscanned.append(f"{len(named)} password-protected member(s) could not be opened" if named
-                                 else "password-protected: not even the member names could be read")
+            if not named:
+                rep.unscanned.append("password-protected: not even the member names could be read")
+            elif len(named) > len(opened):
+                rep.unscanned.append(f"{len(named) - len(opened)} password-protected member(s) could not be opened")
+        if opened:
+            rep.findings.append(Finding("archive", UNLOCKED, 1, f"{len(opened)} member(s), e.g. {opened[0][0]}, "
+                                                                f'with the password "{opened[0][1]}", and scanned'))
         for severity, title, detail in name_tricks(names):
             rep.findings.append(Finding("archive", title, severity, detail))
         rep.unscanned += skipped[:10]

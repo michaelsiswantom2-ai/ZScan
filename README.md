@@ -11,9 +11,9 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members, and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
-| Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected archive sent with its password in the message is MED (see "Saved email" below). |
-| PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED. Encrypted documents that open without a password, as most do, are decrypted first (see "PDF files" below). |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected zip or PDF sent with its password in the message is opened with that password and scanned, and is MED (see "Saved email" below). |
+| PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED. Encrypted documents that open without a password, as most do, are decrypted first, and so are ones that need a password the message carrying them gives (see "PDF files" below). |
 | Pictures, sound, video and fonts | Recognised by their content, not their name (40 kinds: PNG, JPEG, GIF, WebP, HEIC, icons, game textures, MP3, WAV, MP4, MOV, MKV, Windows Media, Flash, TrueType, OpenType and more), and followed to where they really end. A program or archive after that end, or a Windows program stored whole inside, is MED; a program written into the file as base64 text (how current malware loaders hide their next stage in a downloaded picture) is HIGH. Each is taken out and scanned like a file of its own (`photo.jpg!after-end-of-file.exe`). Their compression is not taken for packing (see "Pictures, sound, video and fonts" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
@@ -89,7 +89,7 @@ Scanned 3 file(s) in 0:00:00: 0 clean, 2 suspicious, 1 malicious, 0 skipped, 0 e
 A "clean" verdict only covers what zscan could look at. When it could not check something, it
 says so in text and JSON (`unscanned`, and `partly_scanned` in the summary) and keeps the verdict
 as it is: corrupt archives, the parts of RAR and 7-Zip archives that libarchive cannot unpack (all of
-them without libarchive), password-protected or oversized archive members, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), email attachments that are only a link to a file stored elsewhere, and YARA rules that timed out.
+them without libarchive), password-protected archive members it could not open, oversized ones, archives nested too deep or with too many members, installers it can't unpack (see "Self-extracting archives and installers"), email attachments that are only a link to a file stored elsewhere, and YARA rules that timed out.
 Files over `--max-size` are listed as `skipped`.
 
 ### Where a flagged file came from
@@ -543,13 +543,34 @@ Warning signs of the message itself, which count once, at the strongest:
 - a web page (`.html`, `.svg`, `.mht`): LOW;
 - files of the first two kinds inside an attached archive count the same, however deep
   (`Notice.zip > inner.zip > doc_notice.js`). Empty files are left out;
-- a password-protected archive sent with its password in the message ("Password: 4471", "the
-  password for the zip is 4471", and the same in German, French, Spanish, Portuguese, Italian,
-  Dutch, Polish, Russian, Turkish, Chinese, Japanese, Korean, Thai, Indonesian and Vietnamese): MED.
-  The password is there so that mail filters can't look inside.
+- an attachment locked with a password that the message gives ("Password: 4471", "the password
+  for the zip is 4471", and the same in German, French, Spanish, Portuguese, Italian, Dutch,
+  Polish, Russian, Turkish, Chinese, Japanese, Korean, Thai, Indonesian and Vietnamese): MED. The
+  password is there so that mail filters can't look inside, not to keep the reader out, so ZScan
+  opens the attachment with it and scans what is inside like any other attachment
+  (`invoice.eml!docs.zip!invoice.js`). A password-protected archive that the password in the message
+  doesn't open is MED all the same.
 
 The sender, subject and number of attachments are noted as INFO. With `--no-unpack` a saved
 message is read as plain text.
+
+**Password-protected attachments.** ZScan opens zip archives encrypted the classic PKWARE way
+("ZipCrypto", which Windows' own zip folders open, and so what mailed malware uses) or with WinZip's
+AES (128, 192 and 256 bits, AE-1 and AE-2, as 7-Zip and WinZip write it), stored, deflated or
+compressed with bzip2, also inside each other; and PDFs, with the user or the owner password (see
+"PDF files"). Each password is tried as written and without a full stop or comma after it, in UTF-8
+and the Windows and DOS code pages; up to 8 from one message, and those of a message it was
+forwarded in. A password one message in a mailbox gives is not tried on another message's
+attachments, nor on a file next to the message in an archive. A wrong password fails the zip's own
+check, and a password counts as right only when the content then matches its checksum or
+authentication code, so nothing is made of a bank's "your password is your date of birth". What a
+password opens is noted as INFO (`Opened with a password given in the message`).
+
+Trying passwords is kept cheap: at most 32 MiB of encrypted zip data is decrypted for one file
+(the classic method runs at about 3 MB a second in Python, AES at 9 to 11 MB a second, or about
+90 with the `cryptography` package), and after 64 members that none of the passwords opens,
+the rest are left locked. Checking a password of an AES-256 PDF takes a fifth of a second in plain
+Python, so without the `cryptography` package only the first 4 passwords are tried on one.
 
 ### PDF files
 
@@ -599,9 +620,11 @@ PDF reader opens them with the empty password. So does ZScan, and then checks th
 document. It handles every version of the standard encryption (RC4 from 40 to 128 bits, AES with
 128 and 256 bits: revisions 2 to 6), documents that leave their strings, attached files or
 metadata unencrypted, and documents whose owner password is empty. A document that needs a
-password to open still gets the checks that don't need its contents (launch actions, how many
-scripts there are and when they run), and its scripts and attached files are listed as not
-scanned; so are those of documents encrypted with certificates or another security handler.
+password to open is opened with the password the message carrying it gives, as the user or the
+owner password, when there is one (see "Saved email"). Otherwise it still gets the checks that
+don't need its contents (launch actions, how many scripts there are and when they run), and its
+scripts and attached files are listed as not scanned; so are those of documents encrypted with
+certificates or another security handler.
 
 ZScan decrypts in plain Python (8 to 11 MB a second, and at most 16 MiB of one document) or, when
 the `cryptography` package is installed (`pip install -e '.[crypto]'`), many times faster and up to
@@ -886,14 +909,16 @@ default threshold of 0.99 as a provisional guess, and expect that programs unlik
 pip install -e '.[test,ml]' && pytest   # without the ml extra, the ML tests are skipped
 ```
 
-PDF decryption is tested both ways, in plain Python and with the `cryptography` package, against
-the standard test vectors (FIPS-197 and NIST SP 800-38A for AES, RFC 6229 for RC4), on documents
-the tests encrypt themselves, and on six tiny documents encrypted by qpdf (a one-line script and a
-fake attachment), kept in `tests/qpdf_samples.py` as a check that doesn't share ZScan's mistakes.
+Decryption is tested both ways, in plain Python and with the `cryptography` package: the ciphers
+against the standard test vectors (FIPS-197 and NIST SP 800-38A for AES, RFC 6229 for RC4,
+`tests/test_ciphers.py`), PDFs and zip archives on files the tests encrypt themselves, and on files
+real tools made, as a check that doesn't share ZScan's mistakes: six tiny documents encrypted by
+qpdf (a one-line script and a fake attachment, `tests/qpdf_samples.py`) and eight small zips
+locked by 7-Zip, Info-ZIP and bsdtar (`tests/zip_samples.py`).
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -923,6 +948,7 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | PDF files: all 3,407 manuals in TeX Live's `texlive-latex-extra-doc` (775 MB, some with JavaScript, video, Flash and 3D) | All clean, in 33 s of processor time for the lot; the slowest file (13 MB) takes under a second. LOW only for what is really there: 14 documents whose scripts run by themselves (AcroTeX exercise sheets), 4 with Flash or video, and the high entropy of the compressed 3D model one carries. The 15 video, Flash, sound and picture files they carry are recognised as such |
 | PDF decryption: 324 of those PDFs encrypted by qpdf in 6 ways (RC4 with 40 and 128 bits, also with crypt filters; AES with 128 bits; AES with 256 bits, with and without encrypted metadata) | The same scripts, attached files and findings as the unencrypted copies in all 1,944 documents, in plain Python and with the `cryptography` package. In plain Python, AES-256 adds about 0.2 s per document (its password check is slow on purpose), the others a few milliseconds |
 | The 3,546 PDFs above, against ZScan 0.41 | Only the 3 encrypted ones it couldn't read before changed: the government form now opens (one LOW more, for its scripts that run when it opens; its XFA form parts are no longer listed as unreadable attachments), and the 2 that need a password are reported as before. No slower |
+| Password-protected zips: 8 small ones locked by 7-Zip 23.01, Info-ZIP Zip 3.0 and bsdtar 3.7.2 (the classic method, and AES with 128, 192 and 256 bits, AE-1 and AE-2; ASCII and non-ASCII passwords), and 5 of 3 to 4 MB | All open with the right password and none with a wrong one, in plain Python and with the `cryptography` package; the 3 MB ones in 0.3 to 1.4 s. 7-Zip accepts all 48 kinds of zip the tests encrypt themselves (each method with each compression, with and without a data descriptor), and bsdtar the 32 without bzip2, which it can't unpack when encrypted |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -936,8 +962,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 ## Limits (it's a prototype)
 
 - Static only, so it is easy to evade with obfuscation, and it cannot see behaviour.
-- Solid RAR 4 archives are read only up to their first member, and password-protected archives can't
-  be opened. Inno Setup installers, NSIS installers compressed with bzip2, and other installers
+- Solid RAR 4 archives are read only up to their first member. Password-protected 7-Zip and RAR
+  archives can't be opened, even with the password the message gives; nor can zip members
+  compressed with LZMA, Deflate64 or another method besides store, deflate and bzip2, or locked
+  with PKWARE's own "strong encryption". Inno Setup installers, NSIS installers compressed with bzip2, and other installers
   that pack their files, are not unpacked, and neither are Mac disk images (`.dmg`). Files over 64 MiB
   are skipped, which leaves out most large app installers.
 - Mac signatures: the code is checked against its signature, but not who signed it (no certificate
@@ -947,8 +975,9 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   skipped like any other big file. In Outlook items, embedded objects other than packaged files (an
   embedded Word document, say) are listed as not scanned. Links are not followed, so a file a
   message only links to is not seen.
-- PDF files: documents that need a password to open, or that are encrypted with certificates or a
-  security handler other than the standard one, are not decrypted, so their scripts and attached
+- PDF files: documents that need a password to open (unless the message carrying them gives it),
+  or that are encrypted with certificates or a security handler other than the standard one, are
+  not decrypted, so their scripts and attached
   files are not scanned; neither is what lies beyond the first 16 MiB that ZScan decrypts of one
   document (256 MiB with the `cryptography` package). Exploits hidden in fonts and images (JBIG2,
   TIFF, U3D) are not looked for, and images are not decoded.

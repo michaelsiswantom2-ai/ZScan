@@ -2,14 +2,16 @@
 or after them. Every document is built here (see the PDF builders in samples.py); the only
 "malware" is EICAR."""
 import base64
+import hashlib
 import random
 import re
+import unicodedata
 import zipfile
 import zlib
 
 import pytest
 
-from zscan import pdf, pdfcrypt
+from zscan import ciphers, pdf, pdfcrypt
 from zscan.archives import Budget, Limits, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
@@ -638,17 +640,6 @@ def test_disguised_keywords():
 
 # ---------------------------------------------------------------- encrypted documents
 
-@pytest.fixture(params=["plain", "fast"])
-def backend(request, monkeypatch):
-    """Decrypting in plain Python, and with the cryptography package (when it is installed)."""
-    if request.param == "plain":
-        monkeypatch.setattr(pdfcrypt, "_backend", ())
-    else:
-        pytest.importorskip("cryptography")
-        monkeypatch.setattr(pdfcrypt, "_backend", None)
-    return request.param
-
-
 # Everything the checks look for, in strings, streams and an object stream: scripts (one in a
 # string, one in a stream), an attached program a script saves and opens, a launch action, a web
 # page opened on opening, and a program hidden in a stream.
@@ -717,6 +708,61 @@ def test_empty_owner_password(backend, method):
     doc, parts = opened(encrypt_pdf(objects, method, user=b"secret", owner=b""))
     assert not doc.locked and b"app.alert('owner');" in dict(parts)["javascript.js"]
     assert opened(encrypt_pdf(objects, method, user=b"secret", owner=None))[0].locked == "needs a password"
+
+
+def opened_with(data, *passwords):
+    """opened(), with the passwords the message carrying the document gives."""
+    doc, budget = pdf.Pdf(data), Budget(Limits())
+    budget.passwords = passwords
+    return doc, [(m.name, m.data if m.data is not None else m.note) for m in doc.members(budget)]
+
+
+UNLOCKED = "Opened with a password given in the message"
+
+
+def quick_r6(password: bytes, salt: bytes, udata: bytes = b"") -> bytes:
+    """A stand-in for the revision 6 password hash, which takes a fifth of a second or more in plain
+    Python, for tests of which password opens what (the documents qpdf made check the real one)."""
+    return hashlib.sha512(password + salt + udata).digest()[:32]
+
+
+@pytest.mark.parametrize("method", sorted(PDF_ENCRYPTIONS))
+def test_password_the_message_gives(backend, method, monkeypatch):
+    if backend == "plain":
+        monkeypatch.setattr(pdfcrypt, "_hash_r6", quick_r6)
+    objects = pdf_objects(catalog=OPENING, objects=[js_action(b"app.alert('locked');")])
+    # The user password, or the owner password, which a reader accepts as well.
+    for given, owner in (("4471", b"Owner-9"), ("Owner-9", b"Owner-9")):
+        doc, parts = opened_with(encrypt_pdf(objects, method, user=b"4471", owner=owner), "wrong", given)
+        assert not doc.locked and doc.crypt.password == given
+        assert b"app.alert('locked');" in dict(parts)["javascript.js"]
+        assert {f.title: f.detail for f in doc.findings("x.pdf", [])}[UNLOCKED] == f'with the password "{given}"'
+    doc, parts = opened_with(encrypt_pdf(objects, method, user=b"4471"), "4472", "447", "44711")
+    assert doc.locked == "needs a password" and UNLOCKED not in {f.title for f in doc.findings("x.pdf", [])}
+    # Opened without one (the owner password is empty): the message's password is not credited.
+    doc, _ = opened_with(encrypt_pdf(objects, method, user=b"4471", owner=b""), "4471")
+    assert not doc.locked and doc.crypt.password == ""
+    assert UNLOCKED not in {f.title for f in doc.findings("x.pdf", [])}
+
+
+@pytest.mark.parametrize("method, encoded", [
+    ("RC4-128", "Grüße".encode("latin-1")), ("AES-128", "Grüße".encode("utf-8")),
+    ("AES-256", unicodedata.normalize("NFKC", "Grüße").encode("utf-8"))])
+def test_passwords_beyond_ascii(backend, method, encoded):
+    data = encrypt_pdf(pdf_objects(), method, user=encoded)
+    # Written decomposed (u and a combining diaeresis), as some systems do: revision 6 normalises it.
+    given = unicodedata.normalize("NFD", "Grüße") if method == "AES-256" else "Grüße"
+    assert opened_with(data, given)[0].crypt.password == given
+
+
+def test_aes256_without_the_cryptography_package_tries_a_few_passwords(backend, monkeypatch):
+    monkeypatch.setattr(pdfcrypt, "_hash_r6", quick_r6)
+    data = encrypt_pdf(pdf_objects(), "AES-256", user=b"right")
+    guesses = [f"guess{i}" for i in range(pdfcrypt.MAX_SLOW_TRIES)]
+    doc, _ = opened_with(data, *guesses, "right")
+    assert (doc.locked == "needs a password") if backend == "plain" else (doc.crypt.password == "right")
+    # Revision 5 checks a password with one SHA-256: all of them are tried.
+    assert opened_with(encrypt_pdf(pdf_objects(), "AES-256-R5", user=b"right"), *guesses, "right")[0].crypt.password == "right"
 
 
 def test_later_generations_and_default_key_length():
@@ -795,7 +841,7 @@ def test_only_the_start_of_each_stream_is_decrypted(backend):
 
 
 def test_decryption_limit(monkeypatch):
-    monkeypatch.setattr(pdfcrypt, "_backend", ())
+    monkeypatch.setattr(ciphers, "_backend", ())
     monkeypatch.setattr(pdf, "MAX_DECRYPT_PLAIN", 16 << 10)
     noise = random.Random(6)
     big = pdf_objects(catalog=EMBEDDED, objects=pdf_attachment(5, b"big.bin", noise.randbytes(40 << 10), filters=()))

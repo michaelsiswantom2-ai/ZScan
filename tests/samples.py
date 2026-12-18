@@ -1405,6 +1405,89 @@ def locked_zip(files) -> bytes:
     return bytes(data)
 
 
+# Password-protected zips from the writing side, really encrypted: the classic PKWARE method
+# (APPNOTE 6.1) and WinZip's AES (AE-1 and AE-2). The classic key schedule here goes through
+# zlib's CRC-32 rather than a table of its own; AES comes from zscan's ciphers, which
+# test_ciphers.py checks against the standard's vectors. Zips that real tools made
+# (zip_samples.py) check the rest independently.
+ZIP_TIME, ZIP_DATE = 0x5A3C, 0x58A6       # 11:17:56 on 6 May 2024, as DOS writes it
+_AES_STRENGTH = {"aes128": 1, "aes192": 2, "aes256": 3}
+
+
+def _crc_step(crc: int, byte: int) -> int:
+    """One byte of CRC-32 without the inversions zlib adds before and after."""
+    return ~zlib.crc32(bytes([byte]), ~crc & 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def zip_classic_encrypt(password: bytes, data: bytes) -> bytes:
+    k0, k1, k2 = 0x12345678, 0x23456789, 0x34567890
+    out = bytearray()
+    for i, c in enumerate(password + data):
+        if i >= len(password):
+            t = (k2 | 2) & 0xFFFF
+            out.append(c ^ ((t * (t ^ 1)) >> 8) & 0xFF)
+        k0 = _crc_step(k0, c)
+        k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        k2 = _crc_step(k2, k1 >> 24)
+    return bytes(out)
+
+
+def encrypt_zip(files, password, method: str = "classic", compression: int = zipfile.ZIP_DEFLATED,
+                ae: int = 2, descriptor: bool = False) -> bytes:
+    """A zip of files ({name: bytes}) each encrypted with password (str, UTF-8; or bytes as they
+    are) by method: "classic", "aes128", "aes192" or "aes256" (AE-1 or AE-2, as ae says).
+    compression: ZIP_STORED, ZIP_DEFLATED or ZIP_BZIP2; descriptor: sizes and CRC after the data
+    (the classic method then checks a password against the time instead of the CRC)."""
+    import hmac
+
+    from zscan.ciphers import aes_ecb_encrypt
+
+    key = password.encode("utf-8") if isinstance(password, str) else password
+    local, central = bytearray(), bytearray()
+    for name, plain in files.items():
+        raw_name = name.encode()
+        crc = zlib.crc32(plain)
+        if compression == zipfile.ZIP_DEFLATED:
+            pack = zlib.compressobj(9, zlib.DEFLATED, -15)
+            packed = pack.compress(plain) + pack.flush()
+        elif compression == zipfile.ZIP_BZIP2:
+            import bz2
+            packed = bz2.compress(plain)
+        else:
+            packed = plain
+        seed = hashlib.sha256(raw_name + key).digest()
+        if method == "classic":
+            check = (ZIP_TIME >> 8) if descriptor else (crc >> 24)
+            body = zip_classic_encrypt(key, seed[:11] + bytes([check]) + packed)
+            kind, extra, stored_crc, version = compression, b"", crc, 20
+        else:
+            strength = _AES_STRENGTH[method]
+            n = 8 + 8 * strength
+            salt = seed[:n // 2]
+            keys = hashlib.pbkdf2_hmac("sha1", key, salt, 1000, 2 * n + 2)
+            counters = b"".join(i.to_bytes(16, "little") for i in range(1, len(packed) // 16 + 2))
+            stream = aes_ecb_encrypt(keys[:n], counters)
+            sealed = bytes(a ^ b for a, b in zip(packed, stream))
+            code = hmac.new(keys[n:2 * n], sealed, hashlib.sha1).digest()[:10]
+            body = salt + keys[2 * n:] + sealed + code
+            kind, version = 99, 51
+            extra = struct.pack("<HHH2sBH", 0x9901, 7, ae, b"AE", strength, compression)
+            stored_crc = crc if ae == 1 else 0
+        flags = 1 | (8 if descriptor else 0)
+        offset = len(local)
+        sizes = (stored_crc, len(body), len(plain))
+        local += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", version, flags, kind, ZIP_TIME, ZIP_DATE,
+                             *((0, 0, 0) if descriptor else sizes), len(raw_name), len(extra))
+        local += raw_name + extra + body
+        if descriptor:
+            local += struct.pack("<4sIII", b"PK\x07\x08", *sizes)
+        central += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, version, flags, kind, ZIP_TIME,
+                               ZIP_DATE, *sizes, len(raw_name), len(extra), 0, 0, 0, 0, offset)
+        central += raw_name + extra
+    end = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, len(files), len(files), len(central), len(local), 0)
+    return bytes(local + central + end)
+
+
 # ---------------------------------------------------------------- PDF
 
 def lzw_encode(data: bytes, early: int = 1) -> bytes:
@@ -1555,7 +1638,7 @@ def pdf_attachment(num: int, name: bytes, data: bytes, filters=("FlateDecode",),
 
 
 # The standard security handler from the writing side (ISO 32000-2, 7.6.4), to make encrypted PDFs.
-# It uses zscan's RC4 and AES, which test_pdfcrypt.py checks against the standards' test vectors;
+# It uses zscan's RC4 and AES, which test_ciphers.py checks against the standards' test vectors;
 # the documents qpdf encrypted (qpdf_samples.py) check the rest independently.
 PDF_ENCRYPTIONS = {     # method: (revision, /V, key bits, crypt filter method)
     "RC4-40": (2, 1, 40, None), "RC4-40-R3": (3, 2, 40, None), "RC4-128": (3, 2, 128, None), "RC4-128-CF": (4, 4, 128, "V2"),
@@ -1613,7 +1696,8 @@ def encrypt_pdf(objects, method: str = "AES-256", user: bytes = b"", owner: byte
     crypt filter of their own); metadata=False: metadata streams are not encrypted either; gens:
     {number: generation} for objects of a later generation than 0 (at most 9)."""
     gens = gens or {}
-    from zscan.pdfcrypt import PAD, _hash_r6, aes_cbc_encrypt, rc4
+    from zscan.ciphers import aes_cbc_encrypt, rc4
+    from zscan.pdfcrypt import PAD, _hash_r6
 
     revision, v, bits, cfm = PDF_ENCRYPTIONS[method]
     n, p = bits // 8, -3392

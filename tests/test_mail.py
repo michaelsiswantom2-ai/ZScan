@@ -12,7 +12,8 @@ from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
 from samples import (EICAR, build_doc_with_macros, build_eml, build_mbox, build_msg, build_tnef, compress_rtf,
-                     locked_zip, mail_message, make_zip, mapi_props, msg_tree, ole10_native, vba_source)
+                     encrypt_pdf, encrypt_zip, locked_zip, mail_message, make_zip, mapi_props, msg_tree, ole10_native,
+                     pdf_attachment, pdf_objects, vba_source)
 
 RTF_EXAMPLE = bytes.fromhex("2d0000002b0000004c5a4675f1c5c7a703000a007263706731323542320af32068656c090020627705b06c"
                             "647d0a800fa0")         # the example in [MS-OXRTFCP]
@@ -366,16 +367,138 @@ def test_broken_characters_in_names_are_replaced():
     assert mail._clean("caf\udce9.txt!x") == "caf?.txt_x" and mail._short("caf\udce9") == "caf?"
 
 
-@pytest.mark.parametrize("text", [
-    "Password: 4471", "The password is Inv-4471", "Archive password = 4471", "PW: abc123",
-    "The password for the zip file is 4471", "Passwort: 4471", "Das Kennwort lautet 4471",
-    "Mot de passe : 4471", "La contraseña es 4471", "A senha é 4471", "Wachtwoord: 4471", "Hasło: 4471",
-    "Пароль: 4471", "密码：4471", "密碼是4471", "パスワードは4471", "비밀번호: 4471", "รหัสผ่านคือ 4471",
-    "Şifre: 4471", "Kata sandi: 4471", "Mật khẩu: 4471"])
-def test_password_in_the_message(scanner, tmp_path, text):
+LANGUAGES = {   # how a message gives the password, and the password
+    "Password: 4471": "4471", "The password is Inv-4471": "Inv-4471", "Archive password = 4471": "4471",
+    "PW: abc123": "abc123", "The password for the zip file is 4471": "4471", "Passwort: 4471": "4471",
+    "Das Kennwort lautet 4471": "4471", "Mot de passe : 4471": "4471", "La contraseña es 4471": "4471",
+    "A senha é 4471": "4471", "Wachtwoord: 4471": "4471", "Hasło: 4471": "4471", "Пароль: 4471": "4471",
+    "密码：4471": "4471", "密碼是4471": "4471", "パスワードは4471": "4471", "비밀번호: 4471": "4471",
+    "รหัสผ่านคือ 4471": "4471", "Şifre: 4471": "4471", "Kata sandi: 4471": "4471", "Mật khẩu: 4471": "4471"}
+UNLOCKED = "Attachment locked with a password the message gives"
+GIVEN = "Archive attached with its password in the message"
+
+
+@pytest.mark.parametrize("text", LANGUAGES)
+def test_attachment_opened_with_the_password_in_the_message(scanner, tmp_path, text):
+    locked = encrypt_zip({"invoice.com": EICAR}, LANGUAGES[text], "aes256")
     rep = scan(scanner, tmp_path, build_eml(text=f"Hello,\n\nThe documents are attached. {text}\n",
-                                            attachments=[("docs.zip", locked_zip({"a.exe": b"MZ" + b"\0" * 64}))]))
-    assert titles(rep)["Archive attached with its password in the message"].detail == "docs.zip"
+                                            attachments=[("docs.zip", locked)]))
+    assert rep.verdict == "malicious" and children(rep)["docs.zip!invoice.com"].verdict == "malicious"
+    assert titles(rep)[UNLOCKED].detail == "docs.zip: opened with it and scanned"
+    assert GIVEN not in titles(rep)
+    archive = children(rep)["docs.zip"]
+    assert titles(archive)["Opened with a password given in the message"].detail == (
+        f'1 member(s), e.g. invoice.com, with the password "{LANGUAGES[text]}", and scanned')
+    assert not archive.unscanned
+
+
+@pytest.mark.parametrize("method", ["classic", "aes128", "aes256"])
+def test_each_kind_of_zip_encryption(scanner, tmp_path, method):
+    locked = encrypt_zip({"invoice.com": EICAR, "readme.txt": b"see the invoice"}, "Inv-4471", method)
+    rep = scan(scanner, tmp_path, build_eml(text="Password: Inv-4471.", attachments=[("docs.zip", locked)]))
+    assert rep.verdict == "malicious" and UNLOCKED in titles(rep)
+    assert children(rep)["docs.zip!readme.txt"].verdict == "clean"
+
+
+def test_wrong_or_no_password(scanner, tmp_path):
+    locked = encrypt_zip({"invoice.com": EICAR}, "4471", "classic")
+    for text in ("Password: 9999", "The password follows by text message."):
+        rep = scan(scanner, tmp_path, build_eml(text=text, attachments=[("docs.zip", locked)]))
+        assert rep.verdict != "malicious" and UNLOCKED not in titles(rep)
+        assert set(children(rep)) == {"body.txt", "docs.zip"}
+        assert children(rep)["docs.zip"].unscanned == ["1 password-protected member(s) could not be opened"]
+        # A message that gives a password with an archive that needs one is still a sign.
+        assert (GIVEN in titles(rep)) == text.startswith("Password:")
+
+
+def test_password_found_in_html_bodies_too(scanner, tmp_path):
+    data = build_eml(text="See below", html="<p>Password: <b>4471</b></p>",
+                     attachments=[("docs.zip", encrypt_zip({"invoice.com": EICAR}, "4471"))])
+    rep = scan(scanner, tmp_path, data)
+    assert rep.verdict == "malicious" and UNLOCKED in titles(rep)
+
+
+def test_password_given_in_a_part_after_the_attachment(scanner, tmp_path):
+    zipped = base64.encodebytes(encrypt_zip({"invoice.com": EICAR}, "4471")).decode()
+    raw = ("From: a@example.com\nTo: b@example.com\nSubject: Invoice\nDate: Wed, 16 Dec 2026 09:30:00 +0700\n"
+           "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=XX\n\n"
+           "--XX\nContent-Type: application/zip\nContent-Disposition: attachment; filename=docs.zip\n"
+           f"Content-Transfer-Encoding: base64\n\n{zipped}\n"
+           "--XX\nContent-Type: text/plain\n\nThe password is 4471\n--XX--\n").encode()
+    rep = scan(scanner, tmp_path, raw)
+    assert rep.verdict == "malicious" and UNLOCKED in titles(rep)
+
+
+def test_passwords_stay_with_their_message(scanner, tmp_path):
+    locked = encrypt_zip({"invoice.com": EICAR}, "4471")
+    # In a mailbox, the password one message gives is not tried on another's attachments...
+    box = build_mbox([build_eml(text="Password: 4471"), build_eml(text="Hello", attachments=[("a.zip", locked)])])
+    rep = scan(scanner, tmp_path, box, "inbox.mbox")
+    assert rep.verdict != "malicious" and UNLOCKED not in titles(rep)
+    box = build_mbox([build_eml(text="Hello"), build_eml(text="Password: 4471", attachments=[("a.zip", locked)])])
+    assert scan(scanner, tmp_path, box, "inbox.mbox").verdict == "malicious"
+    # ...nor on a file next to the message in an archive.
+    rep = scan(scanner, tmp_path, make_zip({"a.eml": build_eml(text="Password: 4471"), "b.zip": locked}), "mail.zip")
+    assert rep.verdict != "malicious"
+    rep = scan(scanner, tmp_path, make_zip({"a.eml": build_eml(text="Password: 4471", attachments=[("b.zip", locked)])}),
+               "mail.zip")
+    assert rep.verdict == "malicious"
+
+
+def test_password_reaches_into_forwarded_messages_and_nested_archives(scanner, tmp_path):
+    inner = mail_message(text="Here it is.", attachments=[("docs.zip", encrypt_zip({"invoice.com": EICAR}, "4471"))])
+    rep = scan(scanner, tmp_path, build_eml(text="Forwarding this. Password: 4471", attachments=[inner]))
+    assert rep.verdict == "malicious"
+    nested = encrypt_zip({"inner.zip": encrypt_zip({"invoice.com": EICAR}, "4471", "classic")}, "4471", "aes128")
+    rep = scan(scanner, tmp_path, build_eml(text="Password: 4471", attachments=[("docs.zip", nested)]))
+    assert rep.verdict == "malicious" and children(rep)["docs.zip!inner.zip!invoice.com"].verdict == "malicious"
+    assert titles(rep)[UNLOCKED].detail == "docs.zip: opened with it and scanned"
+    # A locked archive inside one that isn't locked.
+    plain = make_zip({"inner.zip": encrypt_zip({"invoice.com": EICAR}, "4471")})
+    rep = scan(scanner, tmp_path, build_eml(text="Password: 4471", attachments=[("docs.zip", plain)]))
+    assert rep.verdict == "malicious" and titles(rep)[UNLOCKED].detail == "docs.zip: opened with it and scanned"
+    # A saved message attached as a file, which is scanned as a file of its own.
+    saved = build_eml(text="See attached.", attachments=[("docs.zip", encrypt_zip({"invoice.com": EICAR}, "4471"))])
+    rep = scan(scanner, tmp_path, build_eml(text="Password: 4471", attachments=[
+        ("saved.eml", saved, "application/octet-stream")]))
+    assert children(rep)["saved.eml"].file_type == "email" and rep.verdict == "malicious"
+
+
+def test_outlook_item_with_the_password(scanner, tmp_path):
+    item = build_msg(body="Password: 4471", attachments=[("docs.zip", encrypt_zip({"invoice.com": EICAR}, "4471"))])
+    rep = scan(scanner, tmp_path, item, "invoice.msg")
+    assert rep.verdict == "malicious" and UNLOCKED in titles(rep)
+
+
+@pytest.mark.parametrize("method", ["RC4-128", "AES-128", "AES-256"])
+def test_pdf_locked_with_the_password_in_the_message(scanner, tmp_path, method):
+    objects = pdf_objects(catalog=b"/Names << /EmbeddedFiles << /Names [(a) 5 0 R] >> >>",
+                          objects=pdf_attachment(5, b"invoice.com", EICAR))
+    locked = encrypt_pdf(objects, method, user=b"4471")
+    rep = scan(scanner, tmp_path, build_eml(text="Your statement is attached. Password: 4471",
+                                            attachments=[("statement.pdf", locked)]))
+    assert rep.verdict == "malicious" and children(rep)["statement.pdf!invoice.com"].verdict == "malicious"
+    assert titles(children(rep)["statement.pdf"])["Opened with a password given in the message"].detail == (
+        'with the password "4471"')
+    assert titles(rep)[UNLOCKED].detail == "statement.pdf: opened with it and scanned"
+
+
+def test_a_password_hint_is_not_a_password(scanner, tmp_path):
+    """Banks send statements locked with the customer's date of birth and say so; nothing in the
+    message opens them, so nothing is made of it."""
+    locked = encrypt_pdf(pdf_objects(), "AES-256", user=b"01021990")
+    rep = scan(scanner, tmp_path, build_eml(text="Your password is your date of birth (DDMMYYYY).",
+                                            attachments=[("statement.pdf", locked)]))
+    assert UNLOCKED not in titles(rep) and GIVEN not in titles(rep)
+    assert rep.verdict == "clean"
+
+
+def test_passwords_taken_from_the_text():
+    assert mail.passwords(["Password: 4471. Call me.", "pw: 4471", "Passwort: x1"]) == ("4471.", "4471")
+    assert mail.passwords(["The password is 'Inv-4471'!", "Password: “x-9”."]) == ("Inv-4471", "x-9")
+    assert mail.passwords([f"Password: secret{i}\n" for i in range(20)]) == tuple(f"secret{i}" for i in range(8))
+    assert mail.passwords(["I'll send the password separately."]) == ()
+    assert mail.passwords(["Password: ab!"]) == ("ab!",)        # two letters are not a password
 
 
 @pytest.mark.parametrize("text", [
@@ -385,16 +508,11 @@ def test_no_password_given(text):
     assert not mail._PASSWORD.search(text)
 
 
-def test_password_found_in_html_bodies_too(scanner, tmp_path):
-    data = build_eml(text="See below", html="<p>Password: <b>4471</b></p>",
-                     attachments=[("docs.zip", locked_zip({"a.exe": b"MZ" + b"\0" * 64}))])
-    assert "Archive attached with its password in the message" in titles(scan(scanner, tmp_path, data))
-
-
 def test_password_without_a_locked_archive_is_not_a_sign(scanner, tmp_path):
     for data in (build_eml(text="Password: 4471", attachments=[("docs.zip", make_zip({"a.txt": b"x"}))]),
                  build_eml(text="Hello", attachments=[("docs.zip", locked_zip({"a.txt": b"x"}))])):
-        assert "Archive attached with its password in the message" not in titles(scan(scanner, tmp_path, data))
+        rep = scan(scanner, tmp_path, data)
+        assert GIVEN not in titles(rep) and UNLOCKED not in titles(rep)
 
 
 def test_smuggling_page_in_the_body(scanner, tmp_path):
