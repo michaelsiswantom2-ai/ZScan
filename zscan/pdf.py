@@ -26,9 +26,9 @@ import zlib
 from collections import namedtuple
 from typing import Iterator
 
-from . import mail, pdfcrypt
+from . import ciphers, mail, pdfcrypt
 from .analysis import HIDDEN_ARCHIVES, PROGRAM_EXT, PROGRAM_WORDS, Finding, detect_type
-from .archives import Budget, Member
+from .archives import UNLOCKED, Budget, Member
 
 TYPE = "pdf"
 SOURCE = "pdf"
@@ -603,6 +603,7 @@ class Pdf:
         self.locked = ""                          # why an encrypted document can't be decrypted
         self.decrypted = 0                        # bytes of streams decrypted
         self.max_decrypt = MAX_DECRYPT
+        self.passwords: tuple[str, ...] = ()      # what the message carrying the document gives
         self.opened = False
         self.work = 0
         self.notes: list[str] = []                # what could not be checked
@@ -621,6 +622,7 @@ class Pdf:
 
     def members(self, budget: Budget) -> Iterator[Member]:
         self.opened = True
+        self.passwords = budget.passwords
         try:
             self._load()
             self._analyse()
@@ -736,14 +738,16 @@ class Pdf:
                 continue
             tried.add((id(encrypt), first))
             try:
-                self.crypt = pdfcrypt.open_document(encrypt, first, self._bare)
+                self.crypt = pdfcrypt.open_document(encrypt, first, self._bare, self.passwords)
             except pdfcrypt.Locked as e:
                 reason = str(e)
                 continue
             except Exception:  # noqa: BLE001 - hostile settings
                 continue
-            if not pdfcrypt.fast():
+            if not ciphers.fast():
                 self.max_decrypt = MAX_DECRYPT_PLAIN
+            if self.crypt.password:
+                self.found.append(Finding(SOURCE, UNLOCKED, 1, f'with the password "{self.crypt.password}"'))
             return
         self.locked = reason
 
@@ -751,7 +755,7 @@ class Pdf:
         def size(n: int) -> str:
             return f"{n >> 20} MiB" if n >= 1 << 20 else f"{n >> 10} KiB"
         note = f"zscan decrypts at most {size(self.max_decrypt)} of one PDF"
-        return note + ("" if pdfcrypt.fast() else f" ({size(MAX_DECRYPT)} with the cryptography package installed)")
+        return note + ("" if ciphers.fast() else f" ({size(MAX_DECRYPT)} with the cryptography package installed)")
 
     def _load(self) -> None:
         # The strings of an encrypted document are encrypted with the key of their object, so they

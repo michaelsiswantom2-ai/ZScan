@@ -7,3 +7,16 @@ def isolated_cache(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("ZSCAN_HOME", str(tmp_path_factory.mktemp("zscan-home")))
     for k in ("VT_API_KEY", "MALWAREBAZAAR_API_KEY", "ABUSE_CH_AUTH_KEY"):
         monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(params=["plain", "fast"])
+def backend(request, monkeypatch):
+    """A decryption test twice: in plain Python, and with the cryptography package doing the work
+    (when it is installed)."""
+    from zscan import ciphers
+    if request.param == "plain":
+        monkeypatch.setattr(ciphers, "_backend", ())
+    else:
+        pytest.importorskip("cryptography")
+        monkeypatch.setattr(ciphers, "_backend", None)          # loaded again on first use
+    return request.param

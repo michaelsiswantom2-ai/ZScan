@@ -27,13 +27,15 @@ from email.message import Message
 from typing import Iterator
 
 from .analysis import Finding
-from .archives import ENCRYPTED, Budget, Member
+from .archives import ENCRYPTED, UNLOCKED, Budget, Member
 
 TYPES = ("email", "mbox", "tnef")      # file types of their own; an Outlook .msg file stays "ole"
 ATTACHMENT = "mail-attachment"          # group: what a message carries counts once
 SEP = "!"                               # as in the scanner's outer.zip!inner/file
 MAX_NESTING = 8                         # messages inside messages
 MAX_TEXT = 256 << 10                    # characters of each body kept for the password check
+MAX_PASSWORDS = 8                       # passwords taken from one message, to open its attachments with
+PASSWORD_GIVEN = "mail-password"        # finding group: an attachment locked with the password the message gives
 MAX_MESSAGES = 50_000
 HEAD = 64 << 10                         # bytes looked at to recognise a message's header
 RTF_LIMIT = 4 << 20                     # an RTF body is unpacked up to this size
@@ -57,6 +59,20 @@ _PASSWORD = re.compile(
     r"(?:[ \t]+\w+){0,4}?[ \t]*"
     r"(?:[:：=]|(?<=\s)(?:is|ist|est|es|è|é|lautet|adalah|là)(?=\s)|คือ|は|是)"
     r"[ \t]*[\"'“«]?([^\s\"'”»<]{3,40})", re.I)
+
+
+def passwords(texts) -> tuple[str, ...]:
+    """The passwords that texts give ("Password: 1234"), each as written and without the full stop
+    or comma after it, at most MAX_PASSWORDS."""
+    out: list[str] = []
+    for text in texts:
+        for m in _PASSWORD.finditer(text):
+            for word in (m.group(1), m.group(1).rstrip(".,;:!?)]}")):
+                if len(word) >= 3 and word not in out:
+                    out.append(word)
+                    if len(out) >= MAX_PASSWORDS:
+                        return tuple(out)
+    return tuple(out)
 
 
 def classify(name: str, file_type: str = "") -> tuple[int, str]:
@@ -188,6 +204,7 @@ class Mail:
         self.max_bytes = 64 << 20
         self.attachments: list[str] = []      # member names of attachments (not bodies)
         self.texts: list[str] = []            # body text, for the password check
+        self.first_text = 0                   # where the current message's text starts (in a mailbox)
 
     def members(self, budget: Budget) -> Iterator[Member]:
         lim = budget.limits
@@ -196,6 +213,7 @@ class Mail:
         self.opened = True
         seen: dict[str, int] = {}
         count = 0
+        outer = budget.passwords                # given by a message this one is attached to
         try:
             for part in source():
                 if part.data is not None:
@@ -211,9 +229,14 @@ class Mail:
                 elif len(part.data) > lim.max_member_bytes or not budget.take(len(part.data)):
                     yield Member(name, note="too large or archive size budget used up, skipped")
                 else:
+                    # A password the message gives is tried on what its attachments lock away.
+                    given = passwords(self.texts[self.first_text:])
+                    budget.passwords = tuple(dict.fromkeys(given + outer))[:2 * MAX_PASSWORDS]
                     yield Member(name, data=part.data)
         except Exception as e:  # noqa: BLE001 - a damaged message must not end the scan
             yield Member("", note=f"unreadable from here on ({type(e).__name__}: {e})")
+        finally:
+            budget.passwords = outer
 
     # .eml, .emlx and mbox
 
@@ -241,11 +264,21 @@ class Mail:
                 text = text[:-2 if text.endswith(b"\r\n\r\n") else -1]
             msg = _parse(text)
             self.messages += 1
+            self.first_text = len(self.texts)
             yield from self._parts(msg, f"message-{i + 1}/", 1)
 
     def _parts(self, msg: Message, prefix: str, depth: int) -> Iterator[_Part]:
         forwarded = unnamed = 0
-        for part in _leaves(msg):
+        leaves = list(_leaves(msg))
+        # The text first: a password it gives may be needed for an attachment that comes before it.
+        bodies: dict[int, bytes] = {}
+        for part in leaves:
+            if _is_body(part):
+                data = bodies[id(part)] = _payload(part)
+                if data:
+                    self._keep_text(_decode(data, part.get_content_charset()),
+                                    html_body=BODY_TYPES.get(part.get_content_type()) == "html")
+        for part in leaves:
             ctype = part.get_content_type()
             name = _clean(_filename(part))
             if ctype in ("message/rfc822", "message/global"):
@@ -260,14 +293,12 @@ class Mail:
                 self.messages += 1
                 yield from self._parts(inner, f"{prefix}{label}/", depth + 1)
                 continue
-            data = _payload(part)
-            if not name and part.get_content_disposition() != "attachment" and (
-                    ctype in BODY_TYPES or part.get_content_maintype() in ("text", "multipart")):
+            if id(part) in bodies:
+                data = bodies[id(part)]
                 if data:
-                    ext = BODY_TYPES.get(ctype, "txt")
-                    self._keep_text(_decode(data, part.get_content_charset()), html_body=ext == "html")
-                    yield _Part(f"{prefix}body.{ext}", data, role="body")
+                    yield _Part(f"{prefix}body.{BODY_TYPES.get(ctype, 'txt')}", data, role="body")
                 continue
+            data = _payload(part)
             if not data and not name:
                 continue
             unnamed += not name
@@ -425,6 +456,8 @@ class Mail:
         kids = {c.path[len(path) + 1:]: c for c in children if c.path.startswith(path + SEP)}
         encrypted = [name for name in self.attachments
                      if (c := kids.get(name)) is not None and c.size and any(f.title == ENCRYPTED for f in c.findings)]
+        unlocked = [name for name in self.attachments if (c := kids.get(name)) is not None
+                    and any(f.title == UNLOCKED for n in c.iter_tree() for f in n.findings)]
         n = len(self.attachments)
         if self.kind == "mbox":
             out = [Finding("mail", "Mailbox", 1, f"{self.messages} messages, {n} attachment(s)")]
@@ -434,9 +467,13 @@ class Mail:
             title = "Outlook attachment bundle (winmail.dat)" if self.kind == "tnef" else "Email message"
             out = [Finding("mail", title, 1, f"{who}{about}{n} attachment(s)")]
         out += attachment_findings("mail", "Email attachment", kinds, ATTACHMENT)
-        if encrypted and any(_PASSWORD.search(t) for t in self.texts):
+        if unlocked:
+            # The password is there to keep the attachment from scanners, not from the reader.
+            out.append(Finding("mail", "Attachment locked with a password the message gives", 3,
+                               f"{', '.join(unlocked[:3])}: opened with it and scanned", group=PASSWORD_GIVEN))
+        elif encrypted and any(_PASSWORD.search(t) for t in self.texts):
             out.append(Finding("mail", "Archive attached with its password in the message", 3,
-                               ", ".join(encrypted[:3])))
+                               ", ".join(encrypted[:3]), group=PASSWORD_GIVEN))
         return out
 
 
@@ -500,6 +537,14 @@ def _leaves(msg: Message, depth: int = 0) -> Iterator[Message]:
                     yield from _leaves(sub, depth + 1)
             return
     yield msg
+
+
+def _is_body(part: Message) -> bool:
+    """Whether a part is the message's text (rather than an attachment or an attached message)."""
+    ctype = part.get_content_type()
+    return (ctype not in ("message/rfc822", "message/global") and not _clean(_filename(part))
+            and part.get_content_disposition() != "attachment"
+            and (ctype in BODY_TYPES or part.get_content_maintype() in ("text", "multipart")))
 
 
 def _payload(part: Message) -> bytes:

@@ -21,6 +21,7 @@ from typing import Iterator
 ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm",
                  "xar", "cpio", "pbzx", "email", "mbox", "tnef", "pdf"}
 ENCRYPTED = "Password-protected archive members"     # the finding's title, which the mail check looks for
+UNLOCKED = "Opened with a password given in the message"     # and the one saying a password from it worked
 # Recognised, but zscan cannot open them; reported as "not fully scanned". (None at the moment.)
 UNSUPPORTED_ARCHIVES: dict[str, str] = {"udf": "UDF disk image"}
 LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 disk image", "cab": "Windows cabinet", "chm": "Compiled HTML Help"}
@@ -43,6 +44,9 @@ class Limits:
     # 7-Zip and RAR: bytes unpacked in all, counting the members a solid archive makes us unpack
     # just to get past them, so that reaching a small file behind a huge one stays bounded.
     max_work_bytes: int = 512 * 1024 * 1024
+    # Password-protected zip data decrypted with the passwords a message gives, per top-level file
+    # (the classic method runs at about 3 MB a second in Python).
+    max_decrypt_bytes: int = 32 * 1024 * 1024
 
 
 @dataclass
@@ -52,6 +56,7 @@ class Member:
     note: str | None = None       # why it was not read, or other remark; none: only its name is known
     encrypted: bool = False
     bomb: int = 0                 # severity of a zip-bomb sign: 3 extreme compression, 4 a forged layout
+    password: str = ""            # the password that opened an encrypted member (data is then its content)
 
 
 class Budget:
@@ -60,6 +65,11 @@ class Budget:
     def __init__(self, limits: Limits):
         self.limits = limits
         self.used = 0
+        # Passwords that the message carrying this file gives, to try on what is password-protected,
+        # the bytes decrypted with them, and the members that none of them opened.
+        self.passwords: tuple[str, ...] = ()
+        self.decrypted = 0
+        self.misses = 0
 
     def take(self, n: int) -> bool:
         if self.used + n > self.limits.max_total_bytes:
@@ -141,7 +151,7 @@ def _zip_members(data: bytes, budget: Budget) -> Iterator[Member]:
                                       f"({total // ctotal}:1); only what fits the limits is read")
     for info in infos:
         if info.flag_bits & 0x1:
-            yield Member(info.filename, encrypted=True, note="password-protected")
+            yield _locked_zip_member(data, info, budget)
             continue
         size, csize = info.file_size, max(info.compress_size, 1)
         if size >= lim.bomb_bytes and size / csize > lim.max_ratio:
@@ -167,6 +177,19 @@ def _zip_members(data: bytes, budget: Budget) -> Iterator[Member]:
             yield Member(info.filename, body)
         except Exception as e:  # noqa: BLE001 - zlib.error, BadZipFile, lzma/bz2 errors, ...
             yield Member(info.filename, note=f"unreadable: {type(e).__name__}: {e}")
+
+
+def _locked_zip_member(data: bytes, info, budget: Budget) -> Member:
+    """A password-protected member, opened if one of the passwords the message gives fits."""
+    lim = budget.limits
+    if budget.passwords and info.file_size <= lim.max_member_bytes:
+        from . import zipcrypt
+        opened = zipcrypt.open_member(data, info, budget, lim.max_member_bytes)
+        if opened is not None:
+            if not budget.take(len(opened[0])):
+                return Member(info.filename, encrypted=True, note="archive size budget used up, skipped")
+            return Member(info.filename, opened[0], encrypted=True, password=opened[1])
+    return Member(info.filename, encrypted=True, note="password-protected")
 
 
 def gib(n: int) -> str:
