@@ -11,8 +11,10 @@ every action in the file, wherever it sits. The scripts, the attached files
 and anything hidden in or after the document become members (`report.pdf!javascript.js`,
 `report.pdf!invoice.exe`) that get the checks a file on disk would get. Nothing is rendered or run.
 
-Not covered yet: encrypted PDFs are not decrypted (their structure is checked, their scripts and
-attached files are not), and exploits hidden in fonts and images are not looked for.
+Encrypted PDFs are decrypted first when they open without a password, as most do (the encryption
+only stops printing or copying, or hides the scripts from scanners): see pdfcrypt.py. Of one that
+needs a password, the structure is checked but not the scripts and attached files. Exploits hidden
+in fonts and images are not looked for.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ import zlib
 from collections import namedtuple
 from typing import Iterator
 
-from . import mail
+from . import mail, pdfcrypt
 from .analysis import HIDDEN_ARCHIVES, PROGRAM_EXT, PROGRAM_WORDS, Finding, detect_type
 from .archives import Budget, Member
 
@@ -40,6 +42,8 @@ MAX_FILTERS = 8                 # a stream encoded more times than this is not a
 SNIFF = 4096                    # bytes of each stream unpacked to see whether a program hides in it
 MIN_TAIL = 64                   # bytes after the last %%EOF worth scanning
 SHELLCODE_ESCAPES = 64          # %uXXXX escapes in the scripts: 128 bytes of machine code
+MAX_DECRYPT = 256 << 20         # bytes of encrypted streams decrypted for one file
+MAX_DECRYPT_PLAIN = 16 << 20    # ... in plain Python, without the cryptography package (8 MiB a second)
 
 Ref = namedtuple("Ref", "num gen")
 
@@ -51,10 +55,19 @@ class Name(str):
 
 class Stream:
     """A stream object: its dictionary and where its (still encoded) data lies in the file."""
-    __slots__ = ("info", "start", "end", "num")
+    __slots__ = ("info", "start", "end", "num", "gen")
 
-    def __init__(self, info: dict, start: int, end: int, num: int = -1):
-        self.info, self.start, self.end, self.num = info, start, end, num
+    def __init__(self, info: dict, start: int, end: int, num: int = -1, gen: int = 0):
+        self.info, self.start, self.end, self.num, self.gen = info, start, end, num, gen
+
+
+class _Sealed:
+    """A string in the body of an encrypted document, as stored: encrypted with the key of the
+    object it is in (num gen). Not bytes, so that nothing takes it for the text it hides."""
+    __slots__ = ("raw", "num", "gen")
+
+    def __init__(self, raw: bytes, num: int, gen: int):
+        self.raw, self.num, self.gen = raw, num, gen
 
 
 class _Malformed(Exception):
@@ -124,13 +137,14 @@ class _Parser:
         self.data = data
         self.disguised = disguised      # an escaped name as written -> the keyword it spells
         self.stop = b""                 # the keyword that ended the last value early, if any
+        self.owner: tuple[int, int] | None = None     # strings read are sealed with this object's key
 
     def parse(self, pos: int, limit: int = -1):
         """(value, position after it), reading no further than limit (the end of the data if
         negative). Raises _Malformed for absurd nesting."""
         data = self.data
         size = len(data) if limit < 0 else min(limit, len(data))
-        match, names = _TOKEN.match, _NAMES
+        match, names, owner = _TOKEN.match, _NAMES, self.owner
         stack: list = []                # open containers: (is_dict, items)
         self.stop = b""
         while True:
@@ -161,8 +175,12 @@ class _Parser:
                 value, pos = names.get(raw) or self._name(raw), end
             elif kind == 4:
                 value, pos = _literal(data, end, size)
+                if owner is not None:
+                    value = _Sealed(value, *owner)
             elif kind == 5:
                 value, pos = _hex(m.group(5)), end
+                if owner is not None:
+                    value = _Sealed(value, *owner)
             elif kind == 6:
                 token = m.group(6)
                 value = int(token) if len(token) <= 19 and b"." not in token else _number(token)
@@ -311,6 +329,7 @@ _FILTERS = {"FlateDecode": "flate", "Fl": "flate", "ASCIIHexDecode": "hex", "AHx
             "ASCII85Decode": "a85", "A85": "a85", "LZWDecode": "lzw", "LZW": "lzw",
             "RunLengthDecode": "rl", "RL": "rl", "Crypt": "crypt"}
 TOO_LARGE = "too large"
+UNDECRYPTED = "encryption"      # decode(): encrypted, and zscan's decryption limit for the file was reached
 
 
 def _unfilter(kind: str, data: bytes, params: dict, limit: int) -> bytes:
@@ -579,6 +598,11 @@ class Pdf:
         self.defined: list[tuple[int, object]] = []   # every definition, in the order found
         self.trailers: list[dict] = []
         self.encrypted = False
+        self.sealed = False                       # strings are kept as stored, to decrypt when read
+        self.crypt: pdfcrypt.Decryptor | None = None
+        self.locked = ""                          # why an encrypted document can't be decrypted
+        self.decrypted = 0                        # bytes of streams decrypted
+        self.max_decrypt = MAX_DECRYPT
         self.opened = False
         self.work = 0
         self.notes: list[str] = []                # what could not be checked
@@ -626,12 +650,14 @@ class Pdf:
                 return
             label = mail._unique(name, seen)
             (self.attachments if listed else self.parts).append(label)
-            if self.encrypted:
-                yield emit(label, None, "encrypted, not read")
+            if self.locked:
+                yield emit(label, None, f"encrypted ({self.locked}), not read")
                 continue
             raw, why = self.decode(stream, lim.max_member_bytes)
             if why == TOO_LARGE:
                 yield emit(label, None, "too large, skipped")
+            elif why == UNDECRYPTED:
+                yield emit(label, None, f"encrypted, not read: {self._limit_reached()}")
             elif why:
                 yield emit(label, None, f"stored with {why}, which zscan cannot unpack")
             else:
@@ -643,7 +669,10 @@ class Pdf:
         for num, stream, kind in self.hidden:
             raw, why = self.decode(stream, lim.max_member_bytes)
             name = mail._unique(f"object-{num}{PROGRAMS[kind]}", seen)
-            yield emit(name, raw) if not why else emit(name, None, "too large, skipped")
+            if why == UNDECRYPTED:
+                yield emit(name, None, f"encrypted, not read: {self._limit_reached()}")
+            else:
+                yield emit(name, raw) if not why else emit(name, None, "too large, skipped")
         if self.tail:
             kind = detect_type(self.tail)
             ext = PROGRAMS.get(kind) or (f".{kind}" if kind in _TAIL_ARCHIVES else ".bin")
@@ -676,7 +705,82 @@ class Pdf:
                 self.objects[num] = value
         return None
 
+    def _bare(self, value):
+        """A value as stored, references followed: strings not decrypted (the encryption settings
+        and the /ID are the strings of an encrypted document that are not encrypted)."""
+        value = self.resolve(value)
+        return value.raw if isinstance(value, _Sealed) else value
+
+    def _plain(self, value):
+        """A string as the document means it, decrypted; None if it can't be. Other values as they are."""
+        if not isinstance(value, _Sealed):
+            return value
+        if self.crypt is None:
+            return None if self.encrypted else value.raw
+        try:
+            return self.crypt.string(value.raw, value.num, value.gen)
+        except Exception:  # noqa: BLE001 - hostile data
+            return None
+
+    def _open(self) -> None:
+        """Opens an encrypted document with the empty password, as a PDF reader does first, or
+        sets self.locked to why that doesn't work."""
+        ids = [self._bare(t.get("ID")) for t in self.trailers]
+        firsts = [self._bare(i[0]) for i in ids if isinstance(i, list) and i]
+        any_id = next((f for f in firsts if isinstance(f, bytes)), b"")
+        reason, tried = "damaged settings", set()
+        for t, first in zip(reversed(self.trailers), reversed(ids)):    # the latest update first
+            encrypt = self._bare(t.get("Encrypt"))
+            first = self._bare(first[0]) if isinstance(first, list) and first else any_id
+            if encrypt is None or (id(encrypt), first) in tried or len(tried) >= 8:
+                continue
+            tried.add((id(encrypt), first))
+            try:
+                self.crypt = pdfcrypt.open_document(encrypt, first, self._bare)
+            except pdfcrypt.Locked as e:
+                reason = str(e)
+                continue
+            except Exception:  # noqa: BLE001 - hostile settings
+                continue
+            if not pdfcrypt.fast():
+                self.max_decrypt = MAX_DECRYPT_PLAIN
+            return
+        self.locked = reason
+
+    def _limit_reached(self) -> str:
+        def size(n: int) -> str:
+            return f"{n >> 20} MiB" if n >= 1 << 20 else f"{n >> 10} KiB"
+        note = f"zscan decrypts at most {size(self.max_decrypt)} of one PDF"
+        return note + ("" if pdfcrypt.fast() else f" ({size(MAX_DECRYPT)} with the cryptography package installed)")
+
     def _load(self) -> None:
+        # The strings of an encrypted document are encrypted with the key of their object, so they
+        # are kept as stored until something reads them. Whether it is encrypted shows only at the
+        # end (in its trailer), so look for the word first, and read the objects again if the
+        # trailer has it written another way (with escape codes).
+        self.sealed = b"/Encrypt" in self.data
+        self._read_body()
+        if self.encrypted and not self.sealed:
+            self.objects, self.defined, self.trailers, self.swallowed = {}, [], [], []
+            self.notes.clear()
+            self.work = 0
+            self.sealed = True
+            self._read_body()
+        if self.encrypted:
+            self._open()
+        packed = [v for _, v in self.defined if isinstance(v, Stream) and v.info.get("Type") == "ObjStm"]
+        if self.locked:
+            if packed:
+                self.notes.append(f"encrypted ({self.locked}): the {len(packed)} compressed object stream(s) "
+                                  "could not be read")
+            return
+        for stream in packed:
+            if len(self.defined) >= MAX_OBJECTS:
+                break
+            self._object_stream(stream)
+
+    def _read_body(self) -> None:
+        """Reads the objects in the file body and the trailers."""
         data = self.data
         parser = _Parser(data, self.disguised)
         starts: set[int] = set()
@@ -710,6 +814,7 @@ class Pdf:
                     self._read(parser, m, keep=True)
         inside = _Spans((v.start, v.end) for _, v in self.defined if isinstance(v, Stream))
         found = list(_TRAILER.finditer(data))
+        parser.owner = None                     # a trailer's strings (its /ID) are not encrypted
         for i, m in enumerate(found):
             if inside.covers(m.start()):
                 continue                    # an attached PDF's own trailer
@@ -719,24 +824,14 @@ class Pdf:
                 continue
             if isinstance(value, dict):
                 self.trailers.append(value)
-        streams = [v for _, v in self.defined if isinstance(v, Stream)]
-        self.trailers += [s.info for s in streams if s.info.get("Type") == "XRef"]
+        self.trailers += [v.info for _, v in self.defined if isinstance(v, Stream) and v.info.get("Type") == "XRef"]
         self.encrypted = any(t.get("Encrypt") is not None for t in self.trailers)
-        packed = [s for s in streams if s.info.get("Type") == "ObjStm"]
-        if self.encrypted:
-            if packed:
-                self.notes.append(f"encrypted: the {len(packed)} compressed object stream(s) could not be read "
-                                  "(decrypting PDFs is not supported yet)")
-            return
-        for stream in packed:
-            if len(self.defined) >= MAX_OBJECTS:
-                break
-            self._object_stream(stream)
 
     def _read(self, parser: _Parser, m: re.Match, keep: bool = False) -> int:
         """Reads the object whose header m found, and gives where the next one may start. keep: an
         object already read under the same number stays the one used."""
-        num = int(m.group(1))
+        num, gen = int(m.group(1)), int(m.group(2))
+        parser.owner = (num, gen) if self.sealed else None
         try:
             # A string never closed would run on through the objects after it: read no further
             # than the first object that follows an "endobj".
@@ -748,7 +843,7 @@ class Pdf:
             pos = max(m.end(), end - 64)          # the next object begins inside this one: it was cut short
         elif isinstance(value, dict) and (found := self._stream(value, end)) is not None:
             value, pos = found
-            value.num = num
+            value.num, value.gen = num, gen
         elif self._header_in(m.end(), end):
             self.swallowed.append((m.end(), end))   # a string never closed took in the objects after it
         self.defined.append((num, value))
@@ -810,7 +905,7 @@ class Pdf:
                     and all(type(w) is int and 0 <= w <= 8 for w in widths) and widths[1]):
                 continue
             w1, w2, w3 = widths
-            size, raw = w1 + w2 + w3, self._work(v, MAX_WORK)
+            size, raw = w1 + w2 + w3, self._work(v, MAX_WORK) or b""
             for i in range(0, len(raw) - size + 1, size):
                 if not w1 or int.from_bytes(raw[i:i + w1], "big") == 1:      # 1: an object in the file body
                     out.add(int.from_bytes(raw[i + w1:i + w1 + w2], "big"))
@@ -865,7 +960,7 @@ class Pdf:
         count, first = self.resolve(stream.info.get("N")), self.resolve(stream.info.get("First"))
         if type(count) is not int or type(first) is not int or count <= 0 or first < 0:
             return
-        raw = self._work(stream, MAX_WORK)
+        raw = self._work(stream, MAX_WORK) or b""
         numbers = [int(x) for x in re.findall(rb"\d{1,12}", raw[:first])[:2 * count]]
         pairs = [(numbers[i], first + numbers[i + 1]) for i in range(0, len(numbers) - 1, 2)]
         starts = sorted({at for _, at in pairs} | {len(raw)})
@@ -888,20 +983,61 @@ class Pdf:
             if not known:
                 self.objects[num] = value
 
-    def decode(self, stream: Stream, limit: int) -> tuple[bytes, str]:
-        """The stream's data with its filters undone, up to limit bytes, and why that is not all of
-        it ("" when it is): TOO_LARGE, or a filter zscan can't undo (an image codec)."""
-        data = self.data[stream.start:stream.end]
+    def _filters(self, stream: Stream) -> tuple[list, list]:
+        """The stream's /Filter entries and their /DecodeParms, as lists."""
         filters = self.resolve(stream.info.get("Filter"))
         params = self.resolve(stream.info.get("DecodeParms", stream.info.get("DP")))
         if isinstance(filters, str):
-            filters, params = [filters], [params]
-        elif isinstance(filters, list):
-            params = params if isinstance(params, list) else [params]
-        else:
-            filters = []
+            return [filters], [params]
+        if isinstance(filters, list):
+            return filters, params if isinstance(params, list) else [params]
+        return [], []
+
+    def _method(self, stream: Stream, filters: list, params: list) -> str:
+        """How the stream's data is encrypted (pdfcrypt.IDENTITY: it isn't, or can't be decrypted)."""
+        crypt = self.crypt
+        if crypt is None:
+            return pdfcrypt.IDENTITY
+        kind = stream.info.get("Type")
+        if kind == "XRef" or (kind == "Metadata" and not crypt.metadata):
+            return pdfcrypt.IDENTITY
+        if filters and self.resolve(filters[0]) == "Crypt":       # its own crypt filter
+            p = self.resolve(params[0]) if params else None
+            return crypt.method(self.resolve(p.get("Name")) if isinstance(p, dict) else None)
+        return crypt.files if kind == "EmbeddedFile" else crypt.streams
+
+    def _decrypt(self, stream: Stream, data: bytes, method: str, prefix: int):
+        """The stream's data decrypted (only its first prefix bytes if prefix >= 0), or None when
+        that would take the file past zscan's decryption limit."""
+        whole = prefix < 0 or prefix >= len(data)
+        if not whole:
+            data = data[:prefix]
+        if self.decrypted + len(data) > self.max_decrypt:
+            note = f"encrypted: some of it was not checked, because {self._limit_reached()}"
+            if note not in self.notes:
+                self.notes.append(note)
+            return None
+        self.decrypted += len(data)
+        try:
+            return self.crypt.open(data, stream.num, stream.gen, method, whole)
+        except Exception:  # noqa: BLE001 - hostile data
+            return b""
+
+    def decode(self, stream: Stream, limit: int, prefix: int = -1) -> tuple[bytes, str]:
+        """The stream's data with its filters undone, up to limit bytes, and why that is not all of
+        it ("" when it is): TOO_LARGE, UNDECRYPTED, or a filter zscan can't undo (an image codec).
+        prefix: decrypt only that many bytes of an encrypted stream (to look at its beginning)."""
+        data = self.data[stream.start:stream.end]
+        filters, params = self._filters(stream)
         if len(filters) > MAX_FILTERS:
             return b"", f"{len(filters)} filters"
+        method = self._method(stream, filters, params)
+        if method != pdfcrypt.IDENTITY:
+            if prefix < 0 and all(self.resolve(f) == "Crypt" for f in filters):
+                prefix = limit + 48             # not compressed: no more than the limit lets through
+            data = self._decrypt(stream, data, method, prefix)
+            if data is None:
+                return b"", UNDECRYPTED
         for i, f in enumerate(filters):
             f = self.resolve(f)
             kind = _FILTERS.get(f) if isinstance(f, str) else None
@@ -924,13 +1060,33 @@ class Pdf:
             if not any(n.startswith("too much compressed") for n in self.notes):
                 self.notes.append("too much compressed data: some streams were not unpacked")
             return b""
-        raw, _ = self.decode(stream, min(limit, room))
+        raw, why = self.decode(stream, min(limit, room))
         self.work += len(raw)
-        return raw
+        return None if why == UNDECRYPTED else raw
+
+    def _head(self, stream: Stream, n: int) -> bytes:
+        """The first n bytes of the stream's data with its filters undone, decrypting no more of an
+        encrypted stream than that takes."""
+        filters, params = self._filters(stream)
+        if self._method(stream, filters, params) == pdfcrypt.IDENTITY:
+            return self.decode(stream, n)[0]
+        size, take = stream.end - stream.start, 256
+        while True:
+            head, why = self.decode(stream, n, take if take < size else -1)
+            if len(head) >= n or take >= size or why == UNDECRYPTED:
+                return head[:n]
+            take *= 4
+
+    def _predicted(self, stream: Stream) -> bool:
+        """Whether a predictor (PNG or TIFF) is undone after a filter: rows, not bytes, come out."""
+        for p in map(self.resolve, self._filters(stream)[1]):
+            if isinstance(p, dict) and type(self.resolve(p.get("Predictor"))) is int and self.resolve(p["Predictor"]) >= 2:
+                return True
+        return False
 
     def _string(self, value) -> str:
-        value = self.resolve(value)
-        return _text(value) if isinstance(value, bytes) and not self.encrypted else ""
+        value = self._plain(self.resolve(value))
+        return _text(value) if isinstance(value, bytes) else ""
 
     def _file_name(self, value) -> str:
         """The file a file specification names: a string, or a dictionary with /UF, /F..."""
@@ -1092,18 +1248,20 @@ class Pdf:
                 texts.append((f"object {num}" + (f", runs {label}" if label else ""), code))
         for form in forms:
             parts = self._xfa_parts(form)
-            if self.encrypted:
+            if self.locked:
                 unreadable += len(parts)
                 continue
-            xml = b"".join(self._work(p, MAX_SCRIPT) for p in parts)
+            pieces = [self._work(p, MAX_SCRIPT) for p in parts]
+            unreadable += pieces.count(None)
+            xml = b"".join(x for x in pieces if x)
             for m in _XFA_SCRIPT.finditer(xml[:MAX_SCRIPT]):
                 code = _text(m.group(1))
                 code = _CDATA.sub(r"\1", code) if "<![CDATA[" in code else html.unescape(code)
                 if code.strip():
                     texts.append(("XFA form script", code))
         if unreadable:
-            self.notes.append(f"encrypted: {unreadable} script(s) could not be read "
-                              "(decrypting PDFs is not supported yet)")
+            why = self.locked or self._limit_reached()
+            self.notes.append(f"encrypted ({why}): {unreadable} script(s) could not be read")
         pieces, seen = [], set()
         for heading, code in texts:
             code = code.strip()
@@ -1146,20 +1304,20 @@ class Pdf:
     def _script(self, value):
         """A /JS entry's code: "" if there is none, None if it can't be read (encrypted)."""
         value = self.resolve(value)
-        if isinstance(value, (Stream, bytes)) and self.encrypted:
-            return None
         if isinstance(value, Stream):
-            return _text(self._work(value, MAX_SCRIPT))
-        if isinstance(value, bytes):
-            return _text(value)
-        return ""
+            code = None if self.locked else self._work(value, MAX_SCRIPT)
+        elif isinstance(value, (bytes, _Sealed)):
+            code = self._plain(value)
+        else:
+            return ""
+        return None if code is None else _text(code)
 
     def _launches(self, launches: list, when: dict) -> None:
         kinds: dict[int, list[str]] = {}
         opening = False
         for action in launches:
             target, params = self._launch_target(action)
-            if self.encrypted:
+            if self.locked:
                 severity, shown = 3, "its target is encrypted"
             else:
                 severity = launch_severity(target, params)
@@ -1191,14 +1349,15 @@ class Pdf:
 
     def _automatic_links(self, automatic: list) -> None:
         pages, forms = [], []
+        unknown = "(encrypted)" if self.locked else "(no address)"
         for action, label in automatic:
             if label != OPENS:
                 continue
             kind = action.get("S")
             if kind == "URI":
-                pages.append(mail._short(self._string(action.get("URI"))) or "(encrypted)")
+                pages.append(mail._short(self._string(action.get("URI"))) or unknown)
             elif kind == "SubmitForm":
-                forms.append(mail._short(self._file_name(action.get("F"))) or "(encrypted)")
+                forms.append(mail._short(self._file_name(action.get("F"))) or unknown)
         if pages:
             self.found.append(Finding(SOURCE, "PDF opens a web page when opened", 2, "; ".join(pages[:3])))
         if forms:
@@ -1240,13 +1399,18 @@ class Pdf:
     def _hidden(self) -> None:
         """Programs stored in streams that are not attachments (where only an exploit would look),
         and whatever follows the end of the document."""
-        if not self.encrypted:
+        if not self.locked:
             attached = {id(s) for _, s, _ in self.files}
             for num, v in self.defined:
                 if (not isinstance(v, Stream) or id(v) in attached
                         or v.info.get("Type") in ("ObjStm", "XRef", "EmbeddedFile", "Metadata")):
                     continue
-                head, _ = self.decode(v, SNIFF)
+                if self.crypt is None:
+                    head, _ = self.decode(v, SNIFF)
+                else:                       # decrypt only the start of each stream, unless a program begins there
+                    head = self._head(v, SNIFF if self._predicted(v) else 8)
+                    if head.startswith(_PROGRAM_MAGIC) and len(head) < SNIFF:
+                        head = self._head(v, SNIFF)
                 kind = detect_type(head) if head.startswith(_PROGRAM_MAGIC) else ""
                 if kind in PROGRAMS:
                     self.hidden.append((num, v, kind))
@@ -1270,6 +1434,7 @@ class Pdf:
 
 
 _WSB = rb"[\x00\t\n\x0c\r ]"
+# /Encrypt however it is written, #xx escapes and all.
 _OBJECT = re.compile(rb"(?<![0-9])(\d{1,10})" + _WSB + rb"+(\d{1,5})" + _WSB + rb"+obj(?![A-Za-z0-9])")
 _TRAILER = re.compile(rb"trailer" + _WSB + rb"*<<")
 _EOF = re.compile(rb"%%EOF")
