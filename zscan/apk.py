@@ -299,7 +299,7 @@ def check(data: bytes) -> tuple:
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
         infos = z.infolist()
-    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError):
         return [], []
     names = [i.filename for i in infos]
     if not is_apk(names):

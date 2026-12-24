@@ -11,7 +11,7 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, elf, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
+from . import (analysis, apk, chm, documents, elf, fields, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
                obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
                shellfiles, signature, smuggling, wmi)
 from .analysis import NSIS
@@ -355,6 +355,7 @@ class Scanner:
             macros = documents.extract_vba(data)
             f += documents.macro_findings(macros.modules)
             f += documents.xls_xlm_findings(data)
+            f += fields.doc_findings(data)
             rep.unscanned += macros.notes
         elif rep.file_type == "zip":
             f += documents.ooxml_findings(data)
@@ -375,6 +376,8 @@ class Scanner:
             f += regfile.findings(data)
         if (rep.file_type == "text" or rep.file_type in DATA_TYPES) and rep.size <= launchd.MAX_SIZE:
             f += launchd.findings(data)
+        if rep.file_type in TEXT_OR_DATA and fields.is_word_xml(data):
+            f += fields.word_xml_findings(data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
         if rep.file_type == "pe":

@@ -132,6 +132,14 @@ def test_carried_app_is_checked_too(scanner, tmp_path):
     assert "Hides its icon and has the abilities Android banking trojans use" in titles(child.findings)
 
 
+def test_a_zip_python_will_not_open():
+    """zipfile refuses a whole zip when one entry asks for a newer zip version: that must not stop the scan."""
+    data = bytearray(build_apk(build_axml(manifest("com.example.x"))))
+    cd = data.rfind(b"PK\x01\x02")
+    data[cd + 6:cd + 8] = (64).to_bytes(2, "little")      # version needed to extract: 6.4
+    assert apk.check(bytes(data)) == ([], [])
+
+
 def test_other_zips_are_not_apps():
     assert apk.check(make_zip({"word/document.xml": b"<w/>", "[Content_Types].xml": b"<Types/>"})) == ([], [])
     # An Android project's sources: a text manifest, not an app.

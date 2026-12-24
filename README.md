@@ -25,7 +25,7 @@ opened in memory, never extracted to disk.
 | Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
 | Mac installers and launch items | Mac installer packages (`.pkg`) are unpacked down to the files they install and the scripts they run as root; Installer JavaScript that runs programs as soon as the package is opened is MED, HIGH when it runs a shell, a download or a decoder, and install scripts that download and run code or run encoded commands are MED. Launch agents and daemons (the property lists that make macOS start a program by itself, XML or binary) are MED when they start a program from a temporary, shared or hidden folder, load a library into the program, or pose as part of macOS, and HIGH when they run a command that downloads or decodes code (see "Mac installer packages and launch items" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
-| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Linked objects are read too: one that loads from a web address or another computer (CVE-2017-0199), or from a local file that runs code, is HIGH, and a SOAP, script or "new" moniker (CVE-2017-8759, CVE-2017-8570) is CRIT (see "Linked objects"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
+| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, however the link is written in the package's XML (namespace prefixes, single quotes, character references, UTF-16), and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Linked objects are read too: one that loads from a web address or another computer (CVE-2017-0199), or from a local file that runs code, is HIGH, and a SOAP, script or "new" moniker (CVE-2017-8759, CVE-2017-8570) is CRIT (see "Linked objects"). Word fields that run commands through DDE (`DDEAUTO ... cmd.exe "/k ..."`) are read in `.doc`, `.docx`, Word XML and RTF, however they are broken up: a command interpreter is CRIT, another program HIGH (see "DDE commands in Word documents"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
@@ -741,6 +741,54 @@ link's relative source when there is one, so both the relative and the absolute 
 Several links in one document count once. When an RTF object's OLE file is damaged, the monikers
 are found by their class IDs.
 
+### DDE commands in Word documents
+
+A Word field is an instruction Word evaluates to make text: a page number, today's date, an address
+in a mail merge. A `DDE` or `DDEAUTO` field asks another program for data over Dynamic Data Exchange,
+and when that program isn't running, Word offers to start it with the field's topic as its command
+line. In 2017 that became a way to run commands from documents without macros:
+
+    DDEAUTO c:\\windows\\system32\\cmd.exe "/k powershell ..."
+
+A `DDEAUTO` field updates as the document opens; a `DDE` field when its fields are updated, or as the
+document opens when the field or the whole document is marked to (`w:dirty`, `\flddirty`,
+`w:updateFields`). In December 2017 Microsoft turned DDE off in Word (advisory ADV170021) unless a
+registry setting, `AllowDDE`, turns it back on. A Word without that update shows two warnings, and
+starts the program when the reader answers yes to them.
+
+ZScan reads the fields where Word keeps them, and runs nothing:
+
+- Word 2007 and later (`.docx`, `.docm`, `.dotx` ...): every part of the package whose content type
+  is Word's, whatever its name (the main document, headers, footnotes, comments ...), and Word XML
+  files (Word 2003 XML and flat packages). Instructions split across runs, comments, CDATA,
+  character references, any namespace prefix and UTF-16 are read as Word reads them, and markup in
+  other namespaces is skipped, as Word skips it;
+- Word 97-2003 (`.doc`): the document's text, put together from its piece table as Word does (fast
+  saves leave pieces out of order), in 8-bit and UTF-16 text;
+- RTF: `{\field{\*\fldinst ...}}`, however many groups, control words, `\'41` and `\u` characters
+  break the instruction up.
+
+A field inside another's instruction stands for its value, as in Word: `QUOTE` fields are worked out
+(their text, or the characters their codes stand for: `{QUOTE 99 109 100}` is `cmd`), others stand
+for the result stored with them.
+
+| The DDE field | Finding |
+|---|---|
+| Runs a command interpreter or script host (`cmd`, `powershell`, `mshta`, `regsvr32` ...) as its program or anywhere in its command line | CRIT: `Document runs a command through DDE` |
+| Starts another program as the document opens | HIGH: `Document starts a program through DDE` |
+| Starts another program when its fields are updated | MED: `Document starts a program through DDE` |
+| Asks Office for data (`excel` with a workbook) | INFO: `Document has a DDE link to Office data` |
+
+The finding shows the command as Word would run it, and says when it was built from other fields:
+`DDEAUTO field (built from other fields): c:\windows\system32\cmd.exe /k calc.exe`. Several DDE
+fields in one document count once.
+
+Limits are reported, not silent, since something could be hidden past them. Fields nested too deep
+(more than 32 levels), too long to work out within a limit no real document comes near, or too many
+(more than 100,000) are MED: `Document has fields too complex to read`. Of an Office 2007+ file, at
+most 64 MB of a part and 128 MB in all are read. A part past that made of padding (it packs better
+than 200:1), or a file past that, is MED: `Document is padded past what can be checked`.
+
 ### Pictures, sound, video and fonts
 
 A picture is a handy place to hide a program: mail filters and people let pictures through, and a
@@ -1030,7 +1078,7 @@ themselves were checked the other way round: LibreOffice and msoffcrypto-tool op
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data and links of every kind, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data, links of every kind and Word fields that would start the calculator or Notepad, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -1066,6 +1114,7 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Embedded objects: the 49 test documents of the oletools project's `oleobj` tests (Word, Excel and PowerPoint in every old and new format, templates and add-ins, OpenDocument, Unicode file names; 33 carry a packaged file, 13 link to a remote object) | All 33 packaged files come out with the contents and names oletools expects (their real Unicode names, where Office stored them). The 4 documents carrying `calc.exe` or a shortcut are now flagged (ZScan 0.44 found them clean); the other 32 are clean, and the 13 links are flagged as before |
 | Embedded objects that LibreOffice 24.2 wrote: a packaged file saved in `.doc`, `.docx`, `.xls`, `.ppt` and `.pptx`, and 12 Math formulas saved as Equation Editor objects in `.doc`, `.xls` and `.ppt` | The packaged file comes out of every one, and all 12 equations are followed cleanly to their end, a 3 x 3 matrix among them. (LibreOffice writes an embellishment record in 3 bytes, where the MTEF specification gives 2; ZScan accepts both) |
 | Linked objects: the example in Microsoft's specification (MS-OLEDS 3.2, an object linked to an Excel workbook by file monikers, with a Windows link-tracking block), and a CVE-2017-0199-shaped RTF built from the specification | ZScan reads the example's relative and absolute sources (`..\test.xls`, `E:\oleds\excel\test.xls`) and notes the link as INFO. On the RTF, the oletools project's `rtfobj` agrees: an `OLE2Link` object of class StdOleLink, and the same address. The 104 documents of oletools' test set give exactly the results of ZScan 0.45 (they hold no linked objects), and LibreOffice's objects (20-byte `\x01Ole` streams) are not taken for links |
+| Word documents with DDE fields: the 12 Word test documents of the oletools project's `msodde` tests (`.doc` from Office 2003, 2013 (UTF-16, Korean) and 2016, `.docx`, `.docm`, Word 2003 and 2007 XML; 5 without DDE), the RTF specification 1.7 (1,502 fields: hyperlinks, page references and more), and documents LibreOffice 24.2 wrote with page number, time, file name, initials and hyperlink fields, in 5 formats | All 7 with DDE are flagged CRIT, with the command msodde shows; ZScan 0.46 found them all clean. The other 5, the specification and the LibreOffice documents are clean. (0.46 rated the specification suspicious, for the `\objupdate` it explains; 0.47 tells the control word from its text.) Documents built to be slow: 11 MB with 300 chains of 32 `QUOTE` fields around 30,000 characters takes 2 s, and a 1.8 MB one that unpacks to 1.8 GB of spaces inside tags takes 2 s and 260 MB of memory |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -1096,7 +1145,9 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   Editor itself writes. Word's XML formats (Flat OPC and Word 2003 XML), which carry their objects
   and macros as base64, are not opened.
 - Linked objects: what a link would load is not fetched, so it is not checked. Links kept outside an
-  object are not read: a PowerPoint 97-2003 file's link records and Word's `LINK` and `DDE` fields.
+  object are not read: a PowerPoint 97-2003 file's link records and Word's `LINK` fields.
+- DDE: Excel's DDE links and formulas (`.xls`, `.xlsx`, CSV) are not read yet, nor are DDE connections in
+  OpenDocument files, fields in Word documents saved as web pages, or what a DDE field would fetch.
 - PDF files: documents that need a password to open (unless the message carrying them gives it),
   or that are encrypted with certificates or a security handler other than the standard one, are
   not decrypted, so their scripts and attached

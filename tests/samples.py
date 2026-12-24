@@ -2279,3 +2279,91 @@ def encrypted_ppt(token: bool = True, summary: bool = False) -> bytes:
     if summary:
         tree["EncryptedSummary"] = b"\0" * 64
     return build_cfb(tree)
+
+
+# ---------------------------------------------------------------- Word fields (DDE)
+
+WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def _xml_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def field_runs(*instruction, result: str = "", dirty: bool = False, prefix: str = "w") -> str:
+    """WordprocessingML for a field written as runs: begin, the instruction (each string its own
+    w:instrText; one starting with "<" is put in as it is, a nested field say), separate, result, end."""
+    p, d = prefix, f' {prefix}:dirty="true"' if dirty else ""
+    out = f'<{p}:r><{p}:fldChar {p}:fldCharType="begin"{d}/></{p}:r>'
+    for part in instruction:
+        out += part if part.startswith("<") else (
+            f'<{p}:r><{p}:instrText xml:space="preserve">{_xml_escape(part)}</{p}:instrText></{p}:r>')
+    out += f'<{p}:r><{p}:fldChar {p}:fldCharType="separate"/></{p}:r>'
+    if result:
+        out += f"<{p}:r><{p}:t>{_xml_escape(result)}</{p}:t></{p}:r>"
+    return out + f'<{p}:r><{p}:fldChar {p}:fldCharType="end"/></{p}:r>'
+
+
+def field_simple(instruction: str, result: str = "") -> str:
+    inner = f"<w:r><w:t>{_xml_escape(result)}</w:t></w:r>" if result else ""
+    return f'<w:fldSimple w:instr="{_xml_escape(instruction)}">{inner}</w:fldSimple>'
+
+
+def word_body(body: str, prefix: str = "w") -> bytes:
+    return (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><{prefix}:document xmlns:{prefix}="{W_NS}">'
+            f"<{prefix}:body><{prefix}:p>{body}</{prefix}:p></{prefix}:body></{prefix}:document>").encode()
+
+
+def build_docx(body: str = "", parts: dict | None = None, main: str = "word/document.xml",
+               types: dict | None = None, prefix: str = "w") -> bytes:
+    """A .docx whose main document (named main) holds body, WordprocessingML for one paragraph.
+    types maps more part names to their content types, as [Content_Types].xml declares them."""
+    overrides = {main: WORD_MAIN, **(types or {})}
+    ct = ('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          + "".join(f'<Override PartName="/{n}" ContentType="{t}"/>' for n, t in overrides.items()) + "</Types>")
+    files = {"[Content_Types].xml": ct.encode(), "_rels/.rels": rels(("officeDocument", main, False)),
+             main: word_body(body, prefix)}
+    files.update(parts or {})
+    return make_zip(files)
+
+
+def build_word97(*pieces, table: str = "1Table", encrypted: bool = False, prc: bytes = b"",
+                 order: list | None = None, nfib: int = 0xC1, fc_clx: int = 16, clx: bytes | None = None,
+                 stream: str | None = None, pairs: int = 0x5D) -> bytes:
+    """A Word 97-2003 document (MS-DOC): a FIB, the text, and a piece table in the table stream.
+    Each piece is text, or (text, wide): 8-bit pieces are kept at fc / 2 with fCompressed set, wide
+    ones in UTF-16. order lists where each piece goes in the stream (Word's fast saves append), and
+    prc is formatting put before the piece table. Field characters (0x13 0x14 0x15) in the text
+    make fields. For damaged documents: nfib, where the FIB says the piece table is (fc_clx), the
+    piece table itself (clx), the name the table stream is written under (stream), and how many
+    offsets the FIB says it has (pairs)."""
+    pieces = [(p, False) if isinstance(p, str) else p for p in pieces]
+    flags = (0x0200 if table == "1Table" else 0) | (0x0100 if encrypted else 0)
+    fib = struct.pack("<HHHHHHHIBBHHII", 0xA5EC, nfib, 0, 0x409, 0, flags, 0xBF, 0, 0, 0, 0, 0, 0, 0)
+    fib += struct.pack("<H", 14) + bytes(28) + struct.pack("<H", 22) + bytes(88) + struct.pack("<H", pairs)
+    rgfclcb = bytearray(0x5D * 8)
+    body, fcs = bytearray(), [0] * len(pieces)
+    base = 1024
+    for i in (order or range(len(pieces))):
+        text, wide = pieces[i]
+        while len(body) % 2:
+            body += b"\0"
+        if wide:
+            fcs[i] = base + len(body)
+            body += text.encode("utf-16-le")
+        else:
+            fcs[i] = ((base + len(body)) * 2) | 0x40000000
+            body += text.encode("cp1252")
+    cps = [0]
+    for text, _wide in pieces:
+        cps.append(cps[-1] + len(text))
+    plc = struct.pack(f"<{len(cps)}I", *cps) + b"".join(struct.pack("<HIH", 0, fc, 0) for fc in fcs)
+    if clx is None:
+        clx = (b"\x01" + struct.pack("<h", len(prc)) + prc if prc else b"") + b"\x02" + struct.pack("<I", len(plc)) + plc
+    struct.pack_into("<II", rgfclcb, 33 * 8, fc_clx, len(clx))      # fcClx, lcbClx
+    fib += bytes(rgfclcb) + struct.pack("<H", 0)
+    word = fib.ljust(base, b"\0") + bytes(body)
+    return build_cfb({"WordDocument": word.ljust(4096, b"\0"), stream or table: (b"\0" * 16 + clx).ljust(512, b"\0")})
