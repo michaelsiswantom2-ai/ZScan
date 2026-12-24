@@ -235,10 +235,10 @@ def test_backslashes_in_local_headers_are_read(scanner, tmp_path):
     assert not rep.partly_scanned
 
 
-def test_other_name_mismatches_are_still_refused(scanner, tmp_path):
+def test_other_name_mismatches_are_read_and_mentioned(scanner, tmp_path):
     rep = scan(scanner, tmp_path, "odd.zip", zip_with_local_name("Config/a.cfg", "Config/b.cfg"))
-    assert rep.children == [] and rep.partly_scanned
-    assert "differ" in " ".join(rep.unscanned)
+    assert [c.path.split("!")[-1] for c in rep.children] == ["Config/a.cfg"] and rep.verdict == "clean"
+    assert "other names in their own headers" in rep.findings[0].detail
 
 
 # ------------------------------------------------------------ ZScan's history and its reports

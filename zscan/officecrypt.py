@@ -23,11 +23,11 @@ import hashlib
 import io
 import re
 import struct
-import zipfile
 from collections import deque
 from typing import Iterator
 from xml.parsers import expat
 
+from . import zips
 from .analysis import Finding
 from .archives import UNLOCKED, Budget, Member
 from .ciphers import aes_cbc_decrypt, aes_ecb_decrypt, fast, rc4
@@ -421,11 +421,11 @@ _MAIN = re.compile(rb'contenttype="([^"]*\.main(?:\+xml)?)"')
 def _package_name(package: bytes) -> str:
     """decrypted.docx, .xlsm and so on, by the content type of the package's main part."""
     try:
-        zf = zipfile.ZipFile(io.BytesIO(package))
+        zf = zips.open(package)
     except Exception:  # noqa: BLE001 - not an Office document after all; scanned all the same
         return "EncryptedPackage (decrypted)"
     try:
-        types = zf.read("[Content_Types].xml").lower()
+        types = zf.content(zf.getinfo("[Content_Types].xml"), 1 << 20)[0].lower()
     except Exception:  # noqa: BLE001
         return "decrypted.zip"
     main = _MAIN.search(types)

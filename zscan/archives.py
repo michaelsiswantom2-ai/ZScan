@@ -11,12 +11,11 @@ import gzip
 import io
 import lzma
 import re
-import struct
 import tarfile
-import warnings
-import zipfile
 from dataclasses import dataclass
 from typing import Iterator
+
+from . import zips
 
 ARCHIVE_TYPES = {"zip", "tar", "gzip", "bzip2", "xz", "zstd", "7z", "rar", "iso", "onenote", "cab", "chm",
                  "xar", "cpio", "pbzx", "email", "mbox", "tnef", "pdf"}
@@ -57,6 +56,7 @@ class Member:
     encrypted: bool = False
     bomb: int = 0                 # severity of a zip-bomb sign: 3 extreme compression, 4 a forged layout
     password: str = ""            # the password that opened an encrypted member (data is then its content)
+    damage: str = ""              # what is wrong with a member that was read all the same
 
 
 class Budget:
@@ -130,14 +130,16 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         yield Member("", note=f"unreadable {file_type}: {type(e).__name__}: {e}")
 
 
-def _zip_members(data: bytes, budget: Budget) -> Iterator[Member]:
+def _zip_members(data: bytes | zips.Zip, budget: Budget) -> Iterator[Member]:
     lim = budget.limits
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
+        zf = zips.open(data)
         infos = [i for i in zf.infolist() if not i.is_dir()]
     except Exception as e:  # noqa: BLE001
         yield Member("", note=f"unreadable zip: {type(e).__name__}: {e}")
         return
+    if zf.cut:
+        yield Member("", note="the end of the archive is missing")
     if len(infos) > lim.max_members:
         yield Member("", note=f"only the first {lim.max_members} of {len(infos)} members scanned")
         infos = infos[:lim.max_members]
@@ -153,7 +155,7 @@ def _zip_members(data: bytes, budget: Budget) -> Iterator[Member]:
                                       f"({total // ctotal}:1); only what fits the limits is read")
     for info in infos:
         if info.flag_bits & 0x1:
-            yield _locked_zip_member(data, info, budget)
+            yield _locked_zip_member(zf.data, info, budget)
             continue
         size, csize = info.file_size, max(info.compress_size, 1)
         if size >= lim.bomb_bytes and size / csize > lim.max_ratio:
@@ -166,17 +168,18 @@ def _zip_members(data: bytes, budget: Budget) -> Iterator[Member]:
         if not budget.take(size):
             yield Member(info.filename, note="archive size budget used up, skipped")
             continue
-        _accept_separator_spelling(data, info)
         try:
             # Read at most the declared size + 1 so a lying header cannot blow up memory.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")  # zipfile warns about overlaps; we check for them ourselves
-                with zf.open(info) as fh:
-                    body = fh.read(size + 1)
-            if len(body) > size:
-                yield Member(info.filename, bomb=4, note="member larger than its header says")
-                continue
-            yield Member(info.filename, body)
+            body, damage = zf.content(info, size + 1)
+            if len(body) > size:            # it holds more than its header says: read what the limits allow
+                room = min(lim.max_member_bytes - size, lim.max_total_bytes - budget.used)
+                body, damage = zf.content(info, size + room + 1)
+                if len(body) > size + room:
+                    bomb = 3 if size + room == lim.max_member_bytes else 0
+                    yield Member(info.filename, bomb=bomb, note="holds more than its header says, and than is read")
+                    continue
+                budget.take(len(body) - size)
+            yield Member(info.filename, body, damage=damage)
         except Exception as e:  # noqa: BLE001 - zlib.error, BadZipFile, lzma/bz2 errors, ...
             yield Member(info.filename, note=f"unreadable: {type(e).__name__}: {e}")
 
@@ -196,23 +199,6 @@ def _locked_zip_member(data: bytes, info, budget: Budget) -> Member:
 
 def gib(n: int) -> str:
     return f"{n / 2**30:.1f} GiB"
-
-
-def _accept_separator_spelling(data: bytes, info) -> None:
-    """Some tools (CryEngine game packs, for one) write a member's name with "\\" in its local
-    header and "/" in the central directory. zipfile refuses such a member because the names
-    differ. They name the same file, so read it under the header's spelling. Any other
-    difference is left for zipfile to refuse."""
-    off = info.header_offset
-    if data[off:off + 4] != b"PK\x03\x04" or len(data) < off + 30:
-        return
-    (length,) = struct.unpack_from("<H", data, off + 26)
-    try:
-        local = data[off + 30:off + 30 + length].decode("utf-8" if info.flag_bits & 0x800 else "cp437")
-    except UnicodeDecodeError:
-        return
-    if local != info.orig_filename and local.replace("\\", "/") == info.orig_filename.replace("\\", "/"):
-        info.orig_filename = local
 
 
 def _zip_overlap(infos) -> str:

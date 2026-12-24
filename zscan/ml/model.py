@@ -12,14 +12,13 @@ about unseen files, not a signature match, so zscan reports it as a hint (see `s
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import time
 import urllib.request
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import zips
 from ..config import cache_dir
 
 MODEL_REPO = "joyce8/EMBER2024-benchmark-models"
@@ -120,7 +119,7 @@ def installed_models(directory: Path | None = None) -> dict:
 def looks_like_apk(data: bytes) -> bool:
     """An Android package is a zip with a manifest and compiled code."""
     try:
-        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        names = zips.open(data).namelist()
     except Exception:  # noqa: BLE001 - hostile or damaged zips raise many different errors
         return False
     return "AndroidManifest.xml" in names and any(n.startswith("classes") and n.endswith(".dex") for n in names)

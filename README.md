@@ -823,6 +823,40 @@ start. MP3, FLAC, TIFF, Photoshop, DDS, MPEG and some other files don't say wher
 program stored whole inside, or written as base64 text, is found. With `--no-unpack` media files are
 not looked into.
 
+### Damaged and odd zip files
+
+Office documents, Android and Java apps, browser extensions and ordinary archives are all zip files,
+and programs differ on how much disorder they put up with in one. Python's own zip reader, which
+ZScan used alone until version 0.47, gives up on a whole archive over one odd byte in the list of
+files at its end (its directory), and other scanners do too. Attackers make use of that:
+
+- documents damaged on purpose: Word offers to repair a file whose directory is missing or wrong, or
+  that has something in front of it, and then shows it. Phishing mails have done this since 2024
+  ([ANY.RUN](https://any.run/cybersecurity-blog/corrupted-files-attack/),
+  [SANS](https://www.sans.edu/cyber-research/mimic-octopus-weaponizing-file-corruption-recoverability-bypass-antivirus-email-filtering));
+- two archives joined into one file: 7-Zip shows the files of the first, Windows at times only those
+  of the second ([BleepingComputer](https://www.bleepingcomputer.com/news/security/hackers-now-use-zip-file-concatenation-to-evade-detection/));
+- Android apps whose directory and entry headers contradict each other: Android goes by the
+  directory, many tools stop ([Unit 42](https://unit42.paloaltonetworks.com/apk-badpack-malware-tampered-headers/)).
+
+ZScan goes by the directory where there is one, and by the headers in front of the entries where
+there is none or it leaves files out. It unpacks each file to its real end, whatever sizes and
+checksums the archive gives, and everything it finds gets the usual checks. What is wrong with the
+structure is reported too:
+
+| | Office file | Android app | Other zip file |
+|---|---|---|---|
+| Has to be repaired: no directory, or something in front | MED | LOW | INFO |
+| Holds files that its directory leaves out | LOW | LOW | LOW |
+| Anything else that keeps zip readers out: a zip version that doesn't exist, names that aren't valid text, junk after the directory, marks for encryption that isn't there, and so on | LOW | LOW | INFO |
+
+An Office file whose last part is cut short is most likely a download that stopped, so it is LOW,
+and reported as not fully scanned; blank lines in front (some web applications print them by
+mistake) are LOW too. Files with a wrong size or checksum are listed as INFO. A zip archive that
+stands behind something else (Chrome's `.crx` extensions, Java's `.jmod` modules, Python programs
+packed as `.pyz`, a web page) is opened as well, and a script or page in front of it is scanned like
+one of its files (`tool.pyz!in-front-of-the-archive`).
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -1078,7 +1112,7 @@ themselves were checked the other way round: LibreOffice and msoffcrypto-tool op
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data, links of every kind and Word fields that would start the calculator or Notepad, scripts with ransomware-style commands, nested and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data, links of every kind and Word fields that would start the calculator or Notepad, scripts with ransomware-style commands, nested, damaged and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -1109,6 +1143,8 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | PDF decryption: 324 of those PDFs encrypted by qpdf in 6 ways (RC4 with 40 and 128 bits, also with crypt filters; AES with 128 bits; AES with 256 bits, with and without encrypted metadata) | The same scripts, attached files and findings as the unencrypted copies in all 1,944 documents, in plain Python and with the `cryptography` package. In plain Python, AES-256 adds about 0.2 s per document (its password check is slow on purpose), the others a few milliseconds |
 | The 3,546 PDFs above, against ZScan 0.41 | Only the 3 encrypted ones it couldn't read before changed: the government form now opens (one LOW more, for its scripts that run when it opens; its XFA form parts are no longer listed as unreadable attachments), and the 2 that need a password are reported as before. No slower |
 | Password-protected zips: 8 small ones locked by 7-Zip 23.01, Info-ZIP Zip 3.0 and bsdtar 3.7.2 (the classic method, and AES with 128, 192 and 256 bits, AE-1 and AE-2; ASCII and non-ASCII passwords), and 5 of 3 to 4 MB | All open with the right password and none with a wrong one, in plain Python and with the `cryptography` package; the 3 MB ones in 0.3 to 1.4 s. 7-Zip accepts all 48 kinds of zip the tests encrypt themselves (each method with each compression, with and without a data descriptor), and bsdtar the 32 without bzip2, which it can't unpack when encrypted |
+| Zip structure: one Word document in 41 forms, 40 of them odd or damaged (a missing directory, wrong sizes, impossible version numbers, two archives joined and so on), each read by other programs too | ZScan reads the text of all 41 (0.47: 12). 7-Zip 23.01 reads 27, unzip 6.0 25, bsdtar 3.7.2 23, Java 21 22, LibreOffice 24.2 8. With a DDE command that starts a program in the document, ZScan reports all 41 as malicious (0.47: 8) |
+| 771 real zip archives on the machine (Java, Python, Go and others) against Python's `zipfile` | The same files with the same contents in all. Only Go's own deliberately broken test archives are called odd |
 | Encrypted Office files that LibreOffice 24.2 wrote (Standard encryption for `.xlsx` and `.docx`, RC4 for `.xls`; with an ASCII password, a non-ASCII one and `VelvetSweatshop`, and a workbook whose structure is protected) and msoffcrypto-tool 6.1 (Agile: AES-256, SHA-512, 100,000 rounds) | ZScan decrypts all of them to exactly what msoffcrypto-tool does (for `.xls`, apart from the FilePass record msoffcrypto-tool blanks out), in under 0.2 s each. The other way round, of 24 files encrypted the way the tests do it, LibreOffice opens those of the 7 kinds it supports (without asking, when the password is `VelvetSweatshop`, as Excel does) and msoffcrypto-tool those of its 10; AES-192 and AES-256 Standard encryption and 40- and 56-bit RC4 are beyond LibreOffice, 32-byte salts and AES-192 Agile encryption beyond msoffcrypto-tool |
 | 19 files encrypted with `VelvetSweatshop` (Agile) whose settings are written in unusual ways: a `>` inside a value, settings written twice (before and after the real ones, nested, in another namespace), UTF-16 without a byte order mark, no namespace, junk after the settings or their end tags missing | LibreOffice 24.2 opens 12 of them without asking for a password; ZScan decrypts all 19 to the document that was encrypted |
 | Embedded objects: the 49 test documents of the oletools project's `oleobj` tests (Word, Excel and PowerPoint in every old and new format, templates and add-ins, OpenDocument, Unicode file names; 33 carry a packaged file, 13 link to a remote object) | All 33 packaged files come out with the contents and names oletools expects (their real Unicode names, where Office stored them). The 4 documents carrying `calc.exe` or a shortcut are now flagged (ZScan 0.44 found them clean); the other 32 are clean, and the 13 links are flagged as before |
@@ -1134,6 +1170,9 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   with PKWARE's own "strong encryption". Inno Setup installers, NSIS installers compressed with bzip2, and other installers
   that pack their files, are not unpacked, and neither are Mac disk images (`.dmg`). Files over 64 MiB
   are skipped, which leaves out most large app installers.
+- Zip files: an archive behind a Linux or Mac program is not opened (behind a Windows program it is),
+  and files marked as password-protected in both places are taken to be, even if they aren't. Which
+  damaged documents Word really repairs was not tested: that is what ANY.RUN and SANS report.
 - Mac signatures: the code is checked against its signature, but not who signed it (no certificate
   chain, revocation or notarisation check). Installer packages show who signed them, unchecked too.
 - Mac login items (Background Task Management) are not listed by `--autoruns`.
