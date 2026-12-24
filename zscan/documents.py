@@ -12,15 +12,19 @@ Nothing is opened in Office and nothing runs. Three checks:
   (CVE-2022-30190, `ms-msdt:`) documents work.
 - RTF: embedded objects of the Equation Editor (CVE-2017-11882, CVE-2018-0802, still widely
   sent) and objects set to update themselves on opening.
+
+Word fields that run commands through DDE are read in fields.py.
 """
 from __future__ import annotations
 
+import html
 import io
 import re
 import struct
 import zipfile
 from dataclasses import dataclass, field
 
+from . import fields, xmltags
 from .analysis import Finding
 from .officecrypt import filepass
 
@@ -222,39 +226,64 @@ def macro_findings(modules: list) -> list:
 
 # ---------------------------------------------------------------- OOXML relationships
 
-_REL = re.compile(rb"<Relationship\b[^>]*>", re.I)
-_ATTR = re.compile(rb'(\w+)\s*=\s*"([^"]*)"')
+_RELATIONSHIP = xmltags.Tags("Relationship", "id", "type", "target", "targetmode", flags=re.I)
+_CONTENT_TYPE = xmltags.Tags("Override|Default", "contenttype", "partname", "extension")
 BAD_SCHEMES = ("ms-msdt:", "search-ms:", "ms-officecmd:", "mhtml:", "ms-excel:", "ms-word:", "ms-powerpoint:",
                "ms-appinstaller:", "file://", "\\\\")
 FETCHED = ("attachedtemplate", "oleobject", "frame", "subdocument", "externallinkpath", "hyperlink")
+MAX_PART = 64 << 20         # bytes read of one part
+MAX_PARTS = 128 << 20       # bytes read of all the parts of a file
+PADDED = 200                # a part past MAX_PART that packs better than this is padding, not a document
+
+
+class Package:
+    """The parts of an Office 2007+ file, read within limits. Names ignore case, as in Office. Parts
+    left unread are remembered: a few kilobytes of packed spaces can push a command past any limit."""
+
+    def __init__(self, data: bytes) -> None:
+        self.zf = zipfile.ZipFile(io.BytesIO(data))
+        self.names = self.zf.namelist()
+        self.left = MAX_PARTS
+        self.unread: list[str] = []
+
+    def find(self, name: str) -> str | None:
+        return next((n for n in self.names if n.lower() == name.lower()), None)
+
+    def read(self, name: str | None) -> bytes:
+        """What fits the limits of a part, or nothing if it isn't there or can't be read."""
+        if name is None:
+            return b""
+        info = self.zf.getinfo(name)
+        size = min(info.file_size, MAX_PART, self.left)
+        if size < info.file_size and (size == self.left or info.file_size > PADDED * info.compress_size):
+            self.unread.append(name)
+        try:
+            with self.zf.open(info) as f:
+                data = f.read(size)
+        except Exception:  # noqa: BLE001 - damaged or encrypted: the archive check notes it
+            return b""
+        self.left -= len(data)
+        return data
 
 
 def ooxml_findings(data: bytes) -> list:
-    """External relationships in an Office Open XML package (docx, xlsx, pptx ...)."""
+    """External relationships, Excel 4.0 macro sheets and DDE fields in an Office Open XML package
+    (docx, xlsx, pptx ...)."""
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
-        names = zf.namelist()
+        package = Package(data)
     except Exception:  # noqa: BLE001 - the archive check reports broken zips
         return []
-    if "[Content_Types].xml" not in names:
+    if package.find("[Content_Types].xml") is None:
         return []
     out = []
-    for name in names:
-        if not name.endswith(".rels"):
+    for name in package.names:
+        if not name.lower().endswith(".rels"):
             continue
-        info = zf.getinfo(name)
-        if info.file_size > 4 << 20 or info.flag_bits & 1:
-            continue
-        try:
-            xml = zf.read(name)
-        except Exception:  # noqa: BLE001
-            continue
-        for rel in _REL.findall(xml):
-            attrs = {k.lower(): v for k, v in _ATTR.findall(rel)}
-            if attrs.get(b"targetmode", b"").lower() != b"external":
+        for attrs in _relationships(package.read(name)):
+            if attrs.get("targetmode", "").lower() != "external":
                 continue
-            target = attrs.get(b"target", b"").decode("utf-8", "replace")
-            kind = attrs.get(b"type", b"").decode("utf-8", "replace").rsplit("/", 1)[-1].lower()
+            target = attrs.get("target", "")
+            kind = attrs.get("type", "").rsplit("/", 1)[-1].lower()
             low = target.lower().strip()
             if low.startswith(BAD_SCHEMES[:4]) or "ms-msdt" in low or (kind == "oleobject" and low.endswith("!")):
                 out.append(Finding("document", "Document opens an exploit-style link when loaded", 5,
@@ -263,7 +292,33 @@ def ooxml_findings(data: bytes) -> list:
                     low.startswith(("http:", "https:", "ftp:")) or low.startswith(BAD_SCHEMES[4:])):
                 out.append(Finding("document", f"Document fetches a remote {kind} when opened", 4,
                                    f"{target[:120]} (remote template injection, CVE-2017-0199 style)"))
-    return out + ooxml_xlm_findings(zf, names)
+    out += ooxml_xlm_findings(package)
+    out += fields.ooxml_findings((name, package.read(name)) for name in _word_parts(package))
+    if package.unread:
+        out.append(Finding("document", "Document is padded past what can be checked", 3,
+                           f"{', '.join(package.unread[:3])}: only {MAX_PART >> 20} MB of a part and {MAX_PARTS >> 20} MB "
+                           "of a file are read; a command could be hidden in the rest"))
+    return out
+
+
+def _relationships(xml: bytes):
+    return _RELATIONSHIP.find(xmltags.decode(xml))
+
+
+def _word_parts(package: Package) -> list:
+    """The parts Word reads text from, found by their content types as Word finds them (the main
+    document can be given any name)."""
+    parts, extensions = set(), set()
+    for attrs in _CONTENT_TYPE.find(xmltags.decode(package.read(package.find("[Content_Types].xml")))):
+        kind = attrs.get("contenttype", "").lower()
+        if "wordprocessingml" not in kind and "ms-word." not in kind:
+            continue
+        if "partname" in attrs:
+            parts.add(attrs["partname"].lstrip("/").lower())
+        elif "extension" in attrs:
+            extensions.add(attrs["extension"].lower())
+    return [n for n in package.names
+            if (low := n.lower()) in parts or ("." in low and low.rsplit(".", 1)[-1] in extensions)]
 
 
 # ---------------------------------------------------------------- Excel 4.0 (XLM) macros
@@ -336,41 +391,33 @@ def xls_xlm_findings(data: bytes) -> list:
     return []
 
 
-_SHEET = re.compile(rb"<(?:\w+:)?sheet\b[^>]*>", re.I)
+_SHEET = xmltags.Tags("sheet", "name", "state", "id", flags=re.I)
+_DEFINED_NAME = xmltags.Tags("definedName", "name", flags=re.I)
+_AUTO_OPEN = re.compile(r"(?:_xlnm\.)?auto_open", re.I)
+REL_NAMESPACES = {"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                  "http://purl.oclc.org/ooxml/officeDocument/relationships"}
 
 
-def ooxml_xlm_findings(zf: zipfile.ZipFile, names: list) -> list:
-    macro_parts = [n for n in names if n.lower().startswith(("xl/macrosheets/", "xl/intlmacrosheets/"))
+def ooxml_xlm_findings(package: Package) -> list:
+    macro_parts = [n for n in package.names if n.lower().startswith(("xl/macrosheets/", "xl/intlmacrosheets/"))
                    and n.lower().endswith(".xml")]
     if not macro_parts:
         return []
-    try:
-        workbook = zf.read("xl/workbook.xml") if "xl/workbook.xml" in names else b""
-        rels = zf.read("xl/_rels/workbook.xml.rels") if "xl/_rels/workbook.xml.rels" in names else b""
-    except Exception:  # noqa: BLE001
-        workbook = rels = b""
-    macro_ids = set()
-    for rel in _REL.findall(rels):
-        attrs = {k.lower(): v for k, v in _ATTR.findall(rel)}
-        if b"macrosheet" in attrs.get(b"type", b"").lower() or b"macrosheets/" in attrs.get(b"target", b"").lower():
-            macro_ids.add(attrs.get(b"id", b""))
+    workbook = xmltags.decode(package.read(package.find("xl/workbook.xml")))
+    macro_ids = {attrs.get("id", "") for attrs in _relationships(package.read(package.find("xl/_rels/workbook.xml.rels")))
+                 if "macrosheet" in attrs.get("type", "").lower() or "macrosheets/" in attrs.get("target", "").lower()}
     sheets = []
-    for tag in _SHEET.findall(workbook):
-        attrs = {k.lower().split(b":")[-1]: v for k, v in _ATTR.findall(tag)}
-        if attrs.get(b"id") in macro_ids:
-            state = attrs.get(b"state", b"visible").decode("utf-8", "replace")
-            sheets.append((attrs.get(b"name", b"?").decode("utf-8", "replace"),
-                           {"veryhidden": "very hidden"}.get(state.lower(), state)))
+    for attrs in _SHEET.find(workbook, xmltags.prefixes(workbook, REL_NAMESPACES)):         # its id is r:id
+        if attrs.get("id") in macro_ids:
+            state = attrs.get("state", "visible")
+            sheets.append((attrs.get("name", "?"), {"veryhidden": "very hidden"}.get(state.lower(), state)))
     if not sheets:
         sheets = [(n.rsplit("/", 1)[-1], "visible") for n in macro_parts]
-    auto_open = bool(re.search(rb'name="_xlnm\.Auto_Open|name="Auto_Open', workbook, re.I))
+    auto_open = any(_AUTO_OPEN.match(attrs.get("name", "")) for attrs in _DEFINED_NAME.find(workbook))
     calls = set()
     for n in macro_parts[:20]:
-        if zf.getinfo(n).file_size <= 8 << 20:
-            try:
-                calls |= {m.group(1).decode().upper() for m in XLM_CALLS.finditer(zf.read(n))}
-            except Exception:  # noqa: BLE001
-                pass
+        sheet = html.unescape(xmltags.decode(package.read(n))).encode("utf-8", "replace")
+        calls |= {m.group(1).decode().upper() for m in XLM_CALLS.finditer(sheet)}
     return _xlm_verdict(sheets, auto_open, calls)
 
 
@@ -381,17 +428,31 @@ _EQUATION = re.compile(rb"equation\.3|4571756174696f6e2e33|0002ce02-0000-0000-c0
                        rb"02ce020000000000c000000000000046", re.I)
 
 
+def _control_word(low: bytes, word: bytes) -> bool:
+    """Whether an RTF control word is in the document as one, not as text after an escaped
+    backslash (the RTF specification writes "\\\\objupdate" to show it)."""
+    at = low.find(word)
+    while at >= 0:
+        start = at
+        while start > 0 and low[start - 1] == 0x5C:
+            start -= 1
+        if (at - start) % 2 == 0 and not low[at + len(word):at + len(word) + 1].isalpha():
+            return True
+        at = low.find(word, at + 1)
+    return False
+
+
 def rtf_findings(data: bytes) -> list:
+    out = fields.rtf_findings(data)
     low = data.lower()
     if b"\\objdata" not in low and b"\\object" not in low:
-        return []
-    out = []
+        return out
     # RTF lets writers break hex up with whitespace, so look at a squeezed copy too.
     squeezed = re.sub(rb"[\s{}]+", b"", low[:8 << 20])
     if _EQUATION.search(low) or _EQUATION.search(squeezed):
         out.append(Finding("document", "RTF with an Equation Editor object", 4,
                            "the component behind CVE-2017-11882 and CVE-2018-0802"))
-    if b"\\objupdate" in low:
+    if _control_word(low, b"\\objupdate"):
         out.append(Finding("document", "RTF object set to update itself on opening", 3,
                            "\\objupdate loads the embedded object without a click"))
     return out
