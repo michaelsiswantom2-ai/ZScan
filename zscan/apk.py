@@ -17,13 +17,13 @@ Nothing is run; the manifest is only parsed.
 """
 from __future__ import annotations
 
-import io
 import re
 import struct
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 
+from . import zips
 from .analysis import PACKING, Finding
 
 MAX_MANIFEST = 4 << 20
@@ -294,18 +294,18 @@ def read_app(manifest: Node | None) -> App:
     return app
 
 
-def check(data: bytes) -> tuple:
+def check(data: bytes | zips.Zip) -> tuple:
     """(findings, what could not be checked) for an APK; ([], []) for any other zip."""
     try:
-        z = zipfile.ZipFile(io.BytesIO(data))
-        infos = z.infolist()
-    except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError):
+        z = zips.open(data)
+    except Exception:  # noqa: BLE001 - the archive check reports broken zips
         return [], []
+    infos = z.infolist()
     names = [i.filename for i in infos]
     if not is_apk(names):
         return [], []
     out = []
-    raw, tricks = _manifest_bytes(z, data, [i for i in infos if i.filename == "AndroidManifest.xml"])
+    raw, tricks = _manifest_bytes(z, [i for i in infos if i.filename == "AndroidManifest.xml"])
     if raw.lstrip()[:1] == b"<":
         return [], []               # a text manifest: an Android project's files, not an app
     root, odd = parse_axml(raw) if raw else (None, [])
@@ -363,10 +363,10 @@ def app_findings(app: App) -> list:
     return out
 
 
-def _manifest_bytes(z: zipfile.ZipFile, data: bytes, infos: list) -> tuple:
+def _manifest_bytes(z: zips.Zip, infos: list) -> tuple:
     """The manifest's bytes, and the zip tricks used on it. Android reads a manifest whose zip
     entry names an unknown compression method as stored, and ignores a wrong size or checksum
-    (SoumniBot, 2024); zipfile refuses all three, so those are read straight from the file."""
+    (SoumniBot, 2024), so those are read straight from the file."""
     tricks = []
     if not infos:
         return b"", tricks
@@ -375,11 +375,13 @@ def _manifest_bytes(z: zipfile.ZipFile, data: bytes, infos: list) -> tuple:
         tricks.append(f"the manifest's zip entry names an unknown compression method ({info.compress_type})")
     else:
         try:
-            if info.file_size <= MAX_MANIFEST:
-                return z.read(info), tricks
-        except (zipfile.BadZipFile, zlib.error, OSError, ValueError, EOFError, NotImplementedError) as e:
+            raw, wrong = z.content(info, MAX_MANIFEST)
+            if wrong:
+                tricks.append(f"the manifest's zip entry does not check out ({wrong})")
+            return raw, tricks
+        except Exception as e:  # noqa: BLE001 - marked as encrypted, for one, which Android ignores
             tricks.append(f"the manifest's zip entry does not check out ({e})")
-    raw = _raw_entry(data, info)
+    raw = _raw_entry(z.data, info)
     if info.compress_type == zipfile.ZIP_DEFLATED or raw[:4] not in (b"\x03\x00\x08\x00", b""):
         try:
             d = zlib.decompressobj(-15)

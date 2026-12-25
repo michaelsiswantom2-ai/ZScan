@@ -12,6 +12,7 @@ from zscan.cli import main
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
+from odd_zips import DAMAGED, ODD
 from samples import (EICAR, NEW_MONIKER, PACKAGE_CLSID, STDOLELINK_CLSID, benign_pe, build_cfb, build_docx, build_elf,
                      build_eml, build_jpeg, build_mbox, build_mp4, build_msg, build_png, build_ppt, build_tnef,
                      build_word97, composite_moniker, equation_native, equation_object, field_runs, field_simple,
@@ -32,6 +33,9 @@ SEEDS = {
     "pe": benign_pe(),
     "pe-packed": packed_like_pe(),
     "zip": make_zip({"a.txt": b"hello", "b.exe": benign_pe(), "c/eicar.com": EICAR}),
+    # Without its directory; two in a row; one that zipfile refuses, with an archive inside.
+    "zip-damaged": DAMAGED["no-directory"](build_docx(WORD_FIELDS)),
+    "zip-odd": make_zip({"a.txt": b"hello"}) + ODD["new-version"](make_zip({"b.zip": make_zip({"e.com": EICAR}, 0)}, 0)),
     "gzip": gzip.compress(make_zip({"eicar.com": EICAR})),
     "elf64": build_elf(imports=("socket", "connect", "dup2", "execve")),
     "elf32-be": build_elf(bits=32, big=True, imports=("socket",)),

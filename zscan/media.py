@@ -574,7 +574,7 @@ def _zlib_end(data: bytes, start: int) -> int | None:
             pending = stream.unconsumed_tail
     except zlib.error:
         return None
-    return at - len(stream.unused_data) - len(pending)
+    return at - len(stream.unused_data)
 
 
 def _sfnt_end(data: bytes, base: int = 0) -> int | None:

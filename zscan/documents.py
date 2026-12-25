@@ -21,10 +21,9 @@ import html
 import io
 import re
 import struct
-import zipfile
 from dataclasses import dataclass, field
 
-from . import fields, xmltags
+from . import fields, xmltags, zips
 from .analysis import Finding
 from .officecrypt import filepass
 
@@ -240,8 +239,8 @@ class Package:
     """The parts of an Office 2007+ file, read within limits. Names ignore case, as in Office. Parts
     left unread are remembered: a few kilobytes of packed spaces can push a command past any limit."""
 
-    def __init__(self, data: bytes) -> None:
-        self.zf = zipfile.ZipFile(io.BytesIO(data))
+    def __init__(self, data: bytes | zips.Zip) -> None:
+        self.zf = zips.open(data)
         self.names = self.zf.namelist()
         self.left = MAX_PARTS
         self.unread: list[str] = []
@@ -254,19 +253,20 @@ class Package:
         if name is None:
             return b""
         info = self.zf.getinfo(name)
-        size = min(info.file_size, MAX_PART, self.left)
-        if size < info.file_size and (size == self.left or info.file_size > PADDED * info.compress_size):
-            self.unread.append(name)
+        limit = min(MAX_PART, self.left)
         try:
-            with self.zf.open(info) as f:
-                data = f.read(size)
+            data, _ = self.zf.content(info, limit + 1)
         except Exception:  # noqa: BLE001 - damaged or encrypted: the archive check notes it
             return b""
+        if len(data) > limit:
+            data = data[:limit]
+            if limit == self.left or max(info.file_size, limit) > PADDED * info.compress_size:
+                self.unread.append(name)
         self.left -= len(data)
         return data
 
 
-def ooxml_findings(data: bytes) -> list:
+def ooxml_findings(data: bytes | zips.Zip) -> list:
     """External relationships, Excel 4.0 macro sheets and DDE fields in an Office Open XML package
     (docx, xlsx, pptx ...)."""
     try:

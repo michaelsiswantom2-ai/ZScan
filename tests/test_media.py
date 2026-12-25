@@ -152,6 +152,13 @@ def test_jpeg_end_skips_thumbnails_and_scans():
     assert media.media_end(data + b"after", "jpeg") == len(data)
 
 
+def test_a_big_flash_file_ends_where_its_data_does():
+    """Python 3.10 still gives what follows compressed data as "unconsumed" when it has ended."""
+    data = b"CWS\x0a" + struct.pack("<I", 8 + (3 << 20)) + zlib.compress(bytes(3 << 20))
+    for after in (b"", b"x" * 50, bytes(5 << 20)):
+        assert media.media_end(data + after, "swf") == len(data)
+
+
 def test_truncated_files_have_no_known_end():
     for kind, data in [("png", build_png()[:-12]), ("jpeg", build_jpeg()[:-2]), ("gif", build_gif()[:-1]),
                        ("wav", build_wav()[:-10]), ("mp4", build_mp4()[:-10]), ("ogg", build_ogg()[:-5])]:

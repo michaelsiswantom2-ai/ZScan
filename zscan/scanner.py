@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import multiprocessing
 import os
 import re
@@ -13,7 +14,7 @@ from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, documents, elf, fields, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
                obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
-               shellfiles, signature, smuggling, wmi)
+               shellfiles, signature, smuggling, wmi, zips)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNLOCKED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
@@ -189,6 +190,33 @@ PROGRAM_LIKE = (".exe", ".dll", ".msi", ".cpl", ".com", ".pif")
 SMALL_IMAGE = 50 << 20
 
 
+REPAIR = "Office file damaged so that Office has to repair it"
+HIDES = "Zip structure that keeps some scanners out"
+FRONT = "in-front-of-the-archive"       # the name under which a script or page there is scanned
+ODD_ZIP = "Damaged or unusual zip structure"
+# File names under which Office opens a zip package, whatever the exact kind.
+OFFICE_NAMES = re.compile(r"\.(?:do[ct][xm]?|xl[stam][xmb]?|pp[tsa][xm]?|pot[xm]?|rtf)$", re.I)
+
+
+def zip_findings(zf: zips.Zip, path: str) -> list:
+    """What an odd or damaged structure says about a zip file that is stored under this path. Programs
+    differ on what they put up with, and malware makes use of that: a document that Word opens after
+    offering to repair it, or an app that Android installs, while a scanner sees a broken archive."""
+    data = zf.data
+    if not zf.odd or data.startswith((b"Cr24", b"JM\1\0")):     # Chrome extensions and Java modules are made that way
+        return []
+    names = set(zf.namelist())
+    office = "[Content_Types].xml" in names and OFFICE_NAMES.search(path)
+    # Blank lines or a byte order mark in front come from web applications that print them by mistake.
+    slip = data[:20].lstrip(b"\xef\xbb\xbf\0\t\r\n ").startswith(zips.LOCAL) and data[:4] != zips.LOCAL
+    if office and zf.damaged and not zf.cut and not slip:
+        return [Finding("archive", REPAIR, 3, f"{zf.odd}. Word offers to repair such a file and then shows it, while "
+                                              "many scanners can't look inside; phishing mails make use of that")]
+    if office or zf.left_out or "AndroidManifest.xml" in names:
+        return [Finding("archive", HIDES, 2, f"{zf.odd}; read all the same")]
+    return [Finding("archive", ODD_ZIP, 1, f"{zf.odd}; read all the same")]
+
+
 def disk_image_findings(rep: FileReport, size: int) -> list:
     """Mailed and downloaded disk images were the usual way around Windows' "from the internet"
     warning (files inside an ISO did not inherit it before the November 2022 update). A small
@@ -330,6 +358,19 @@ class Scanner:
         f += found
         rep.unscanned += notes
         extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
+        # A zip archive with something in front of it: Office repairs such documents. A script or page
+        # may stand there, so that is scanned like one of the archive's files, and the checks for what
+        # the whole file looks like run as well.
+        archive = members = None
+        front = data[:zips.lead(data)] if rep.file_type in ("text", "script", "data") else b""
+        if rep.file_type == "zip" or front:
+            try:
+                archive = zips.open(data)
+                members = iter_members(archive, "zip", budget)
+                if front.strip() and analysis.detect_type(front) in ("text", "script"):
+                    members = itertools.chain([Member(FRONT, front)], members)
+            except Exception as e:  # noqa: BLE001 - nothing in it can be read
+                members = iter([Member("", note=f"unreadable zip: {type(e).__name__}: {e}")])
         bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
         if bundle is not None:
             extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
@@ -357,9 +398,10 @@ class Scanner:
             f += documents.xls_xlm_findings(data)
             f += fields.doc_findings(data)
             rep.unscanned += macros.notes
-        elif rep.file_type == "zip":
-            f += documents.ooxml_findings(data)
-            found, notes = apk.check(data)
+        elif archive is not None:
+            f += zip_findings(archive, display)
+            f += documents.ooxml_findings(archive)
+            found, notes = apk.check(archive)
             f += found
             rep.unscanned += notes
         elif rep.file_type == "rtf":
@@ -395,6 +437,8 @@ class Scanner:
         # compressed debug information a Linux program never loads.
         if sfx:
             entropy = round(analysis.shannon_entropy(data[:extra.start]), 3)
+        elif archive is not None and self.unpack:
+            entropy = round(analysis.shannon_entropy(front), 3) if len(front) > 4096 else 0
         elif rep.file_type == "elf" and rep.entropy > 7.5:
             entropy = round(elf.entropy(data), 3)
         else:
@@ -407,7 +451,9 @@ class Scanner:
             self._ml_check(rep, data)
 
         if self.unpack:
-            if rep.file_type in ARCHIVE_TYPES:
+            if members is not None:
+                self._unpack(rep, data, budget, depth, members=members)
+            elif rep.file_type in ARCHIVE_TYPES:
                 if rep.file_type in mail.TYPES:
                     self._mail(rep, data, budget, depth, rep.file_type)
                 elif rep.file_type == pdf.TYPE:
@@ -609,7 +655,7 @@ class Scanner:
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, opened, skipped, names = [], [], [], []
+        encrypted, opened, skipped, names, damaged = [], [], [], [], []
         for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
             if m.name:
@@ -626,8 +672,15 @@ class Scanner:
                 if m.note:          # no note: only the name is known, and an earlier note says why
                     skipped.append(label)
             else:
+                if m.damage:
+                    damaged.append(f"{m.name}: {m.damage}")
+                    if m.damage.startswith(zips.PARTLY):
+                        skipped.append(damaged[-1])
                 rep.children.append(
                     self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth + 1))
+        if damaged:
+            rep.findings.append(Finding("archive", "Damaged archive members, read all the same", 1,
+                                        f"{len(damaged)}, e.g. {damaged[0]}"))
         if encrypted:
             # Password-protected archives are a classic way to slip malware past
             # mail gateways, since nobody can look inside without the password.

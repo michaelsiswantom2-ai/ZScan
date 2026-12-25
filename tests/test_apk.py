@@ -8,6 +8,7 @@ from zscan import apk
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
+from odd_zips import ENCRYPTED, WRONG, flag
 from samples import bound, build_apk, build_axml, make_zip, manifest
 
 ACCESSIBILITY = bound("service", "BIND_ACCESSIBILITY_SERVICE", "android.accessibilityservice.AccessibilityService")
@@ -133,11 +134,29 @@ def test_carried_app_is_checked_too(scanner, tmp_path):
 
 
 def test_a_zip_python_will_not_open():
-    """zipfile refuses a whole zip when one entry asks for a newer zip version: that must not stop the scan."""
+    """zipfile refuses a whole zip when one entry asks for a newer zip version; Android does not care."""
     data = bytearray(build_apk(build_axml(manifest("com.example.x"))))
     cd = data.rfind(b"PK\x01\x02")
     data[cd + 6:cd + 8] = (64).to_bytes(2, "little")      # version needed to extract: 6.4
-    assert apk.check(bytes(data)) == ([], [])
+    assert "Android app com.example.x" in titles(apk.check(bytes(data))[0])
+    assert apk.check(b"PK\x03\x04 not an archive") == ([], [])
+
+
+@pytest.mark.parametrize("where", ["both", "central"])
+def test_a_manifest_marked_as_password_protected(where):
+    """Android ignores the mark; tools ask for a password."""
+    app = flag(ENCRYPTED, where)(build_apk(build_axml(manifest("com.example.x"))))
+    found, notes = apk.check(app)
+    assert "Android app com.example.x" in titles(found) and notes == []
+    assert ("App manifest built to break analysis tools" in titles(found)) == (where == "both")
+
+
+@pytest.mark.parametrize("name", ["checksum", "size-small", "size-big", "packed-small"])
+def test_a_manifest_with_a_wrong_size_or_checksum(name):
+    """Android reads it all the same; many tools stop."""
+    found, _ = apk.check(WRONG[name](build_apk(build_axml(manifest("com.example.x")))))
+    assert "Android app com.example.x" in titles(found)
+    assert "App manifest built to break analysis tools" in titles(found)
 
 
 def test_other_zips_are_not_apps():
