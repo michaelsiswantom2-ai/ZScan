@@ -13,26 +13,27 @@ Nothing is opened in Office and nothing runs. Three checks:
 - RTF: embedded objects of the Equation Editor (CVE-2017-11882, CVE-2018-0802, still widely
   sent) and objects set to update themselves on opening.
 
-Word fields that run commands through DDE are read in fields.py.
+Word fields that run commands through DDE are read in fields.py, Excel workbooks in excel.py.
 """
 from __future__ import annotations
 
-import html
+import functools
 import io
+import posixpath
 import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from . import fields, xmltags, zips
+from . import excel, fields, xmltags, zips
 from .analysis import Finding
-from .officecrypt import filepass
+from .excel import MACRO, PADDED
 
 try:
     import olefile
 except ImportError:      # optional at import time; the scanner says when it is missing
     olefile = None
 
-MACRO = "macro"          # finding group: one document's macro traits count once, at their strongest
 MAX_SOURCE = 4 << 20     # decompressed source per module
 MAX_MODULES = 500
 
@@ -232,7 +233,8 @@ BAD_SCHEMES = ("ms-msdt:", "search-ms:", "ms-officecmd:", "mhtml:", "ms-excel:",
 FETCHED = ("attachedtemplate", "oleobject", "frame", "subdocument", "externallinkpath", "hyperlink")
 MAX_PART = 64 << 20         # bytes read of one part
 MAX_PARTS = 128 << 20       # bytes read of all the parts of a file
-PADDED = 200                # a part past MAX_PART that packs better than this is padding, not a document
+MAX_READS = 20_000          # times a part is read
+PACKED = 200                # a part past MAX_PART that packs better than this is padding, not a document
 
 
 class Package:
@@ -241,29 +243,66 @@ class Package:
 
     def __init__(self, data: bytes | zips.Zip) -> None:
         self.zf = zips.open(data)
-        self.names = self.zf.namelist()
-        self.left = MAX_PARTS
+        self._infos = {info.filename: info for info in self.zf.infolist()}      # of two with one name, the last
+        self.names = list(self._infos)
+        self._any_case = {n.lower(): n for n in reversed(self.names)}
+        self.left, self.reads = MAX_PARTS, MAX_READS
         self.unread: list[str] = []
 
     def find(self, name: str) -> str | None:
-        return next((n for n in self.names if n.lower() == name.lower()), None)
+        return self._any_case.get(name.lower())
+
+    def start(self, name: str, size: int | None = None) -> tuple[bytes, bool]:
+        """A part up to size bytes, as far as the limits allow, and whether that is all of it. Nothing if it
+        can't be read."""
+        self.reads -= 1
+        limit = min(size or MAX_PART, self.left if self.reads >= 0 else 0)
+        try:
+            data, _ = self.zf.content(self._infos[name], limit + 1)
+        except Exception:  # noqa: BLE001 - damaged or encrypted: the archive check notes it
+            return b"", True
+        self.left -= min(len(data), limit)
+        return data[:limit], len(data) <= limit
 
     def read(self, name: str | None) -> bytes:
         """What fits the limits of a part, or nothing if it isn't there or can't be read."""
         if name is None:
             return b""
-        info = self.zf.getinfo(name)
-        limit = min(MAX_PART, self.left)
-        try:
-            data, _ = self.zf.content(info, limit + 1)
-        except Exception:  # noqa: BLE001 - damaged or encrypted: the archive check notes it
-            return b""
-        if len(data) > limit:
-            data = data[:limit]
-            if limit == self.left or max(info.file_size, limit) > PADDED * info.compress_size:
+        data, whole = self.start(name)
+        if not whole:
+            info = self._infos[name]
+            if len(data) < MAX_PART or max(info.file_size, MAX_PART) > PACKED * info.compress_size:
                 self.unread.append(name)
-        self.left -= len(data)
         return data
+
+    @functools.cached_property
+    def _types(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """The content types that [Content_Types].xml gives: those of parts, and those of the other parts with
+        an extension."""
+        parts, extensions = {}, {}
+        for attrs in _CONTENT_TYPE.find(xmltags.decode(self.read(self.find("[Content_Types].xml")))):
+            if "partname" in attrs:
+                kinds = parts.setdefault(attrs["partname"].lstrip("/").lower(), set())
+            else:
+                kinds = extensions.setdefault(attrs.get("extension", "").lower(), set())
+            if len(kinds) < 8:                      # one, unless the list contradicts itself
+                kinds.add(attrs.get("contenttype", "")[:200].lower())
+        return parts, extensions
+
+    def kinds(self, name: str) -> set[str]:
+        """A part's content type, by which Office tells what it holds, in lower case."""
+        parts, extensions = self._types
+        low = name.lower()
+        return parts.get(low) or extensions.get(low.rpartition(".")[2]) or set()
+
+    def relationships(self, name: str) -> Iterator[tuple[str, str, str]]:
+        """What a part is related to in the package: the type of the relationship, in lower case, its id and the
+        name of the other part."""
+        folder, _, base = name.rpartition("/")
+        for attrs in _relationships(self.read(self.find(posixpath.join(folder, "_rels", base + ".rels")))):
+            target = self.find(posixpath.normpath(posixpath.join("/", folder, attrs.get("target", ""))).lstrip("/"))
+            if target is not None:
+                yield attrs.get("type", "").lower(), attrs.get("id", ""), target
 
 
 def ooxml_findings(data: bytes | zips.Zip) -> list:
@@ -292,10 +331,10 @@ def ooxml_findings(data: bytes | zips.Zip) -> list:
                     low.startswith(("http:", "https:", "ftp:")) or low.startswith(BAD_SCHEMES[4:])):
                 out.append(Finding("document", f"Document fetches a remote {kind} when opened", 4,
                                    f"{target[:120]} (remote template injection, CVE-2017-0199 style)"))
-    out += ooxml_xlm_findings(package)
+    out += excel.ooxml_findings(package)
     out += fields.ooxml_findings((name, package.read(name)) for name in _word_parts(package))
     if package.unread:
-        out.append(Finding("document", "Document is padded past what can be checked", 3,
+        out.append(Finding("document", PADDED, 3,
                            f"{', '.join(package.unread[:3])}: only {MAX_PART >> 20} MB of a part and {MAX_PARTS >> 20} MB "
                            "of a file are read; a command could be hidden in the rest"))
     return out
@@ -308,117 +347,7 @@ def _relationships(xml: bytes):
 def _word_parts(package: Package) -> list:
     """The parts Word reads text from, found by their content types as Word finds them (the main
     document can be given any name)."""
-    parts, extensions = set(), set()
-    for attrs in _CONTENT_TYPE.find(xmltags.decode(package.read(package.find("[Content_Types].xml")))):
-        kind = attrs.get("contenttype", "").lower()
-        if "wordprocessingml" not in kind and "ms-word." not in kind:
-            continue
-        if "partname" in attrs:
-            parts.add(attrs["partname"].lstrip("/").lower())
-        elif "extension" in attrs:
-            extensions.add(attrs["extension"].lower())
-    return [n for n in package.names
-            if (low := n.lower()) in parts or ("." in low and low.rsplit(".", 1)[-1] in extensions)]
-
-
-# ---------------------------------------------------------------- Excel 4.0 (XLM) macros
-
-# Excel 4.0 macros live in "macro sheets", not in a VBA project, so VBA checks don't see them.
-# They came back as a malware favourite in 2020-2022 because many filters only looked for VBA:
-# a very hidden macro sheet whose Auto_Open cell runs EXEC or downloads with URLDownloadToFile.
-SHEET_STATES = {0: "visible", 1: "hidden", 2: "very hidden"}
-XLM_CALLS = re.compile(rb"\b(EXEC|CALL|REGISTER|URLDownloadToFile[AW]?|ShellExecute[AW]?|WinExec|"
-                       rb"FOPEN|FWRITE|FORMULA\.FILL|SET\.NAME)\s*\(", re.I)
-
-
-def _xlm_verdict(macro_sheets: list, auto_open: bool, calls: set) -> list:
-    """macro_sheets: [(name, state)]."""
-    if not macro_sheets:
-        return []
-    hidden = [n for n, st in macro_sheets if st != "visible"]
-    shown = ", ".join(f"{n} ({st})" for n, st in macro_sheets[:5])
-    out = [Finding("macro", "Workbook contains Excel 4.0 (XLM) macro sheets", 3, shown, group=MACRO)]
-    if hidden:
-        out.append(Finding("macro", "Excel 4.0 macro sheet is hidden", 4,
-                           f"{', '.join(hidden[:5])}: hidden macro sheets are a classic malware layout",
-                           group=MACRO))
-    if auto_open:
-        out.append(Finding("macro", "Excel 4.0 macros run when the workbook opens (Auto_Open)", 4,
-                           shown, group=MACRO))
-    if calls:
-        out.append(Finding("macro", "Excel 4.0 macros call programs, DLLs or downloads", 4,
-                           ", ".join(sorted(calls))[:120], group=MACRO))
-    return out
-
-
-def biff_xlm_findings(workbook: bytes, decrypted: bool = False) -> list:
-    """XLM macro sheets in a BIFF8 Workbook stream (.xls). In an encrypted workbook the sheet list
-    and names are encrypted too, so they are read only once decrypted (see officecrypt.py)."""
-    if not decrypted and filepass(workbook) is not None:
-        return []
-    sheets, auto_open, pos = [], False, 0
-    while pos + 4 <= len(workbook):
-        rtype, size = struct.unpack_from("<HH", workbook, pos)
-        body = workbook[pos + 4:pos + 4 + size]
-        pos += 4 + size
-        if rtype == 0x0085 and len(body) >= 8:         # BoundSheet8
-            state, kind = body[4] & 3, body[5]
-            cch, high = body[6], body[7] & 1
-            raw = body[8:8 + cch * (2 if high else 1)]
-            name = raw.decode("utf-16-le" if high else "latin-1", "replace")
-            if kind == 1:                              # 1: macro sheet (0 worksheet, 2 chart, 6 VBA module)
-                sheets.append((name, SHEET_STATES.get(state, "hidden")))
-        elif rtype == 0x0018 and len(body) >= 16:      # Lbl (defined name)
-            builtin = struct.unpack_from("<H", body, 0)[0] & 0x20
-            if builtin and body[15:16] == b"\x01":       # built-in name 1: Auto_Open
-                auto_open = True
-            elif not builtin and body[15:15 + 9].lower() == b"auto_open":
-                auto_open = True
-    calls = {m.group(1).decode().upper() for m in XLM_CALLS.finditer(workbook)}
-    return _xlm_verdict(sheets, auto_open, calls)
-
-
-def xls_xlm_findings(data: bytes) -> list:
-    if olefile is None:
-        return []
-    try:
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            for name in ("Workbook", "Book"):
-                if ole.exists(name):
-                    return biff_xlm_findings(ole.openstream(name).read())
-    except Exception:  # noqa: BLE001 - damaged OLE: the macro check notes it
-        pass
-    return []
-
-
-_SHEET = xmltags.Tags("sheet", "name", "state", "id", flags=re.I)
-_DEFINED_NAME = xmltags.Tags("definedName", "name", flags=re.I)
-_AUTO_OPEN = re.compile(r"(?:_xlnm\.)?auto_open", re.I)
-REL_NAMESPACES = {"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-                  "http://purl.oclc.org/ooxml/officeDocument/relationships"}
-
-
-def ooxml_xlm_findings(package: Package) -> list:
-    macro_parts = [n for n in package.names if n.lower().startswith(("xl/macrosheets/", "xl/intlmacrosheets/"))
-                   and n.lower().endswith(".xml")]
-    if not macro_parts:
-        return []
-    workbook = xmltags.decode(package.read(package.find("xl/workbook.xml")))
-    macro_ids = {attrs.get("id", "") for attrs in _relationships(package.read(package.find("xl/_rels/workbook.xml.rels")))
-                 if "macrosheet" in attrs.get("type", "").lower() or "macrosheets/" in attrs.get("target", "").lower()}
-    sheets = []
-    for attrs in _SHEET.find(workbook, xmltags.prefixes(workbook, REL_NAMESPACES)):         # its id is r:id
-        if attrs.get("id") in macro_ids:
-            state = attrs.get("state", "visible")
-            sheets.append((attrs.get("name", "?"), {"veryhidden": "very hidden"}.get(state.lower(), state)))
-    if not sheets:
-        sheets = [(n.rsplit("/", 1)[-1], "visible") for n in macro_parts]
-    auto_open = any(_AUTO_OPEN.match(attrs.get("name", "")) for attrs in _DEFINED_NAME.find(workbook))
-    calls = set()
-    for n in macro_parts[:20]:
-        sheet = html.unescape(xmltags.decode(package.read(n))).encode("utf-8", "replace")
-        calls |= {m.group(1).decode().upper() for m in XLM_CALLS.finditer(sheet)}
-    return _xlm_verdict(sheets, auto_open, calls)
+    return [n for n in package.names if any("wordprocessingml" in k or "ms-word." in k for k in package.kinds(n))]
 
 
 # ---------------------------------------------------------------- RTF

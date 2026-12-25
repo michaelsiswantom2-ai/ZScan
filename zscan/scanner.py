@@ -12,8 +12,8 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import (analysis, apk, chm, documents, elf, fields, launchd, lnk, macho, macpkg, mail, media, motw, msc, msi,
-               obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
+from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
+               msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
                shellfiles, signature, smuggling, wmi, zips)
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -395,7 +395,7 @@ class Scanner:
         if rep.file_type == "ole":
             macros = documents.extract_vba(data)
             f += documents.macro_findings(macros.modules)
-            f += documents.xls_xlm_findings(data)
+            f += excel.xls_findings(data)
             f += fields.doc_findings(data)
             rep.unscanned += macros.notes
         elif archive is not None:
@@ -420,6 +420,10 @@ class Scanner:
             f += launchd.findings(data)
         if rep.file_type in TEXT_OR_DATA and fields.is_word_xml(data):
             f += fields.word_xml_findings(data)
+        if rep.file_type not in ("zip", "ole"):         # Excel goes by a file's name for the rest, not by its type
+            f += dde.findings(display, data)
+            if dde.is_sylk(data):
+                f += excel.sylk_findings(data)
         if rep.file_type in ("text", "script") and phishing.is_page(data):
             f += phishing.findings(data)
         if rep.file_type == "pe":
@@ -514,7 +518,7 @@ class Scanner:
     def _office(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """An encrypted Office document, decrypted when it opens with Excel's built-in password or
         one the message gives. What it decrypts to is the document itself, so it is scanned at the
-        same depth; an Excel workbook's Excel 4.0 macros are read from its decrypted records."""
+        same depth; an .xls has its decrypted records read here."""
         doc = officecrypt.Encrypted(data)
         if doc.kind is None:
             return
@@ -525,7 +529,7 @@ class Scanner:
             else:
                 rep.children.append(self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth))
         if doc.workbook is not None:
-            rep.findings += documents.biff_xlm_findings(doc.workbook, decrypted=True)
+            rep.findings += excel.biff_findings([doc.workbook], decrypted=True)
         rep.findings += doc.found
         rep.unscanned += doc.notes
 

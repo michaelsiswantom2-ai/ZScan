@@ -25,7 +25,7 @@ opened in memory, never extracted to disk.
 | Mac programs (Mach-O) | Checks a Mac program's code against its code signature, page by page, so one patched, cracked or infected after it was signed is MED, and so is a library added after signing (how trojanised copies of apps are made). Libraries loaded from temporary, shared or hidden folders, Apple-only entitlements claimed by anyone else, writable+executable memory, an entry point outside the code, packed code, and imports that suggest injecting code into other programs or running it straight from memory. Thin and universal files, 32- and 64-bit, with a small built-in reader. Who signed it is shown but not verified, so a signature never makes a Mac program count as safe (see "Mac programs" below). |
 | Mac installers and launch items | Mac installer packages (`.pkg`) are unpacked down to the files they install and the scripts they run as root; Installer JavaScript that runs programs as soon as the package is opened is MED, HIGH when it runs a shell, a download or a decoder, and install scripts that download and run code or run encoded commands are MED. Launch agents and daemons (the property lists that make macOS start a program by itself, XML or binary) are MED when they start a program from a temporary, shared or hidden folder, load a library into the program, or pose as part of macOS, and HIGH when they run a command that downloads or decodes code (see "Mac installer packages and launch items" below). |
 | ML check (opt-in, `--ml`) | ELF, PDF and APK files are scored by machine-learning models trained on the public EMBER2024 data: how much does this file look like malware rather than like benign programs? Meant for files no rule knows yet. A statistical hint, never a verdict on its own (see "ML check" below). |
-| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in `.xls` (BIFF8 sheet records) and `.xlsx`/`.xlsm` (`xl/macrosheets/`): a macro sheet is MED, and a hidden or very hidden one, an `Auto_Open` name, or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, however the link is written in the package's XML (namespace prefixes, single quotes, character references, UTF-16), and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Linked objects are read too: one that loads from a web address or another computer (CVE-2017-0199), or from a local file that runs code, is HIGH, and a SOAP, script or "new" moniker (CVE-2017-8759, CVE-2017-8570) is CRIT (see "Linked objects"). Word fields that run commands through DDE (`DDEAUTO ... cmd.exe "/k ..."`) are read in `.doc`, `.docx`, Word XML and RTF, however they are broken up: a command interpreter is CRIT, another program HIGH (see "DDE commands in Word documents"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
+| Office documents | VBA macros in `.doc`, `.xls`, `.ppt` and in the `vbaProject.bin` of `.docm`/`.xlsm` are decompressed (MS-OVBA) and each module's source is scanned like a script (`report.doc!Macros/VBA/Module1`); a macro that runs on opening and downloads, starts programs or calls Windows memory APIs is HIGH. Excel 4.0 (XLM) macro sheets, which VBA checks don't see, are found in every format Excel saves (`.xls` back to Excel 5.0, `.xlsx`, `.xlsm`, `.xlsb` and SYLK): a macro sheet is MED, and a hidden or very hidden one, a name that starts it by itself (`Auto_Open`), or calls such as `EXEC`, `CALL`, `REGISTER` or `URLDownloadToFile` are HIGH. Formulas that run commands through DDE (`=cmd|'/c ...'!A1`) are read in all of those, in CSV and other text files Excel opens, in Excel 2003 XML and in OpenDocument files: a command interpreter is CRIT, another program HIGH, an ordinary data link INFO (see "DDE commands and old macros in Excel files"). OOXML files that fetch a remote template or OLE object when opened (CVE-2017-0199) are HIGH, however the link is written in the package's XML (namespace prefixes, single quotes, character references, UTF-16), and `ms-msdt:`/`mhtml:` links (Follina, CVE-2022-30190) CRIT. RTF files carrying an Equation Editor object (CVE-2017-11882, CVE-2018-0802) are HIGH, objects set to update themselves on opening MED. Files packaged in a document as OLE objects (Word, Excel and PowerPoint, old formats and new, OpenDocument and RTF) are taken out and scanned (`minutes.doc!ObjectPool/_1572084892/invoice.js`): one that runs code when opened is HIGH. Equation Editor data is followed record by record, and an overlong font name (CVE-2017-11882, CVE-2018-0802) or matrix (CVE-2018-0798) is CRIT (see "Embedded objects"). Linked objects are read too: one that loads from a web address or another computer (CVE-2017-0199), or from a local file that runs code, is HIGH, and a SOAP, script or "new" moniker (CVE-2017-8759, CVE-2017-8570) is CRIT (see "Linked objects"). Word fields that run commands through DDE (`DDEAUTO ... cmd.exe "/k ..."`) are read in `.doc`, `.docx`, Word XML and RTF, however they are broken up: a command interpreter is CRIT, another program HIGH (see "DDE commands in Word documents"). Encrypted documents are decrypted and scanned when they open with Excel's built-in password, as exploit documents do to get past filters (MED on a `.docx`/`.xlsx`/`.pptx`, INFO on an `.xls`), or with a password the message carrying them gives; others are listed as not fully scanned (see "Encrypted Office documents"). Needs `olefile` (installed with zscan). |
 | OneNote notebooks | Files embedded in `.one` notebooks ([MS-ONESTORE] FileDataStoreObjects) are scanned one by one (`notes.one!embedded-file-2`). A notebook that embeds a program, shortcut or script (HTA, batch, Windows script, PowerShell) is HIGH: that was the main malware wrapper of 2023, behind a "double-click to view" picture. |
 | Android apps | An APK's binary manifest (`AndroidManifest.xml`) is read to see what the app will be able to do: an accessibility service together with reading text messages, drawing over other apps, device administrator rights or installing apps is how Android banking trojans work (MED, HIGH when the app also has no icon), and tricks that break analysis tools while Android still installs the app are flagged. The app's code and files are scanned as members (see "Android apps" below). |
 | Windows shortcuts | `.lnk` files are parsed ([MS-SHLLINK]): a shortcut whose target is PowerShell, cmd, mshta, wscript, rundll32 and the like with a command line is HIGH (the favourite first stage since Office blocks internet macros), more so when it runs minimised or wears a document icon. A command line padded past the 260 characters Explorer shows (ZDI-CAN-25373) is flagged, and the command line, stored as UTF-16, gets the suspicious-string checks. |
@@ -650,7 +650,7 @@ password first:
   doesn't count as a level of nesting, so a document in a zip in a message still has its macros
   opened;
 - Excel 97-2003 (`.xls`, RC4 with an MD5 key or through CryptoAPI): the workbook's records are
-  decrypted, so its Excel 4.0 macro sheets are checked as in any other workbook, and the decrypted
+  decrypted, so its Excel 4.0 macros and DDE links are checked as in any other workbook, and the decrypted
   records get the string checks (`budget.xls!Workbook (decrypted)`). Its VBA project is not
   encrypted and is checked either way. (Before, the sheet list of an encrypted workbook was read
   encrypted, and about one in 256 seemed to hold a hidden macro sheet.)
@@ -788,6 +788,68 @@ Limits are reported, not silent, since something could be hidden past them. Fiel
 (more than 100,000) are MED: `Document has fields too complex to read`. Of an Office 2007+ file, at
 most 64 MB of a part and 128 MB in all are read. A part past that made of padding (it packs better
 than 200:1), or a file past that, is MED: `Document is padded past what can be checked`.
+
+### DDE commands and old macros in Excel files
+
+A formula in Excel can take its value from another program over Dynamic Data Exchange:
+`=MT4|BID!EURUSD` asks the program `MT4` for an exchange rate. When that program isn't running, Excel
+offers to start it, with the part after the bar as its command line, so this formula runs a command:
+
+    =cmd|'/c powershell ...'!A1
+
+It needs no macro, and not even a workbook, since Excel opens text files too. In 2022
+[CSV files with a cell that starts WMIC](https://www.bleepingcomputer.com/news/security/malicious-csv-text-files-used-to-install-bazarbackdoor-malware/)
+installed the BazarBackdoor malware; in 2018
+[SYLK files with such a formula](https://isc.sans.edu/diary/23687) spread other malware. Excel warns
+before it starts a program, and with [the updates of January 2022](https://support.microsoft.com/help/5010321)
+Excel 2016 and later start none unless a setting in the Trust Center allows it.
+
+ZScan reads these links wherever Excel or LibreOffice does, and runs nothing:
+
+- `.xlsx`, `.xlsm` and `.xlsb`: the workbook's list of links to other files, and the formulas in its
+  sheets and names. The parts are found by their content types and relationships, as Excel finds them,
+  whatever they are called;
+- `.xls`, back to Excel 5.0: the same list, also in workbooks embedded in other documents and in
+  encrypted ones that open with Excel's built-in password;
+- text files with a spreadsheet's name (`.csv`, `.tsv`, `.tab`, `.slk`, `.dif`, or a text named `.xls`):
+  cell by cell as Excel reads them. A formula starts with `=`, `+`, `-` or `@` (or their full-width
+  forms, which Excel takes in Chinese, Japanese and Korean); a cell in quotes can hold separators and
+  line ends; [null characters are skipped](https://reversinglabs.com/blog/cvs-dde-exploits-and-obfuscation).
+  Whether commas or semicolons separate the cells depends on the reader's Windows settings, so both
+  ways are tried. A cell with an apostrophe or a tab in front of the `=`, as careful exports write
+  it, is text;
+- SYLK files whatever their name, Excel 2003 XML spreadsheets, and web pages named `.xls`;
+- OpenDocument files: LibreOffice's way to write it, `=DDE("cmd";"/c ...";"A1")`, and the lists of
+  links in spreadsheets and text documents.
+
+| The link | Finding |
+|---|---|
+| Runs a command interpreter or script host (`cmd`, `powershell`, `wmic`, `rundll32` ...) as its program or anywhere in its command line. Excel reads only 8 characters of a program's name, so `rundll32xyz` is one too | CRIT: `Document runs a command through DDE` |
+| Starts another program: the program has a path, or the command line has a switch, a program's name, a way out of the folder (`..\`), a web address or another computer's | HIGH: `Document starts a program through DDE` |
+| Asks Office for data (`Excel` with a workbook) | INFO: `Document has a DDE link to Office data` |
+| Asks another program for data, as price feeds and machine monitors do (`MT4`, `RSLinx`) | INFO: `Document has a DDE link to another program` |
+
+The other way to run code without VBA is the macro language Excel had before it, that of Excel 4.0
+(1992). Its macros are formulas in a "macro sheet", which can be hidden, and a name like `Auto_Open`
+starts them as the workbook opens. Malware came back to it because many scanners only looked for VBA:
+[Qakbot did in 2022](https://isc.sans.edu/diary/28476) with hidden macro sheets in `.xlsb` files, and
+others with [macros in SYLK files](https://blog.nviso.eu/2019/06/25/malicious-sylk-files-with-ms-excel-4-0-macros/),
+which are plain text. Excel can still run them, but current versions
+[have them switched off](https://techcommunity.microsoft.com/t5/excel-blog/excel-4-0-xlm-macros-now-restricted-by-default-for-customer/ba-p/3057905)
+unless the user or an administrator turns them on. ZScan finds the macro sheets in all these formats.
+Findings about them count once, at the strongest:
+
+| The workbook | Finding |
+|---|---|
+| Has a macro sheet | MED: `Workbook contains Excel 4.0 (XLM) macro sheets` |
+| Hides it | HIGH: `Excel 4.0 macro sheet is hidden` |
+| Has a name that starts macros by themselves (`Auto_Open`, `Auto_Activate`, `Auto_Close`, `Auto_Deactivate`, also with null characters in it or more after it, as in `Auto_Open_2`) | HIGH: `Excel 4.0 macros run when the workbook opens (Auto_Open)` or `closes` |
+| Has macros that call `EXEC`, `CALL`, `REGISTER`, `URLDownloadToFile` and the like (read in `.xlsm` and SYLK files, see "Limits") | HIGH: `Excel 4.0 macros call programs, DLLs or downloads` |
+
+No real file comes near the limits, so one that passes them is reported as MED: more than 300,000
+formulas that could have a link in a text file (`Document has too many formulas to check them all`),
+or more than 2 million records or 100,000 links in a workbook (`Document is padded past what can be
+checked`).
 
 ### Pictures, sound, video and fonts
 
@@ -1112,7 +1174,7 @@ themselves were checked the other way round: LibreOffice and msoffcrypto-tool op
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
-email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data, links of every kind and Word fields that would start the calculator or Notepad, scripts with ransomware-style commands, nested, damaged and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
+email (messages, mailboxes, Outlook items and `winmail.dat`), PDFs (encrypted ones too), password-protected zips, encrypted Office documents, documents with packaged files, exploit-shaped (but inert) Equation Editor data, links of every kind, Word fields and Excel formulas that would start the calculator or Notepad, scripts with ransomware-style commands, nested, damaged and booby-trapped archives). Network sources are faked, so tests run offline. No real malware is used
 or stored. A fuzz test feeds each file kind 150 randomly damaged copies to check that nothing
 crashes or hangs.
 
@@ -1151,6 +1213,10 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Embedded objects that LibreOffice 24.2 wrote: a packaged file saved in `.doc`, `.docx`, `.xls`, `.ppt` and `.pptx`, and 12 Math formulas saved as Equation Editor objects in `.doc`, `.xls` and `.ppt` | The packaged file comes out of every one, and all 12 equations are followed cleanly to their end, a 3 x 3 matrix among them. (LibreOffice writes an embellishment record in 3 bytes, where the MTEF specification gives 2; ZScan accepts both) |
 | Linked objects: the example in Microsoft's specification (MS-OLEDS 3.2, an object linked to an Excel workbook by file monikers, with a Windows link-tracking block), and a CVE-2017-0199-shaped RTF built from the specification | ZScan reads the example's relative and absolute sources (`..\test.xls`, `E:\oleds\excel\test.xls`) and notes the link as INFO. On the RTF, the oletools project's `rtfobj` agrees: an `OLE2Link` object of class StdOleLink, and the same address. The 104 documents of oletools' test set give exactly the results of ZScan 0.45 (they hold no linked objects), and LibreOffice's objects (20-byte `\x01Ole` streams) are not taken for links |
 | Word documents with DDE fields: the 12 Word test documents of the oletools project's `msodde` tests (`.doc` from Office 2003, 2013 (UTF-16, Korean) and 2016, `.docx`, `.docm`, Word 2003 and 2007 XML; 5 without DDE), the RTF specification 1.7 (1,502 fields: hyperlinks, page references and more), and documents LibreOffice 24.2 wrote with page number, time, file name, initials and hyperlink fields, in 5 formats | All 7 with DDE are flagged CRIT, with the command msodde shows; ZScan 0.46 found them all clean. The other 5, the specification and the LibreOffice documents are clean. (0.46 rated the specification suspicious, for the `\objupdate` it explains; 0.47 tells the control word from its text.) Documents built to be slow: 11 MB with 300 chains of 32 `QUOTE` fields around 30,000 characters takes 2 s, and a 1.8 MB one that unpacks to 1.8 GB of spaces inside tags takes 2 s and 260 MB of memory |
+| Excel files with DDE commands: the 5 of the oletools project's `msodde` tests (`.xlsx`, `.xlsm`, `.xlsb`, Excel 2003 XML, CSV) and 4 encrypted with Excel's built-in password (also `.xls`). Excel 4.0 macros: the project's 7 samples (`.xls` from Excel 97 and 5.0, `.xlt`, `.xlsm`, `.xltm`, `.xlsb`, SYLK) | All 9 are CRIT, with the command `cmd /c calc.exe`; ZScan 0.48 found the command in none. All 7 macro samples are found, with their `Auto_Open` name; 0.48 missed 2 of them and the name in a third |
+| Ordinary Office files: 1,898 from the test sets of Apache POI, gnumeric and four spreadsheet libraries for R, Ruby and Perl (996 spreadsheets, the rest documents, slides, web pages, XML and text) | The same findings as ZScan 0.48, in the same time, with one more INFO: one of POI's workbooks really has a DDE link to a price feed |
+| CSV files: 3.9 million random texts full of quotes, separators and formulas, read by ZScan and by a plain reader that goes character by character | ZScan finds all 2.9 million links the plain reader does. It finds 9,285 more, where a separator and a sign stand inside quotes earlier in the line |
+| Excel, CSV and XML files built to be slow (127 kinds, 64 MB each: floods of cells, quotes, records, links, tags) | At most 10 s and 410 MB of memory, most under 3 s |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -1185,8 +1251,12 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   and macros as base64, are not opened.
 - Linked objects: what a link would load is not fetched, so it is not checked. Links kept outside an
   object are not read: a PowerPoint 97-2003 file's link records and Word's `LINK` fields.
-- DDE: Excel's DDE links and formulas (`.xls`, `.xlsx`, CSV) are not read yet, nor are DDE connections in
-  OpenDocument files, fields in Word documents saved as web pages, or what a DDE field would fetch.
+- DDE: fields in Word documents saved as web pages are not read, nor is what a DDE link would fetch.
+  Whether Excel shows the warning before it starts a program was not tested.
+- Excel 4.0 macros: `.xls` and `.xlsb` files keep formulas as codes, which are not read yet, so there a
+  macro sheet is rated by whether it is hidden and starts by itself, not by what it calls. Workbooks of
+  Excel 2 to 4 (without an OLE container) are not read, and neither are web queries (`.iqy`) and the data
+  connections of a workbook.
 - PDF files: documents that need a password to open (unless the message carrying them gives it),
   or that are encrypted with certificates or a security handler other than the standard one, are
   not decrypted, so their scripts and attached

@@ -10,7 +10,7 @@ import zipfile
 
 import pytest
 
-from zscan import documents, officecrypt
+from zscan import excel, officecrypt
 from zscan.archives import UNLOCKED, Budget, Limits
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
@@ -269,8 +269,8 @@ def test_encrypted_sheet_list_is_not_read_as_macro_sheets(scanner, tmp_path):
             break
     else:
         pytest.fail("no password made the noise")
-    assert documents.biff_xlm_findings(stream, decrypted=True)          # what reading it unchecked gives
-    assert documents.biff_xlm_findings(stream) == []
+    assert excel.biff_findings([stream], decrypted=True)                # what reading it unchecked gives
+    assert excel.biff_findings([stream]) == []
     rep = scan(scanner, tmp_path, build_cfb({"Workbook": stream.ljust(4096, b"\0")}), "report.xls")
     assert not [f for f in rep.findings if f.source == "macro"] and rep.verdict == "clean"
 

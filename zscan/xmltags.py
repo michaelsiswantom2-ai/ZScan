@@ -17,6 +17,9 @@ _VALUE = r"\s*=\s*(?:\"([^\"<]*)\"|'([^'<]*)')"
 _ATTR = re.compile(rf"(?:({_NAME}):)?({_NAME}){_VALUE}\s*")
 _XMLNS = re.compile(rf"\bxmlns:({_NAME}){_VALUE}")
 _SPACE = re.compile(r"\s*")
+_SECTION = re.compile(r"<(?:!--|!\[CDATA\[|\?)")
+_SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
+IS_XML = re.compile(rb"[\s\0\xef\xbb\xbf\xff\xfe]*<")             # how the bytes of XML start, in UTF-8 or UTF-16
 
 
 class _Any:
@@ -62,6 +65,43 @@ class Tags:
         for m in self.start.finditer(xml):
             if not m.group(1):
                 yield read(xml, m.end(), self.wanted, prefixes)[0]
+
+
+def text(xml: str, pos: int, limit: int) -> tuple[str, int]:
+    """An element's text from pos to the next tag, and where that is: references decoded, CDATA sections
+    as they are, comments left out. Characters past the limit, about, are not kept."""
+    out, size = [], 0
+    while True:
+        end = xml.find("<", pos)
+        end = len(xml) if end < 0 else end
+        out.append(html.unescape(xml[pos:min(end, pos + max(0, limit - size))]))
+        size += end - pos
+        section = xml.startswith("<![CDATA[", end)
+        if not section and not xml.startswith("<!--", end):
+            return "".join(out), end
+        start = end + (9 if section else 4)
+        end = xml.find("]]>" if section else "-->", start)
+        if end < 0:                                 # never closed: no program reads on
+            return "".join(out), len(xml)
+        if section:
+            out.append(xml[start:min(end, start + max(0, limit - size))])
+            size += end - start
+        pos = end + 3
+
+
+def without_sections(xml: str) -> str:
+    """The XML without its comments, CDATA sections and processing instructions: what looks like a tag
+    in one is none."""
+    out, pos = [], 0
+    while m := _SECTION.search(xml, pos):
+        out.append(xml[pos:m.start()])
+        end = _SECTION_ENDS[m.group(0)]
+        pos = xml.find(end, m.end())
+        if pos < 0:                                 # never closed: no program reads on
+            return "".join(out)
+        pos += len(end)
+    out.append(xml[pos:])
+    return "".join(out)
 
 
 def prefixes(xml: str, namespaces: Container[str]) -> Container[str]:
