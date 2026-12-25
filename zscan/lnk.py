@@ -13,6 +13,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 
+from . import names
 from .analysis import Finding, string_findings
 
 MAGIC = b"L\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00F"
@@ -34,6 +35,7 @@ RISKY_ARGS = re.compile(r"https?:|ftp:|\\\\[\w.-]+\\|-e(nc(odedcommand)?)?\s|-w(
                         r"frombase64|bitstransfer|%temp%|\\temp\\|appdata|\\users\\public|\\downloads\\|"
                         r"javascript:|vbscript:|\.(hta|js|jse|vbs|vbe|wsf|ps1)\b", re.I)
 EXPLORER_SHOWS = 260        # characters of the arguments Explorer's properties dialog shows
+_INSTALLED = re.compile(r"\\(?:windows|program files(?: \(x86\))?)\\", re.I)
 
 
 @dataclass
@@ -85,7 +87,7 @@ def parse(data: bytes) -> Shortcut | None:
     return s
 
 
-def lnk_findings(data: bytes) -> list:
+def lnk_findings(data: bytes, name: str = "") -> list:
     try:
         s = parse(data)
     except struct.error:
@@ -96,7 +98,8 @@ def lnk_findings(data: bytes) -> list:
     target = s.target.strip()
     shown = f"{target or 'unknown target'} {args.strip()[:150]}".strip()
     out = []
-    interp = _INTERP.search(target.rstrip("\0 ").replace('"', ""))
+    program = target.rstrip("\0 ").replace('"', "")
+    interp = _INTERP.search(program)
     if interp and args.strip():
         hidden = " (window minimised)" if s.show == SW_SHOWMINNOACTIVE else ""
         risky = RISKY_ARGS.search(args)
@@ -113,6 +116,11 @@ def lnk_findings(data: bytes) -> list:
     icon = s.strings.get("icon", "").lower()
     if interp and re.search(r"\.(pdf|docx?|xlsx?|jpe?g|png|txt)$|shell32\.dll|imageres\.dll|msedge|acro", icon):
         out.append(Finding("lnk", "Shortcut to a command interpreter wears a document icon", 2, icon[:120]))
+    if names.split(name).document and (interp or names.split(program).ending in names.RUNS - {"lnk"}
+                                       and not _INSTALLED.search(program)):
+        # Windows' lists of recent files hold an Invoice.pdf.lnk too, but that one opens Invoice.pdf. An
+        # installed program is a viewer: installers make a ReadMe.txt.lnk that starts Notepad.
+        out.append(Finding("lnk", "Shortcut with the name of a document starts a program", 3, shown))
     if args:
         # The command line is UTF-16 inside the file: give it the same checks as any script.
         out += [f for f in string_findings(args.encode("utf-8", "replace")) if f.severity >= 2]

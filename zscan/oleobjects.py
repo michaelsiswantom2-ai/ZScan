@@ -37,9 +37,9 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterator
 
-from . import olelinks
+from . import names as file_names, olelinks
 from .analysis import Finding, detect_type
-from .archives import Budget, Member, name_tricks
+from .archives import Budget, Member
 
 try:
     import olefile
@@ -388,7 +388,7 @@ class Objects:
                 yield Member(name, note="embedded object too large or size budget used up, not scanned")
             else:
                 yield Member(name, blob)
-        for severity, title, detail in name_tricks(names):
+        for severity, title, detail in file_names.tricks(names):
             self.found.append(Finding("document", title, severity, detail))
         self._equation_findings()
         self._link_findings()

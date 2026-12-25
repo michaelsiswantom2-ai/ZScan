@@ -28,6 +28,7 @@ from typing import Iterator
 
 from .analysis import Finding
 from .archives import ENCRYPTED, UNLOCKED, Budget, Member
+from .names import PROGRAMS, RUNS_CODE
 from .oleobjects import packaged
 
 TYPES = ("email", "mbox", "tnef")      # file types of their own; an Outlook .msg file stays "ole"
@@ -41,10 +42,7 @@ MAX_MESSAGES = 50_000
 HEAD = 64 << 10                         # bytes looked at to recognise a message's header
 RTF_LIMIT = 4 << 20                     # an RTF body is unpacked up to this size
 
-# What an attachment is, by its extension (and, in classify(), by what the bytes are).
-RUNS_CODE = {"js", "jse", "vbs", "vbe", "wsf", "wsh", "wsc", "sct", "hta", "ps1", "psm1", "bat", "cmd",
-             "lnk", "scr", "pif", "cpl", "com", "chm", "msc", "xll", "command", "tool", "desktop"}
-PROGRAMS = {"exe", "dll", "msi", "msix", "msixbundle", "appx", "appxbundle", "jar", "apk", "dmg", "pkg", "mpkg"}
+# What an attachment is, by its extension (and, in classify(), by what the bytes are). See also names.py.
 DISK_IMAGES = {"iso", "img", "vhd", "vhdx"}
 NOTEBOOKS = {"one", "onepkg"}
 SHORTCUTS = {"url", "website", "library-ms", "searchconnector-ms", "settingcontent-ms", "appref-ms",

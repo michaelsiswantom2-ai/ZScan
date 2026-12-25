@@ -1,6 +1,11 @@
 import pytest
 
 
+def pytest_make_parametrize_id(val):
+    """Keep whole files out of the names of tests: some were 9 MB long."""
+    return f"{len(val)}-bytes" if isinstance(val, bytes) and len(val) > 40 else None
+
+
 @pytest.fixture(autouse=True)
 def isolated_cache(tmp_path_factory, monkeypatch):
     """Keep tests away from the user's real ~/.cache/zscan and API keys."""

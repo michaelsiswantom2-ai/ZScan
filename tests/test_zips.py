@@ -2,6 +2,7 @@
 import io
 import random
 import struct
+import time
 import zipfile
 import zlib
 
@@ -449,6 +450,18 @@ def test_a_size_that_runs_past_the_end_hides_nothing():
         assert {i.filename: z.content(i, 1 << 20)[0] for i in z.infolist()} == FILES
 
 
+def test_the_last_entry_is_read_whatever_sizes_it_gives():
+    data = bytearray(DAMAGED["no-directory"](make_zip({"a.txt": b"hello", "z.txt": b"world"}, zipfile.ZIP_STORED)))
+    struct.pack_into("<II", data, data.index(zips.LOCAL, 4) + 18, 0x7FFFFFFF, 0x7FFFFFFF)
+    assert read_all(bytes(data)) == {"a.txt": b"hello", "z.txt": b"world"}
+
+
+def test_an_empty_entry_with_something_else_after_it_stays_empty():
+    data = DAMAGED["no-directory"](make_zip({"empty": b"", "a.txt": b"hello"}, zipfile.ZIP_STORED))
+    second = data.index(zips.LOCAL, 4)
+    assert read_all(data[:second] + b"something else" + data[second:]) == {"empty": b"", "a.txt": b"hello"}
+
+
 def test_a_header_at_the_very_end_that_is_cut_off():
     data = deflated(FILES)
     last = struct.pack("<4sHHHIIIIHH", b"PK\x03\x04", 20, 0, 8, 0, 0, 9, 9, 200, 0) + b"name"
@@ -518,6 +531,51 @@ def test_measuring_stops(monkeypatch):
     assert read_all(data) == files                                # they are read all the same
     monkeypatch.setattr(zips, "MAX_ENTRIES", 2)
     assert len(zips.open(data).infolist()) == 2
+
+
+def own_header(name: bytes, method=0, flags=0, packed=0) -> bytes:
+    """An entry's own header, with a checksum that is wrong."""
+    return struct.pack("<4sHHHIIIIHH", zips.LOCAL, 20, flags, method, 0, 1, packed, packed, len(name), 0) + name
+
+
+def nameless(count: int) -> bytes:
+    """Entries that the directory lists, though their own headers have no name."""
+    files, directory = own_header(b"") * count, bytearray()
+    for i in range(count):
+        name = b"%d" % i
+        directory += struct.pack("<4s6H3I5H2I", zips.CENTRAL, 20, 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0, 0, 0, 0, 0,
+                                 i * 30) + name
+    return files + directory + struct.pack("<4s4H2IH", zips.END, 0, 0, count, count, len(directory), len(files), 0)
+
+
+def endless(count: int) -> bytes:
+    """Entries without a directory, each of which says that it goes on almost to the end of the file."""
+    tail = bytes(16 << 20)
+    return b"".join(own_header(b"a", packed=31 * i + len(tail) - 1) for i in reversed(range(count))) + tail
+
+
+def block(n: int) -> bytes:
+    """What stands in front of n bytes that deflated data holds as they are."""
+    return b"\0" + struct.pack("<HH", n, n ^ 0xFFFF)
+
+
+def unending(count: int, tail=(block(65535) + bytes(65535)) * 256) -> bytes:
+    """Entries without a directory, each unpacking to all of what comes after it: 16 MB of blocks."""
+    return b"".join(own_header(b"a", method=8, flags=8) + block(36 * i) for i in reversed(range(count))) + tail
+
+
+def silent(count: int) -> bytes:
+    """The same with blocks that hold nothing."""
+    return unending(count, block(0) * 1_000_000)
+
+
+@pytest.mark.parametrize("make, count", [(nameless, 20_000), (endless, 3000), (unending, 1500), (silent, 1500)])
+def test_no_archive_keeps_the_reader_busy(make, count):
+    """The file was gone through once for every entry: a few MB took hours."""
+    data = make(count)
+    start = time.perf_counter()
+    assert len(zips.open(data).infolist()) == count
+    assert time.perf_counter() - start < 5
 
 
 # ---------------------------------------------------------------- password-protected members
