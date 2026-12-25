@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
-               msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
-               shellfiles, signature, smuggling, wmi, zips)
+               msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, rar, regfile,
+               scriptlet, shellfiles, signature, smuggling, wmi, zips)
 from . import names as file_names
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -362,19 +362,27 @@ class Scanner:
         f += found
         rep.unscanned += notes
         extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
-        # A zip archive with something in front of it: Office repairs such documents. A script or page
-        # may stand there, so that is scanned like one of the archive's files, and the checks for what
-        # the whole file looks like run as well.
+        # A zip archive with something in front of it, which Office repairs in a document, or a RAR
+        # archive, which WinRAR opens like any other. A script or page may stand there, so that is
+        # scanned like one of the archive's files, and the checks for what the whole file looks like
+        # run as well.
         archive = members = None
-        front = data[:zips.lead(data)] if rep.file_type in ("text", "script", "data") else b""
+        locked = 3                  # how much it counts that it needs a password
+        loose = rep.file_type in ("text", "script", "data")
+        front = data[:zips.lead(data)] if loose else b""
         if rep.file_type == "zip" or front:
             try:
                 archive = zips.open(data)
                 members = iter_members(archive, "zip", budget)
-                if front.strip() and analysis.detect_type(front) in ("text", "script"):
-                    members = itertools.chain([Member(FRONT, front)], members)
             except Exception as e:  # noqa: BLE001 - nothing in it can be read
                 members = iter([Member("", note=f"unreadable zip: {type(e).__name__}: {e}")])
+        elif loose and (front := data[:rar.lead(data)]):
+            members = iter_members(data, "rar", budget)
+            # Disk images, caches and git's pack files have archives somewhere inside, locked ones too.
+            locked = 3 if file_names.for_winrar(display) else 1
+        if front.strip() and analysis.detect_type(front) in ("text", "script"):
+            members = itertools.chain([Member(FRONT, front)], members)
+            locked = 3              # a script can open it
         bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
         if bundle is not None:
             extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
@@ -445,7 +453,7 @@ class Scanner:
         # compressed debug information a Linux program never loads.
         if sfx:
             entropy = round(analysis.shannon_entropy(data[:extra.start]), 3)
-        elif archive is not None and self.unpack:
+        elif self.unpack and (archive is not None or front):
             entropy = round(analysis.shannon_entropy(front), 3) if len(front) > 4096 else 0
         elif rep.file_type == "elf" and rep.entropy > 7.5:
             entropy = round(elf.entropy(data), 3)
@@ -460,7 +468,7 @@ class Scanner:
 
         if self.unpack:
             if members is not None:
-                self._unpack(rep, data, budget, depth, members=members)
+                self._unpack(rep, data, budget, depth, members=members, locked=locked)
             elif rep.file_type in ARCHIVE_TYPES:
                 if rep.file_type in mail.TYPES:
                     self._mail(rep, data, budget, depth, rep.file_type)
@@ -627,7 +635,11 @@ class Scanner:
             label = {"7z": "7-Zip", "rar": "RAR"}.get(extra.kind, extra.kind)
             rep.findings.append(Finding("pe", f"Self-extracting {label} archive", 1,
                                         f"{size} appended to the program"))
-            self._unpack(rep, data[extra.start:extra.end], budget, depth, kind=extra.kind)
+            first = rar.lead(data) if extra.kind == "rar" else 0
+            if first:       # WinRAR takes the first one in the file, with what belongs to it in the program
+                self._unpack(rep, data[:extra.end], budget, depth, kind="rar")
+            if first != extra.start:
+                self._unpack(rep, data[extra.start:extra.end], budget, depth, kind=extra.kind)
         elif extra.kind == "packed":
             rep.unscanned.append(f"{size} of compressed or encrypted data after the program "
                                  "(an installer's files?): not unpacked")
@@ -657,16 +669,21 @@ class Scanner:
         rep.findings.append(Finding("ml", title, sev, f"score {result.score:.3f}, EMBER2024 {label} model"))
 
     def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "",
-                members: Iterator[Member] | None = None) -> None:
+                members: Iterator[Member] | None = None, locked: int = 3) -> None:
         if depth >= self.limits.max_depth:
             rep.findings.append(Finding("archive", "Archive nested too deep, not unpacked", 2,
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, opened, skipped, names, damaged = [], [], [], [], []
+        encrypted, opened, skipped, names, streams, damaged = [], [], [], [], [], []
         for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
+            if m.finding is not None:
+                rep.findings.append(m.finding)
+                continue
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
-            if m.name:
+            if m.stream:
+                streams.append([m.name, m.stream, False])
+            elif m.name:
                 names.append(m.name)
             if m.encrypted:
                 encrypted.append(m.name)
@@ -684,8 +701,10 @@ class Scanner:
                     damaged.append(f"{m.name}: {m.damage}")
                     if m.damage.startswith(zips.PARTLY):
                         skipped.append(damaged[-1])
-                rep.children.append(
-                    self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth + 1))
+                child = self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth + 1)
+                rep.children.append(child)
+                if m.stream:
+                    streams[-1][2] = child.file_type in BINARY_TYPES | {"script", "lnk"} or bool(child.script_kind)
         if damaged:
             rep.findings.append(Finding("archive", "Damaged archive members, read all the same", 1,
                                         f"{len(damaged)}, e.g. {damaged[0]}"))
@@ -693,7 +712,7 @@ class Scanner:
             # Password-protected archives are a classic way to slip malware past
             # mail gateways, since nobody can look inside without the password.
             named = [n for n in encrypted if n]
-            rep.findings.append(Finding("archive", ENCRYPTED, 3,
+            rep.findings.append(Finding("archive", ENCRYPTED, locked,
                                         f"{len(named)} encrypted, e.g. {named[0]}" if named
                                         else "even the member names are encrypted"))
             if not named:
@@ -703,7 +722,7 @@ class Scanner:
         if opened:
             rep.findings.append(Finding("archive", UNLOCKED, 1, f"{len(opened)} member(s), e.g. {opened[0][0]}, "
                                                                 f'with the password "{opened[0][1]}", and scanned'))
-        for severity, title, detail in file_names.tricks(names):
+        for severity, title, detail in file_names.tricks(names, streams):
             rep.findings.append(Finding("archive", title, severity, detail))
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:

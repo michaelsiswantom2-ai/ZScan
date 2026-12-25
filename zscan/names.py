@@ -41,6 +41,11 @@ _NO_PROGRAM = _NO_SCRIPT | {"txt", "log", "csv", "md", "xml", "json", "html", "h
 _KINDS = {"pe": "Windows program", "elf": "Linux program", "macho": "Mac program", "macho-fat": "Mac program",
           "script": "script"}
 
+# What a double click opens with WinRAR once that is installed, and the parts of split archives (.r00, .001).
+_WINRARS = {"rar", "zip", "zipx", "7z", "arj", "cab", "iso", "jar", "lzh", "lha", "tar", "gz", "tgz", "z", "taz",
+            "bz2", "tbz", "tbz2", "xz", "txz", "lz", "tlz", "zst", "tzst", "uu", "uue", "xxe"}
+_PART = re.compile(r"(?:[r-z]\d|\d\d)\d")
+
 _RLO = "\u202e"
 # Characters that show as a blank or as nothing: white space, the soft hyphen, the braille blank, the
 # Hangul fillers, and Unicode's invisible joiners, marks and variation selectors.
@@ -61,6 +66,8 @@ PUSHED = "Real file ending pushed out of sight"
 DISGUISED = "Program disguised with a document extension"
 LINK = "Shortcut disguised with a document extension"
 REVERSED = "Name reversed by a right-to-left override character"
+IN_STREAM = "Program hidden in an NTFS stream of another file"
+STREAM_ESCAPES = "Hidden stream climbs out of the folder it unpacks to (WinRAR CVE-2025-8088)"
 
 
 class Name(NamedTuple):
@@ -92,7 +99,7 @@ def _document(body: str) -> str:
     return ending if ending in _DOCUMENTS else ""
 
 
-def _short(name: str) -> str:
+def short(name: str) -> str:
     """A name as a report shows it. The end stays: that is where the tricks are."""
     n = split(name)
     if len(n.fill) >= MANY:
@@ -102,9 +109,10 @@ def _short(name: str) -> str:
 
 # ---------------------------------------------------------------- in archives
 
-def tricks(names) -> list[tuple[int, str, str]]:
+def tricks(names, streams=()) -> list[tuple[int, str, str]]:
     """What exploits and droppers do with the names in an archive, a mail or a document, as (severity,
-    title, detail). Each trick is reported once, with how many members use it."""
+    title, detail). Each trick is reported once, with how many members use it. The NTFS streams that an
+    archive has besides its files are given as (name with that of the file, ":name", it is a program)."""
     names = list(names)
     few = len(names) <= 8           # what is made for a person to open, unlike a software package
     hits: dict[str, list] = {}      # title -> severity, how many, the first one
@@ -129,7 +137,7 @@ def tricks(names) -> list[tuple[int, str, str]]:
         if n.ending not in RUNS and not (n.document and n.ending in _SHORTCUTS):
             continue
         if n.ending not in _ELSEWHERE and base.find(":", 3 if _DRIVE.match(base) else 1) > 0:
-            add(3, "Program hidden in an NTFS stream of another file", name)
+            add(3, IN_STREAM, name)
         few_spaces = 0 < len(n.fill) < MANY and not n.fill.strip(" ")
         if few_spaces and n.ending in RUNS and (n.document or n.body + n.fill == folder.rstrip("/").rpartition("/")[2]):
             # WinRAR before 6.23 ran "Invoice.pdf /Invoice.pdf .cmd" when the user opened "Invoice.pdf ".
@@ -138,7 +146,12 @@ def tricks(names) -> list[tuple[int, str, str]]:
             add(4, PUSHED, name)
         elif n.document and not _DOTTED.match(base) and (few or not folder or not _ordinary(n)):
             add(3, LINK if n.ending in _SHORTCUTS else DISGUISED, name)
-    return [(sev, title, _short(name) if count == 1 else f"{count} members, e.g. {_short(name)}")
+    for name, stream, program in streams:
+        if "\\" in stream or "/" in stream:         # no stream can have these in its name
+            add(5, STREAM_ESCAPES, name)
+        elif program or split(stream).ending in RUNS - _ELSEWHERE:
+            add(3, IN_STREAM, name)
+    return [(sev, title, short(name) if count == 1 else f"{count} members, e.g. {short(name)}")
             for title, (sev, count, name) in hits.items()]
 
 
@@ -158,15 +171,20 @@ def on_disk(name: str, file_type: str, data: bytes) -> list:
     runs = n.ending in RUNS and (n.ending not in _NATIVE or file_type in ("pe", "dos"))
     out = []
     if _RLO in name:
-        out.append(Finding("name", REVERSED, 4 if runs else 3, _short(name)))
+        out.append(Finding("name", REVERSED, 4 if runs else 3, short(name)))
     if not runs:
         return out
     if n.pushed:
-        out.append(Finding("name", PUSHED, 4, _short(name)))
+        out.append(Finding("name", PUSHED, 4, short(name)))
     elif n.document and not _DOTTED.match(name) and not _DOTTED_NET.match(name) \
             and (not _ordinary(n) or n.ending == "js" and (b"WScript" in data or b"ActiveXObject" in data)):
-        out.append(Finding("name", DISGUISED, 3, _short(name), heuristic=True))
+        out.append(Finding("name", DISGUISED, 3, short(name), heuristic=True))
     return out
+
+
+def for_winrar(name: str) -> bool:
+    ending = split(name.rstrip(" .")).ending
+    return ending in _WINRARS or bool(_PART.fullmatch(ending))
 
 
 def posing(name: str, file_type: str) -> list:

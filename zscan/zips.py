@@ -73,12 +73,12 @@ class Zip:
             return _with_zipfile(self.data[start:end], info, limit), ""
         out, stop, error = _inflate(self.data, start, end, limit)
         if len(out) == limit or stop or _right(out, info):
-            return out, "" if len(out) == limit or _right(out, info) else _WRONG
+            return out, "" if len(out) == limit or _right(out, info) else WRONG
         # Broken, or going on after its end: its size is wrong. Take what there is, in small steps.
         out, stop, error = _inflate(self.data, start, end if error else len(self.data), limit, 1024)
         if not out:
             raise zipfile.BadZipFile(f"its data can't be unpacked ({error or 'cut short'})")
-        return out, _WRONG if stop or len(out) == limit else f"{PARTLY} its first {len(out):,} bytes could be read"
+        return out, WRONG if stop or len(out) == limit else f"{PARTLY} its first {len(out):,} bytes could be read"
 
     def _stored(self, info, start: int, end: int, limit: int) -> tuple[bytes, str]:
         out = self.data[start:min(end, start + limit)]
@@ -87,12 +87,12 @@ class Zip:
         # Its own header may have the right size, or it is packed though the archive says it isn't.
         own = start + _OWN.unpack_from(self.data, info.header_offset)[6]
         if own > end and _RECORD.match(self.data, own):
-            return self.data[start:min(own, start + limit)], _WRONG
+            return self.data[start:min(own, start + limit)], WRONG
         packed, stop, _ = _inflate(self.data, start, end, limit)
-        return (packed, _WRONG) if packed and stop == end else (out, _WRONG)
+        return (packed, WRONG) if packed and stop == end else (out, WRONG)
 
 
-_WRONG = "a size or checksum about it is wrong"
+WRONG = "a size or checksum about it is wrong"
 PARTLY = "only"                 # what the remark on an entry that breaks off starts with
 
 

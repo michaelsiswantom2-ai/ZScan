@@ -1,5 +1,6 @@
 """RAR, 7-Zip and Zstandard files, unpacked in memory by libarchive, and tricks in member names."""
 import io
+import random
 import subprocess
 import tarfile
 import tempfile
@@ -9,13 +10,12 @@ from pathlib import Path
 import pytest
 
 from zscan import libarchive
-from zscan.archives import Limits
+from zscan.archives import Budget, Limits, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
+from rar_samples import NEXT5, NORMAL, SOLID, lines5, rar5
 from samples import EICAR, build_rar5, make_zip, zstd_frame
-
-pytest.importorskip("rarfile")     # a dependency of ZScan; tests of RAR without it would test nothing real
 
 RAR_FILES = Path(__file__).parent / "data" / "rar"
 needs_libarchive = pytest.mark.skipif(not libarchive.available("rar"), reason="libarchive not found")
@@ -46,13 +46,21 @@ def titles(rep):
     return [f.title for f in rep.findings]
 
 
-def make_7z(files, **kw):
+def make_7z(*blocks, **kw):
+    """Each block of files is compressed as a whole, and apart from the others."""
     py7zr = pytest.importorskip("py7zr")
-    buf = io.BytesIO()
-    with py7zr.SevenZipFile(buf, "w", **kw) as z:
-        for name, data in files.items():
-            z.writestr(data, name)
+    buf, mode = io.BytesIO(), "w"
+    for files in blocks:
+        buf.seek(0)
+        with py7zr.SevenZipFile(buf, mode, **kw) as z:
+            for name, data in files.items():
+                z.writestr(data, name)
+        mode = "a"
     return buf.getvalue()
+
+
+def seven(data: bytes, **limits) -> list:
+    return list(iter_members(data, "7z", Budget(Limits(**limits))))
 
 
 # ------------------------------------------------------------------ RAR
@@ -77,13 +85,13 @@ def test_compressed_and_solid_rar5(engine):
 def test_solid_rar3_is_read_as_far_as_libarchive_can(engine):
     rep = scan_sample(engine, "rar3-solid.rar")
     assert members(rep) == ["stest1.txt"]
-    assert any("unpacking stopped" in u and "1 more member" in u for u in rep.unscanned), rep.unscanned
+    assert rep.unscanned == ["stest2.txt: a solid archive of RAR 4 or older, which libarchive unpacks only the "
+                             "first file of"]
 
 
 @needs_libarchive
 def test_password_protected_rar(engine):
-    # libarchive would hand out the encrypted bytes of stest2.txt as if they were plain text;
-    # rarfile's listing says they are locked.
+    # libarchive would hand out the encrypted bytes of stest2.txt as if they were plain text.
     rep = scan_sample(engine, "rar5-psw.rar")
     assert rep.children == [] and rep.verdict == "suspicious"
     assert "Password-protected archive members" in titles(rep)
@@ -105,20 +113,15 @@ def test_split_rar_members_are_noted(engine, tmp_path):
     assert rep.unscanned == ["big.iso: continues in another part of a multi-part archive, not read"]
 
 
-def test_rar_listing_never_starts_a_program_or_writes_a_file(engine, monkeypatch):
-    # rarfile would run unrar on a temporary file to read the compressed comment of
-    # rar3-comment-plain.rar. It imports Popen and mkstemp by name, so they are replaced there
-    # too, and calls are recorded rather than raised, since ZScan notes errors and moves on.
-    import rarfile
+def test_reading_a_rar_never_starts_a_program_or_writes_a_file(engine, monkeypatch):
+    # Calls are recorded rather than raised, since ZScan notes errors and moves on.
     calls = []
 
     def refuse(*args, **_kw):
         calls.append(args)
         raise OSError("refused by this test")
-    for module in (subprocess, tempfile, rarfile):
-        for name in ("Popen", "mkstemp"):
-            if hasattr(module, name):
-                monkeypatch.setattr(module, name, refuse)
+    for module, name in ((subprocess, "Popen"), (tempfile, "mkstemp")):
+        monkeypatch.setattr(module, name, refuse)
     for path in sorted(RAR_FILES.glob("*.rar")):
         rep = scan_sample(engine, path.name)
         assert rep.error is None and rep.skipped is None, (path.name, rep.error, rep.skipped)
@@ -127,11 +130,11 @@ def test_rar_listing_never_starts_a_program_or_writes_a_file(engine, monkeypatch
 
 def test_without_libarchive_rar_names_are_still_checked(engine, tmp_path, monkeypatch):
     monkeypatch.setattr(libarchive, "_load", lambda: None)
-    rar = build_rar5({"../../AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/upd.exe": b"MZ"})
+    rar = rar5(lines5("../../AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/upd.exe"))
     rep = scan(engine, tmp_path, "invoice.rar", rar)
     assert rep.children == [] and rep.verdict == "suspicious"
     assert "Member name climbs out of the folder it unpacks to" in titles(rep)
-    assert rep.unscanned == ["RAR archive: contents not scanned (libarchive not found)"]
+    assert rep.unscanned == ["RAR archive: 1 compressed member(s) not scanned (libarchive not found)"]
 
 
 @needs_libarchive
@@ -163,6 +166,30 @@ def test_password_protected_7z(engine, tmp_path):
     assert rep.verdict == "suspicious" and [f.detail for f in rep.findings] == ["1 encrypted, e.g. s.txt"]
     rep = scan(engine, tmp_path, "hidden.7z", make_7z({"s.txt": b"secret"}, password="pw", header_encryption=True))
     assert [f.detail for f in rep.findings] == ["even the member names are encrypted"]
+    two = make_7z({"a": b"a" * 1000, "b": b"b" * 1000}, password="pw")
+    assert [(m.name, m.encrypted, m.note) for m in seven(two)] == [(name, True, "password-protected") for name in "ab"]
+    assert [(m.name, m.encrypted) for m in seven(two, max_work_bytes=1000)] == [("a", True), ("", False), ("b", True)]
+
+
+@needs_libarchive
+def test_the_limits_of_a_7z():
+    data = make_7z({name: name.encode() * 1000 for name in "abc"})
+
+    def read(**limits):
+        return [(m.name, m.data and len(m.data), m.note, m.bomb) for m in seven(data, **limits)]
+    whole = [(name, 1000, None, 0) for name in "abc"]
+    assert read(max_members=3) == whole
+    assert read(max_members=2) == whole[:2] + [("", None, "only the first 2 members scanned", 0)]
+    assert read(max_total_bytes=2500) == whole[:2] + [("c", None, "archive size budget used up, skipped", 0)]
+    for kw in {}, {"bomb_bytes": 1001, "max_ratio": 1}, {"bomb_bytes": 1000, "max_ratio": 1000}:
+        assert read(max_member_bytes=999, **kw) == [(name, None, "larger than 0 MiB, skipped", 0) for name in "abc"]
+    assert {bomb for *_, bomb in read(max_member_bytes=999, bomb_bytes=1000, max_ratio=1)} == {3}
+
+
+@needs_libarchive
+def test_a_member_is_read_no_further_than_asked_for():
+    with libarchive.Reader(make_7z({"a": b"a" * 100_000}), "7z") as reader:
+        assert next(reader.entries()).read(10) == b"a" * 11
 
 
 @needs_libarchive
@@ -174,6 +201,59 @@ def test_reaching_past_a_huge_solid_member_is_bounded(engine, tmp_path):
     assert rep.children == [] and rep.verdict == "clean"
     assert any("reading on would mean unpacking more than" in u for u in rep.unscanned), rep.unscanned
     assert scan(engine, tmp_path, "backup.7z", data).verdict == "malicious"     # within the default limits
+
+
+@needs_libarchive
+def test_a_7z_member_with_a_wrong_checksum(engine, tmp_path):
+    # 7-Zip gives a warning, leaves the file on the disk and goes on.
+    not_compressed = [{"id": pytest.importorskip("py7zr").FILTER_COPY}]
+    stored = make_7z({"a.txt": b"a harmless text", "eicar.com": EICAR}, filters=not_compressed)
+    rep = scan(engine, tmp_path, "a.7z", stored.replace(b"harmless", b"HARMLESS"))
+    assert members(rep) == ["a.txt", "eicar.com"] and rep.verdict == "malicious" and rep.unscanned == []
+    assert "1, e.g. a.txt: a size or checksum about it is wrong" in [f.detail for f in rep.findings]
+
+
+@needs_libarchive
+def test_a_damaged_block_of_a_7z_does_not_hide_the_next_one(engine, tmp_path):
+    # Here 7-Zip gives an error for a.txt and b.txt.
+    data = make_7z({"a.txt": b"text " * 100, "b.txt": b"b"}, {"eicar.com": EICAR}, {"c.txt": b"c"})
+    rep = scan(engine, tmp_path, "a.7z", data[:32] + b"\x7f" * 8 + data[40:])
+    assert members(rep) == ["eicar.com", "c.txt"] and rep.verdict == "malicious"
+    assert [u.split(": ")[:2] for u in rep.unscanned] == [["a.txt", "unreadable"], ["b.txt", "unreadable"]]
+
+
+@needs_libarchive
+def test_what_can_be_read_of_a_damaged_7z_member(engine, tmp_path):
+    rng = random.Random(1)
+    noise, numbers = rng.randbytes(200_000), b"".join(b"%d " % rng.randrange(1000) for _ in range(200_000))
+    data = make_7z({"a.bin": EICAR + noise}, {"b.txt": b"b"})
+    rep = scan(engine, tmp_path, "a.7z", data[:150_000] + b"\xff" * 5000 + data[155_000:])
+    assert members(rep) == ["a.bin", "b.txt"] and rep.verdict == "malicious" and rep.unscanned == []
+    data = make_7z({"a.txt": EICAR + b"\n" + numbers}, {"b.txt": b"b"})        # packed in a way that breaks off there
+    rep = scan(engine, tmp_path, "a.7z", data[:150_000] + b"\xff" * 5000 + data[155_000:])
+    assert members(rep) == ["a.txt", "b.txt"] and 100_000 < rep.children[0].size < 700_000
+    assert rep.unscanned == [f"a.txt: only its first {rep.children[0].size:,} bytes could be read"]
+
+
+@needs_libarchive
+def test_7z_names_that_are_not_reached_are_still_checked(engine, tmp_path):
+    last = "Invoice.pdf" + " " * 30 + ".exe"
+    data = make_7z(*[{f"{i}.txt": b"text " * 20} for i in range(80)], {last: b"MZ"})
+    rep = scan(engine, tmp_path, "a.7z", data.replace(data[32:40], b"\x7f" * 8))
+    assert members(rep) == [] and "Real file ending pushed out of sight" in titles(rep)
+    for kw, more in ({}, 31), ({"max_members": 60}, 10):
+        notes = [m.note for m in seven(data.replace(data[32:40], b"\x7f" * 8), **kw) if m.note]
+        assert notes[-1].startswith("7-Zip unpacking stopped")
+        assert notes[-1].endswith(f"({more} more member(s) not read)")
+
+
+@needs_libarchive
+def test_a_7z_that_cannot_be_read_at_all_is_tried_only_once(monkeypatch):
+    opened = []
+    monkeypatch.setattr(libarchive, "Reader", lambda *a, real=libarchive.Reader: opened.append(a) or real(*a))
+    data = make_7z({"a.txt": b"a"})
+    m, = seven(data[:-20] + bytes(20))
+    assert m.note.startswith("7-Zip unpacking stopped: ") and len(opened) == 2      # the second time for the names
 
 
 # ------------------------------------------------------------------ Zstandard
@@ -223,8 +303,7 @@ def test_names_of_locked_members_are_checked_too(engine, tmp_path):
 
 @needs_libarchive
 def test_names_past_the_point_where_unpacking_stopped_are_still_checked(engine, tmp_path):
-    rar = build_rar5({"disk.img": b"\0" * 200_000, "../../Startup/evil.exe": b"MZ"}, solid=True)
-    tight = Limits(max_member_bytes=100_000, max_work_bytes=150_000)
-    rep = scan(engine, tmp_path, "backup.rar", rar, limits=tight)
-    assert rep.children == []
+    rar = rar5(lines5("disk.img"), lines5("../../Startup/evil.exe", packed=NEXT5, info=NORMAL | SOLID))
+    rep = scan(engine, tmp_path, "backup.rar", rar, limits=Limits(max_member_bytes=1000, max_work_bytes=5000))
+    assert rep.children == [] and any("reading on would mean" in u for u in rep.unscanned)
     assert "Member name climbs out of the folder it unpacks to" in titles(rep)
