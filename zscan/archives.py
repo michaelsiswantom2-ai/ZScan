@@ -3,7 +3,7 @@
 Nothing is written to disk and nothing is executed. Limits guard against
 zip bombs and huge archives. 7-Zip and Zstandard files are unpacked by libarchive
 (see libarchive.py). RAR files have a reader of their own, which leaves only
-compressed files to it (see rar.py).
+compressed files to it (see rar.py), and so have tar archives (see tar.py).
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import gzip
 import io
 import itertools
 import lzma
-import tarfile
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -90,7 +89,8 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         if file_type == "zip":
             yield from _zip_members(data, budget)
         elif file_type == "tar":
-            yield from _tar_members(data, budget)
+            from . import tar
+            yield from tar.members(data, budget)
         elif file_type == "rar":
             from . import rar
             yield from rar.members(data, budget)
@@ -216,32 +216,6 @@ def _zip_overlap(infos) -> str:
         prev_end = info.header_offset + 30 + len(info.filename.encode("utf-8", "replace")) + info.compress_size
         prev_name = info.filename
     return ""
-
-
-def _tar_members(data: bytes, budget: Budget) -> Iterator[Member]:
-    lim = budget.limits
-    try:
-        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
-    except Exception as e:  # noqa: BLE001
-        yield Member("", note=f"unreadable tar: {type(e).__name__}: {e}")
-        return
-    count = 0
-    with tf:
-        for info in tf:
-            if not info.isfile():
-                continue  # skip links, devices, dirs
-            count += 1
-            if count > lim.max_members:
-                yield Member("", note=f"only the first {lim.max_members} members scanned")
-                return
-            if info.size > lim.max_member_bytes:
-                yield Member(info.name, note=f"larger than {lim.max_member_bytes // 2**20} MiB, skipped")
-                continue
-            if not budget.take(info.size):
-                yield Member(info.name, note="archive size budget used up, skipped")
-                continue
-            fh = tf.extractfile(info)
-            yield Member(info.name, fh.read() if fh else b"")
 
 
 class _LibarchiveStream:

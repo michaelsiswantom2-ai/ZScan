@@ -11,7 +11,7 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), member names that exploits use (see "Misleading file names"), and what a RAR file hides from its list (see "RAR files"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), member names that exploits use (see "Misleading file names"), and what RAR and tar files hide from their list (see "RAR files" and "Tar files"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected zip, PDF or Office document sent with its password in the message is opened with that password and scanned, and is MED (see "Saved email" below). |
 | PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED. Encrypted documents that open without a password, as most do, are decrypted first, and so are ones that need a password the message carrying them gives (see "PDF files" below). |
 | Pictures, sound, video and fonts | Recognised by their content, not their name (40 kinds: PNG, JPEG, GIF, WebP, HEIC, icons, game textures, MP3, WAV, MP4, MOV, MKV, Windows Media, Flash, TrueType, OpenType and more), and followed to where they really end. A program or archive after that end, or a Windows program stored whole inside, is MED; a program written into the file as base64 text (how current malware loaders hide their next stage in a downloaded picture) is HIGH. Each is taken out and scanned like a file of its own (`photo.jpg!after-end-of-file.exe`). Their compression is not taken for packing (see "Pictures, sound, video and fonts" below). |
@@ -964,6 +964,49 @@ broken one; their names are still checked. Files that aren't compressed are read
 A password counts as a warning sign (MED), except in an archive that is only somewhere inside another file, such
 as a disk image or one of git's pack files (INFO).
 
+### Tar files
+
+A tar archive is a row of headers and files, and each header says where the next one is, by the size and
+the kind of its file. Programs don't agree on headers that are odd. So one archive can hold different files
+for different programs, and its list can look harmless although something else is unpacked. ZScan goes every
+way that GNU tar (Linux), libarchive (Windows' own `tar.exe` and File Explorer, macOS, BSD), 7-Zip, npm and
+Python (and with it pip) go, and scans every file that one of them finds. Until version 0.51 it only read
+such archives as Python does, which ends at the first odd header.
+
+- **Contents of something that has none.** If the header of a link, a pipe or a device says that it has
+  contents, GNU tar 1.35 passes over them when it lists the archive, but takes them for more files when it
+  unpacks it (CVE-2026-5704, [Red Hat](https://bugzilla.redhat.com/show_bug.cgi?id=2455360)).
+- **Two sizes.** A header in front of a file can give another size than the file's own header. A program that
+  goes by the wrong one takes the files of an archive in the archive for some of the outer one (TARmageddon,
+  CVE-2025-62518, [The Hacker News](https://thehackernews.com/2025/10/tarmageddon-flaw-in-async-tar-rust.html)).
+- **npm's rules.** npm unpacks packages with a reader of its own. It refuses headers that all other programs
+  take, and looks for the next one right behind them. Up to version 7.5.15 it also took the size of a file for
+  that of the header in front of it (CVE-2026-53655,
+  [advisory](https://cve.circl.lu/vuln/ghsa-vmf3-w455-68vh)). ZScan knows the rules of three versions.
+- **Python's rules.** If several headers say more about a file, the first of them counts for Python, and the
+  last one for others. Until 2026 it took a file for a folder, and its contents for more files, if the wrong
+  one of its names ended with a slash (CVE-2025-13462,
+  [announcement](https://mail.python.org/archives/list/security-announce@python.org/thread/EOMI5I66ZMKQ2INNFT6T7IAIKUGPZYIE/)),
+  and until 2025 a size less than zero led it back to an earlier place (CVE-2025-8194). ZScan knows the
+  rules of three versions here, too.
+- **Files with holes.** Long rows of zeros in a file can be left out, with a map that says where the rest
+  belongs. There are five ways to write such a map, of which 7-Zip knows one, libarchive four and GNU tar all.
+  So a program that is stored back to front is a program for one of them, and junk for another. ZScan reads
+  these files with and without their map.
+- **Archives in odd places.** 7-Zip opens a tar archive that stands behind up to 8 MiB of anything else, under
+  any name but `.tar`. GNU tar and libarchive go on behind damaged headers. And no list shows what stands
+  behind the end of the archive. ZScan reads all of that.
+
+| | |
+|---|---|
+| Programs find different files, or put a file together differently | HIGH |
+| A program or another archive behind the end | MED (INFO behind other data, as in a disk image) |
+| A file of another kind that is a tar archive as well | MED (INFO for a text, if the usual mark of an archive is missing) |
+| Damaged headers, kinds of files that don't exist, more files behind the end, something in front | INFO |
+
+These flaws are known from researchers, or turned up when ZScan was compared with the programs on random
+archives. No report of an attack that uses them was found.
+
 ### 7-Zip, Zstandard, cabinets and disk images
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -1108,6 +1151,7 @@ kind of archive, in mail and in documents:
 | An absolute path such as `/etc/cron.d/job` | | MED |
 | A program in an NTFS stream of another file: `readme.txt:update.exe`, or any program in one of the streams that RAR files can hold | | MED |
 | A stream in a RAR file whose name leads out of the folder (WinRAR CVE-2025-8088) | | CRIT |
+| A `.bat`, `.cmd` or `.hta` file that is another kind of file as well, such as a cabinet or a picture. Windows runs it all the same, and other scanners take it for what it starts with. The malware ModiLoader came that way in December 2024 ([AhnLab](https://asec.ahnlab.com/en/85834/)); one that unpacks the cabinet from itself, as that did, is HIGH | MED | MED |
 
 In an archive each trick counts once, however many members use it, and names are checked even for
 members that could not be unpacked, such as password-protected ones. On disk, a valid Windows signature
@@ -1223,7 +1267,9 @@ locked by 7-Zip, Info-ZIP and bsdtar (`tests/zip_samples.py`), and six Office fi
 LibreOffice and msoffcrypto-tool (`tests/office_samples.py`). Embedded objects are tested on documents
 LibreOffice wrote with a packaged file and an equation, and on the MTEF data of twelve equations it
 saved (`tests/object_samples.py`). Office files the tests encrypt
-themselves were checked the other way round: LibreOffice and msoffcrypto-tool open them.
+themselves were checked the other way round: LibreOffice and msoffcrypto-tool open them. Tar files are read by
+Python's own reader as well, whatever its version: all that it unpacks from 600 random archives must be among
+what ZScan reads.
 
 CI runs the suite on Linux with Python 3.10 to 3.13, and on Windows with Python 3.12. Tests build harmless samples at runtime (the EICAR test
 string, hand-made non-runnable PE, ELF and Mach-O files, Mac installer packages and launch items, saved
@@ -1265,6 +1311,10 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | 20,638 RAR files with random damage against UnRAR 7.00 | Of the 25,673 files that UnRAR gets out of them, ZScan reads 93% the same and more of another 1%. The report says of the rest that they are damaged |
 | 25,616 random solid RAR 5 files, some of whose files are broken, locked or of a wrong size, against UnRAR 7.00 | Of the 64,174 files that UnRAR unpacks, ZScan doesn't read 167. The report names them |
 | RAR files built to keep the reader busy (51 kinds, up to 64 MB) | At most 4.9 s each, most under 2 s |
+| Tar files put together at random from every kind of entry, with odd headers, sizes, long names and maps of holes: 24,321 archives, unpacked by 14 programs or versions: GNU tar 1.35 (with and without the security fixes of 2026), bsdtar 3.7.2, 3.7.7 and 3.8.9, 7-Zip 23.01 and 26.02, npm's reader (6.2.1, 7.5.15, 7.5.22) and Python's (that of 2024, 3.10.20, 3.12.3 and 3.13.18) | ZScan reads each of the 511,762 files that one of them unpacks, with the same contents, but for 109 archives, in which one of them puts a file with holes together in a way of its own. All of these are reported (HIGH) |
+| 2,206 real packages with 264,806 files (source code from Ubuntu 14.04 and 24.04, packages from npm, PyPI, RubyGems and crates.io) | The same files as Python's reader finds, and nothing reported. One INFO: behind the end of one stands what was left in the buffer of the program that made it |
+| 273 tar files from the tests of libarchive, GNU tar, Go, Python, npm's reader, tarlz and others, many of them broken on purpose | 3 are HIGH, as programs do find different files in them; 24 have an INFO |
+| Tar files built to keep the reader busy (96 kinds, up to 64 MB) | At most 5 s and 191 MB of memory each, most under 2 s |
 | Encrypted Office files that LibreOffice 24.2 wrote (Standard encryption for `.xlsx` and `.docx`, RC4 for `.xls`; with an ASCII password, a non-ASCII one and `VelvetSweatshop`, and a workbook whose structure is protected) and msoffcrypto-tool 6.1 (Agile: AES-256, SHA-512, 100,000 rounds) | ZScan decrypts all of them to exactly what msoffcrypto-tool does (for `.xls`, apart from the FilePass record msoffcrypto-tool blanks out), in under 0.2 s each. The other way round, of 24 files encrypted the way the tests do it, LibreOffice opens those of the 7 kinds it supports (without asking, when the password is `VelvetSweatshop`, as Excel does) and msoffcrypto-tool those of its 10; AES-192 and AES-256 Standard encryption and 40- and 56-bit RC4 are beyond LibreOffice, 32-byte salts and AES-192 Agile encryption beyond msoffcrypto-tool |
 | 19 files encrypted with `VelvetSweatshop` (Agile) whose settings are written in unusual ways: a `>` inside a value, settings written twice (before and after the real ones, nested, in another namespace), UTF-16 without a byte order mark, no namespace, junk after the settings or their end tags missing | LibreOffice 24.2 opens 12 of them without asking for a password; ZScan decrypts all 19 to the document that was encrypted |
 | Embedded objects: the 49 test documents of the oletools project's `oleobj` tests (Word, Excel and PowerPoint in every old and new format, templates and add-ins, OpenDocument, Unicode file names; 33 carry a packaged file, 13 link to a remote object) | All 33 packaged files come out with the contents and names oletools expects (their real Unicode names, where Office stored them). The 4 documents carrying `calc.exe` or a shortcut are now flagged (ZScan 0.44 found them clean); the other 32 are clean, and the 13 links are flagged as before |
@@ -1302,6 +1352,9 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
   damaged documents Word really repairs was not tested: that is what ANY.RUN and SANS report.
 - RAR files: see "RAR files" for the kinds that can't be unpacked. In a solid archive a broken file can still
   be what the next one builds on. WinRAR then unpacks that one, and ZScan reports it as not read.
+- Tar files: a map of the holes in a file that no program writes is reported, but not read in every way that a
+  program may read it. The package managers of other languages have readers of their own (Rust, Ruby, Go), which
+  ZScan was not compared with.
 - Links in archives are not followed, though files behind one may be written through it to another place
   (7-Zip CVE-2025-11001).
 - Misleading names: letters of other alphabets that look like Latin ones are not looked for, and

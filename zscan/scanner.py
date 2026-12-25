@@ -14,7 +14,7 @@ from typing import Iterable, Iterator
 
 from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
                msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, rar, regfile,
-               scriptlet, shellfiles, signature, smuggling, wmi, zips)
+               scriptlet, shellfiles, signature, smuggling, tar, wmi, zips)
 from . import names as file_names
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -195,6 +195,7 @@ REPAIR = "Office file damaged so that Office has to repair it"
 HIDES = "Zip structure that keeps some scanners out"
 FRONT = "in-front-of-the-archive"       # the name under which a script or page there is scanned
 ODD_ZIP = "Damaged or unusual zip structure"
+TWO_KINDS = "File that is also a tar archive"
 # File names under which Office opens a zip package, whatever the exact kind.
 OFFICE_NAMES = re.compile(r"\.(?:do[ct][xm]?|xl[stam][xmb]?|pp[tsa][xm]?|pot[xm]?|rtf)$", re.I)
 
@@ -362,10 +363,10 @@ class Scanner:
         f += found
         rep.unscanned += notes
         extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
-        # A zip archive with something in front of it, which Office repairs in a document, or a RAR
-        # archive, which WinRAR opens like any other. A script or page may stand there, so that is
-        # scanned like one of the archive's files, and the checks for what the whole file looks like
-        # run as well.
+        # A zip archive with something in front of it, which Office repairs in a document, a RAR
+        # archive, which WinRAR opens like any other, or a tar archive, which 7-Zip opens. A script,
+        # page or other archive may stand there, so that is scanned like one of the archive's files,
+        # and the checks for what the whole file looks like run as well.
         archive = members = None
         locked = 3                  # how much it counts that it needs a password
         loose = rep.file_type in ("text", "script", "data")
@@ -380,7 +381,9 @@ class Scanner:
             members = iter_members(data, "rar", budget)
             # Disk images, caches and git's pack files have archives somewhere inside, locked ones too.
             locked = 3 if file_names.for_winrar(display) else 1
-        if front.strip() and analysis.detect_type(front) in ("text", "script"):
+        elif loose and not tar.starts(data) and (front := data[:tar.lead(data)]):
+            members = iter_members(data, "tar", budget)
+        if front.strip() and (analysis.detect_type(front) in ("text", "script") or rar.lead(front) or tar.lead(front)):
             members = itertools.chain([Member(FRONT, front)], members)
             locked = 3              # a script can open it
         bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
@@ -391,8 +394,10 @@ class Scanner:
         # Text patterns only make sense on text-like bytes. Short ones match random data by
         # chance, so skip compressed or encrypted content, and containers whose members
         # are scanned on their own once unpacked (for a self-extracting archive, that part).
-        skip_strings = (rep.size > 4096 and rep.entropy > 7.2) or (
-            self.unpack and (rep.file_type in CONTAINER_TYPES or mail_kind == "msg"))
+        # Not if the name makes it a script that runs all the same.
+        skip_strings = not file_names.runs_in_anything(display) and (
+            rep.size > 4096 and rep.entropy > 7.2
+            or self.unpack and (rep.file_type in CONTAINER_TYPES or mail_kind == "msg"))
         strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
         if rep.file_type in BINARY_TYPES or rep.file_type in DATA_TYPES:
             # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
@@ -491,6 +496,11 @@ class Scanner:
                 self._appended(rep, data, extra, budget, depth)
             elif rep.file_type in media.TYPES:
                 self._media(rep, data, budget, depth)
+            if rep.file_type != "tar" and tar.starts(data):
+                chance = rep.file_type == "text" and data[257:262] != b"ustar"      # a number in the right place
+                rep.findings.append(Finding("archive", TWO_KINDS, 1 if chance else 3, "programs that open tar archives "
+                                            f"show the files in it, others take it for: {rep.file_type}"))
+                self._unpack(rep, data, budget, depth, kind="tar")
             if rep.file_type == "ole":
                 self._office(rep, data, budget, depth)
             if rep.file_type == "ole" and msi.is_msi(data):
