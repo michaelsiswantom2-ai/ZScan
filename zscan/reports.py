@@ -4,7 +4,8 @@ and a self-contained HTML page (for people).
 Both list only the files worth a look: flagged, unreadable or not fully scanned. A whole-drive scan
 has close to a million clean files, and a report that lists them all hides the few that matter.
 Everything that comes from a scanned file (names, rule titles, matched text) is escaped: a file
-can be named `<script>` on purpose, and the HTML page also forbids scripts outright.
+can be named `<script>` on purpose, and the HTML page also forbids scripts outright. `shown` does
+the same for the terminal and the text report.
 """
 from __future__ import annotations
 
@@ -40,6 +41,19 @@ def _uri(path: str) -> str:
         return Path(os.path.abspath(path)).as_uri()
     except ValueError:      # odd names the URI form cannot hold
         return path.replace(os.sep, "/")
+
+
+# Characters that act instead of being shown: control characters, line separators, and the marks that
+# turn the reading direction (all that Unicode calls bidirectional controls). Halves of characters are
+# here too: Python has them for bytes in a file name that are no text, and no output can hold them.
+_ACTING = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
+
+
+def shown(text) -> str:
+    """Text from a scanned file, safe to print as part of a line. A file can be named so that printing
+    the name wipes the warning about it, adds a line such as "CLEAN", or reads backwards; the
+    characters that do so become escapes such as \\x1b."""
+    return _ACTING.sub(lambda m: ascii(m[0])[1:-1], str(text))
 
 
 # ------------------------------------------------------------------------------------------- SARIF
@@ -121,7 +135,7 @@ margin:.8rem 0;padding:.6rem .8rem} .path{font-family:ui-monospace,monospace;wor
 
 
 def _e(s) -> str:
-    return html.escape(str(s), quote=True)
+    return html.escape(shown(s), quote=True)
 
 
 def _file_block(top) -> str:

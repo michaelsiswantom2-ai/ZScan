@@ -260,7 +260,13 @@ opened in the seconds before it is scanned.
 
 ### Reports (`--format`)
 
-`--format text` (the default) prints one block per file. The other formats are meant for `-o FILE`:
+`--format text` (the default) prints one block per file. A file, or a member of an archive, can be
+named so that printing the name wipes the warning about it from the screen, adds a line of its own
+(`CLEAN ...`), or reads backwards. ZScan shows the characters that do this as escapes (`\x1b`, `\n`,
+`\u202e`), in this report, in the HTML page and in everything else it prints. JSON and SARIF keep the
+real name, for the program that reads them.
+
+The other formats are meant for `-o FILE`:
 
 - `json` (same as `--json`): every scanned file, clean ones included, with all details.
 - `html`: one self-contained page for people. Malicious files first, then suspicious ones, files that

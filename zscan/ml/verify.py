@@ -13,6 +13,7 @@ import random
 import sys
 from pathlib import Path
 
+from ..reports import shown
 from . import features
 from .evaluate import iter_files
 
@@ -51,7 +52,7 @@ def main(argv=None) -> int:
     print(f"checked {checked} files ({skipped} Windows programs skipped): "
           f"{checked - len(bad)} identical, {len(bad)} different")
     for path, groups in bad[:20]:
-        print(f"  DIFFERENT {path}: {', '.join(groups)}")
+        print(f"  DIFFERENT {shown(path)}: {', '.join(groups)}")
     return 1 if bad else 0
 
 
