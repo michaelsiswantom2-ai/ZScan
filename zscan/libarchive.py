@@ -15,7 +15,6 @@ from typing import Iterator
 
 _EOF, _OK, _RETRY, _WARN = 1, 0, -10, -20
 _IFMT, _IFREG = 0o170000, 0o100000
-_CHUNK = 1 << 20
 
 # What each kind of file needs switched on: (required, optional). Old copies of libarchive may
 # lack some (RAR 5 support arrived in 3.4, in 2019).
@@ -34,7 +33,12 @@ _loaded = False
 
 
 class ArchiveError(Exception):
-    """libarchive could not go on reading the archive."""
+    """libarchive could not go on reading the archive, or the file it was reading: data is what it had
+    read of that until then."""
+
+    def __init__(self, message: str, data: bytes = b""):
+        super().__init__(message)
+        self.data = data
 
 
 def available(kind: str | None = None) -> bool:
@@ -86,7 +90,7 @@ def _declare(lib) -> None:
         ("archive_read_free", i, [vp]),
         ("archive_read_open_memory", i, [vp, vp, sz]),
         ("archive_read_next_header", i, [vp, ctypes.POINTER(vp)]),
-        ("archive_read_data", ctypes.c_ssize_t, [vp, vp, sz]),
+        ("archive_read_data_block", i, [vp, ctypes.POINTER(vp), ctypes.POINTER(sz), ctypes.POINTER(ctypes.c_int64)]),
         ("archive_error_string", ctypes.c_char_p, [vp]),
         ("archive_entry_pathname", ctypes.c_char_p, [vp]),
         ("archive_entry_pathname_w", ctypes.c_wchar_p, [vp]),
@@ -110,7 +114,8 @@ class Entry:
         self._reader, self.name, self.size, self.encrypted = reader, name, size, encrypted
 
     def read(self, limit: int) -> bytes:
-        """The file's bytes, but never more than limit + 1 of them."""
+        """The file's bytes, but never more than limit + 1 of them. An ArchiveError says that there is
+        something wrong with them, or that not all of them can be read."""
         return self._reader._read(limit)
 
 
@@ -123,7 +128,6 @@ class Reader:
             raise ArchiveError("libarchive not found")
         self._data = data       # the archive reads straight from these bytes, so keep them alive
         self._kind = kind
-        self._buf = ctypes.create_string_buffer(_CHUNK)
         self._a = None
 
     def __enter__(self) -> "Reader":
@@ -168,15 +172,23 @@ class Reader:
         return name
 
     def _read(self, limit: int) -> bytes:
-        lib, buf, parts, total = self._lib, self._buf, [], 0
+        block, size, offset = ctypes.c_void_p(), ctypes.c_size_t(), ctypes.c_int64()
+        where = [ctypes.byref(field) for field in (block, size, offset)]
+        parts, total, wrong = [], 0, ""
         while total <= limit:
-            n = lib.archive_read_data(self._a, buf, _CHUNK)
-            if n == 0:
+            r = self._lib.archive_read_data_block(self._a, *where)
+            if r == _EOF:
                 break
-            if n < 0:
-                raise ArchiveError(self._error())
-            parts.append(buf.raw[:n])
-            total += n
+            if r not in (_OK, _WARN):
+                raise ArchiveError(self._error(), b"".join(parts))
+            if r == _WARN:
+                wrong = self._error()           # such as a wrong checksum: the data comes all the same
+            gap = min(max(offset.value - total, 0), limit + 1 - total)          # zeros that aren't stored
+            n = min(size.value, limit + 1 - total - gap)
+            parts += [bytes(gap), ctypes.string_at(block, n) if n else b""]
+            total += gap + n
+        if wrong:
+            raise ArchiveError(wrong, b"".join(parts))
         return b"".join(parts)
 
     def _error(self) -> str:

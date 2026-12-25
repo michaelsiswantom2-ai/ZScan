@@ -254,3 +254,10 @@ def test_shortcuts_with_the_name_of_a_document(scanner, tmp_path, name, target, 
     assert len(hits) == found
     if found:
         assert hits[0].severity == 3 and target in hits[0].detail and rep.verdict == "suspicious"
+
+
+def test_names_that_a_double_click_opens_with_winrar():
+    for name in ("a.rar", "A.RAR", "a.part1.rar", "a.tar.gz", "a.r00", "a.z99", "a.001", "a.zip. ", "x.zip!b.7z"):
+        assert names.for_winrar(name), name
+    for name in ("rar", "a.rar.bak", "a.rarely", "a.00", "a.0012", "a.r1", "a.q00", "a.pack", "x.rar!b", "", "."):
+        assert not names.for_winrar(name), name
