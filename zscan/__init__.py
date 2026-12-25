@@ -1,2 +1,2 @@
 """zscan: a prototype static malware scanner (YARA + heuristics)."""
-__version__ = "0.48.0"
+__version__ = "0.49.0"

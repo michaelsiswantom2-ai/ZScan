@@ -449,12 +449,19 @@ def build_doc_with_macros(modules: dict, with_dir: bool = True) -> bytes:
     return build_cfb({"WordDocument": b"\xec\xa5" + b"\0" * 4094, "Macros": build_vba_project(modules, with_dir)})
 
 
-def build_ooxml(parts: dict) -> bytes:
-    """A .docx-shaped zip. parts maps part names to bytes; [Content_Types].xml is added."""
-    files = {"[Content_Types].xml": b'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/'
-                                    b'package/2006/content-types"/>'}
-    files.update(parts)
-    return make_zip(files)
+def content_types(parts: dict, extensions: dict | None = None) -> bytes:
+    """A [Content_Types].xml: the content types of parts, by name, and of the others, by extension."""
+    extensions = {"rels": "application/vnd.openxmlformats-package.relationships+xml", "xml": "application/xml",
+                  **(extensions or {})}
+    return ('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            + "".join(f'<Default Extension="{e}" ContentType="{t}"/>' for e, t in extensions.items())
+            + "".join(f'<Override PartName="/{n}" ContentType="{t}"/>' for n, t in parts.items()) + "</Types>").encode()
+
+
+def build_ooxml(parts: dict, types: dict | None = None) -> bytes:
+    """A .docx-shaped zip. parts maps part names to bytes, types to their content types; [Content_Types].xml
+    is added."""
+    return make_zip({"[Content_Types].xml": content_types(types or {}), **parts})
 
 
 def rels(*targets) -> bytes:
@@ -2319,15 +2326,8 @@ def build_docx(body: str = "", parts: dict | None = None, main: str = "word/docu
                types: dict | None = None, prefix: str = "w") -> bytes:
     """A .docx whose main document (named main) holds body, WordprocessingML for one paragraph.
     types maps more part names to their content types, as [Content_Types].xml declares them."""
-    overrides = {main: WORD_MAIN, **(types or {})}
-    ct = ('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-          '<Default Extension="xml" ContentType="application/xml"/>'
-          + "".join(f'<Override PartName="/{n}" ContentType="{t}"/>' for n, t in overrides.items()) + "</Types>")
-    files = {"[Content_Types].xml": ct.encode(), "_rels/.rels": rels(("officeDocument", main, False)),
-             main: word_body(body, prefix)}
-    files.update(parts or {})
-    return make_zip(files)
+    return build_ooxml({"_rels/.rels": rels(("officeDocument", main, False)), main: word_body(body, prefix), **(parts or {})},
+                       {main: WORD_MAIN, **(types or {})})
 
 
 def build_word97(*pieces, table: str = "1Table", encrypted: bool = False, prc: bytes = b"",
@@ -2367,3 +2367,157 @@ def build_word97(*pieces, table: str = "1Table", encrypted: bool = False, prc: b
     fib += bytes(rgfclcb) + struct.pack("<H", 0)
     word = fib.ljust(base, b"\0") + bytes(body)
     return build_cfb({"WordDocument": word.ljust(4096, b"\0"), stream or table: (b"\0" * 16 + clx).ljust(512, b"\0")})
+
+
+# ---------------------------------------------------------------- Excel workbooks
+
+SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_SHEET_TYPES = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+_REL_TYPES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+_MS_REL_TYPES = "http://schemas.microsoft.com/office/2006/relationships/"
+START_CODES = {"Auto_Open": 1, "Auto_Close": 2, "Auto_Activate": 10, "Auto_Deactivate": 11}    # built-in names in .xls
+
+
+def biff12_record(kind: int, body: bytes = b"") -> bytes:
+    """A record of an .xlsb part (MS-XLSB 2.1.4): its type and its size, 7 bits to a byte, and its body."""
+    out, n = bytes([kind]) if kind < 0x80 else bytes([kind & 0x7F | 0x80, kind >> 7]), len(body)
+    while n >= 0x80:
+        out += bytes([n & 0x7F | 0x80])
+        n >>= 7
+    return out + bytes([n]) + body
+
+
+def wide_string(text: str | None) -> bytes:
+    """An XLWideString, or a null one for None."""
+    return b"\xff\xff\xff\xff" if text is None else struct.pack("<I", len(text)) + text.encode("utf-16-le")
+
+
+def xlsx_link(service: str, topic: str, prefix: str = "") -> bytes:
+    """An external link part with a DDE link, as Excel writes it (service and topic are XML text)."""
+    p = prefix and prefix + ":"
+    return (f'<?xml version="1.0" encoding="UTF-8"?><{p}externalLink xmlns{prefix and ":" + prefix}="{SHEET_NS}"><{p}ddeLink '
+            f'ddeService="{service}" ddeTopic="{topic}"><{p}ddeItems><{p}ddeItem name="A1" advise="1"/></{p}ddeItems>'
+            f"</{p}ddeLink></{p}externalLink>").encode()
+
+
+def xlsb_link(service: str, topic: str, kind: int = 1) -> bytes:
+    """The same in an .xlsb: BrtBeginSupBook, whose kind is 0 for a workbook, 1 for DDE and 2 for an OLE link."""
+    return (biff12_record(0x168, struct.pack("<H", kind) + wide_string(service) + wide_string(topic))
+            + biff12_record(0x241, wide_string("A1")) + biff12_record(0x24C))
+
+
+def _workbook_part(ext: str, sheets, names) -> bytes:
+    if ext == "xlsb":
+        return (biff12_record(0x83) + biff12_record(0x8F)
+                + b"".join(biff12_record(0x9C, struct.pack("<II", state, i) + wide_string(f"rId{i}") + wide_string(name))
+                           for i, (name, state, _) in enumerate(sheets, 1)) + biff12_record(0x90)
+                + b"".join(biff12_record(0x27, struct.pack("<IBI", 0x20 if n in START_CODES else 0, 0, 0xFFFFFFFF)
+                                         + wide_string(n) + bytes(12)) for n in names) + biff12_record(0x84))
+    state = ("", ' state="hidden"', ' state="veryHidden"')
+    return (f'<?xml version="1.0"?><workbook xmlns="{SHEET_NS}" xmlns:r="{_REL_TYPES[:-1]}"><sheets>'
+            + "".join(f'<sheet name="{name}" sheetId="{i}"{state[hide]} r:id="rId{i}"/>' for i, (name, hide, _) in enumerate(sheets, 1))
+            + "</sheets><definedNames>" + "".join(f'<definedName name="{"_xlnm." if n in START_CODES else ""}{n}">Macro1!$A$1'
+                                                  "</definedName>" for n in names) + "</definedNames></workbook>").encode()
+
+
+def _biff_name(name: str, version: int) -> bytes:
+    """A Lbl record (defined name): Excel's own names are kept as a code."""
+    code = START_CODES.get(name)
+    text = bytes([code]) if code else name.encode("latin-1")
+    head = struct.pack("<HBBHHHBBBB", 0x20 if code else 0, 0, len(text), 0, 0, 0, 0, 0, 0, 0)
+    return biff_record(0x0018, head + (b"\0" if version == 0x600 else b"") + text)
+
+
+def biff_link(service: str, topic: str, version: int = 0x600, ole: bool = False) -> bytes:
+    """A DDE link (or, when ole, a linked object) in an .xls: the record that names it and one item."""
+    text = f"{service}\x03{topic}"
+    if version == 0x600:
+        wide = not text.isascii()
+        link = biff_record(0x01AE, struct.pack("<HHB", 0, len(text), wide) + text.encode("utf-16-le" if wide else "ascii"))
+    else:
+        link = biff_record(0x0017, bytes([len(text)]) + text.encode("cp1252"))
+    return link + biff_record(0x0023, struct.pack("<HIBB", 0x7FF0 if ole else 0x7FE2, 0, 2, 0) + b"A1")
+
+
+def biff_workbook(sheets, names=(), links=(), version: int = 0x600, more: bytes = b"", inside: bytes = b"") -> bytes:
+    """A Workbook stream (BIFF8), or a Book stream when version is 0x500 (Excel 5.0/95), with the records
+    `more` added to its first part. Each sheet has its own part, whose place its record in the list gives,
+    and there the records `inside`."""
+    kinds = {"worksheet": 0, "macrosheet": 1, "intlmacrosheet": 1}
+    head = biff_record(0x0809, struct.pack("<HHHHII", version, 5, 0, 0, 0, 0)[:16 if version == 0x600 else 8])
+    head += b"".join(_biff_name(n, version) for n in names) + b"".join(biff_link(*link, version) for link in links) + more
+    size = len(head) + sum(4 + (8 if version == 0x600 else 7) + len(name) for name, _, _ in sheets) + 4
+    out, parts = head, b""
+    for name, state, kind in sheets:
+        body = struct.pack("<IBBB", size + len(parts), state, kinds[kind], len(name))
+        out += biff_record(0x0085, body + (b"\0" if version == 0x600 else b"") + name.encode("latin-1"))
+        parts += (biff_record(0x0809, struct.pack("<HHHH", version, 0x40 if kinds[kind] else 0x10, 0, 0)) + inside
+                  + biff_record(0x000A, b""))
+    return out + biff_record(0x000A, b"") + parts
+
+
+def build_workbook(ext: str, sheets=(("Sheet1", 0, "worksheet"),), names=(), links=()) -> bytes:
+    """The same workbook in each of Excel's formats: "xlsx", "xlsm", "xlsb", "xls" (Excel 97-2003) and "xls5"
+    (.xls, Excel 5.0/95). sheets are (name, state, kind): state 0 is visible, 1 hidden, 2 very hidden, and
+    kind is "worksheet", "macrosheet" or "intlmacrosheet". names are defined names, links DDE links
+    (service, topic)."""
+    if ext in ("xls", "xls5"):
+        version, stream = (0x600, "Workbook") if ext == "xls" else (0x500, "Book")
+        return build_cfb({stream: biff_workbook(sheets, names, links, version).ljust(4096, b"\0")})
+    binary = ext == "xlsb"
+    suffix = "bin" if binary else "xml"
+    main = {"xlsb": "application/vnd.ms-excel.sheet.binary.macroEnabled.main", "xlsx": _SHEET_TYPES + "sheet.main+xml",
+            "xlsm": "application/vnd.ms-excel.sheet.macroEnabled.main+xml"}[ext]
+    parts, types, targets = {}, {}, []
+    for i, (_, _, kind) in enumerate(sheets, 1):
+        folder = "worksheets" if kind == "worksheet" else "macrosheets"
+        name = f"{folder}/{'intl' if kind.startswith('intl') else ''}sheet{i}.{suffix}"
+        parts["xl/" + name] = b"" if binary else f'<?xml version="1.0"?><{kind} xmlns="{SHEET_NS}"/>'.encode()
+        types["xl/" + name] = (f"application/vnd.ms-excel.{kind}{'' if binary else '+xml'}" if kind != "worksheet" or binary
+                               else _SHEET_TYPES + "worksheet+xml")
+        rel = _REL_TYPES + kind if kind == "worksheet" else _MS_REL_TYPES + {"macrosheet": "xlMacrosheet"}.get(kind, "xlIntlMacrosheet")
+        targets.append((rel, name))
+    for i, (service, topic) in enumerate(links, 1):
+        name = f"externalLinks/externalLink{i}.{suffix}"
+        parts["xl/" + name] = xlsb_link(service, topic) if binary else xlsx_link(service, topic)
+        types["xl/" + name] = "application/vnd.ms-excel.externalLink" if binary else _SHEET_TYPES + "externalLink+xml"
+        targets.append((_REL_TYPES + "externalLink", name))
+    relationships = ('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                     + "".join(f'<Relationship Id="rId{i}" Type="{t}" Target="{n}"/>' for i, (t, n) in enumerate(targets, 1))
+                     + "</Relationships>").encode()
+    return make_zip({"[Content_Types].xml": content_types(types if binary else {f"xl/workbook.{suffix}": main, **types},
+                                                          {"bin": main} if binary else None),
+                     f"xl/workbook.{suffix}": _workbook_part(ext, sheets, names),
+                     f"xl/_rels/workbook.{suffix}.rels": relationships, **parts})
+
+
+def excel_2003_xml(path: str = "", formula: str = "") -> bytes:
+    """An Excel 2003 XML spreadsheet ("XML Spreadsheet 2003"): the link's record, and a cell's formula."""
+    book = (f'<ExcelWorkbook xmlns="urn:schemas-microsoft-com:office:excel"><SupBook>\r\n<Path>{path}</Path>'
+            "<ExternName><Name>A1</Name><WantAdvise/></ExternName></SupBook></ExcelWorkbook>")
+    return ('<?xml version="1.0"?>\r\n<?mso-application progid="Excel.Sheet"?>\r\n<Workbook xmlns="urn:schemas-microsoft-com:'
+            'office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">' + (book if path else "")
+            + '<Worksheet ss:Name="a"><Table><Row><Cell' + (f' ss:Formula="{formula}"' if formula else "")
+            + '><Data ss:Type="String">x</Data></Cell></Row></Table></Worksheet></Workbook>').encode()
+
+
+def sheet_xml(formula: str, prefix: str = "") -> bytes:
+    """A worksheet part of an .xlsx with one formula (XML text)."""
+    p = prefix and prefix + ":"
+    return (f'<?xml version="1.0" encoding="UTF-8"?><{p}worksheet xmlns{prefix and ":" + prefix}="{SHEET_NS}"><{p}sheetData>'
+            f'<{p}row r="1"><{p}c r="A1"><{p}f>{formula}</{p}f><{p}v>0</{p}v></{p}c></{p}row></{p}sheetData></{p}worksheet>').encode()
+
+
+ODF_NS = "urn:oasis:names:tc:opendocument:xmlns:"
+
+
+def ods_content(formula: str = "", application: str = "", topic: str = "") -> bytes:
+    """The content.xml of an OpenDocument spreadsheet, as LibreOffice writes it: a cell's formula (XML text)
+    and the DDE links listed at its end."""
+    links = ('<table:dde-links><table:dde-link><office:dde-source office:dde-application="' + application + '" office:dde-topic="'
+             + topic + '" office:dde-item="A1" office:automatic-update="true"/></table:dde-link></table:dde-links>')
+    return (f'<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="{ODF_NS}office:1.0" xmlns:table="{ODF_NS}'
+            f'table:1.0" xmlns:text="{ODF_NS}text:1.0"><office:body><office:spreadsheet><table:table table:name="a"><table:table-row>'
+            "<table:table-cell" + (f' table:formula="{formula}"' if formula else "") + "><text:p>x</text:p></table:table-cell>"
+            "</table:table-row></table:table>" + (links if application else "")
+            + "</office:spreadsheet></office:body></office:document-content>").encode()

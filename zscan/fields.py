@@ -28,6 +28,7 @@ from dataclasses import dataclass, field as dfield
 
 from . import xmltags
 from .analysis import Finding
+from .dde import GROUP, OFFICE_LINK, OFFICE_SERVICES, RUNS_COMMAND, STARTS_PROGRAM, shown
 from .lnk import INTERPRETERS
 
 try:
@@ -35,13 +36,7 @@ try:
 except ImportError:      # optional at import time; the scanner says when it is missing
     olefile = None
 
-GROUP = "dde"
-RUNS_COMMAND = "Document runs a command through DDE"
-STARTS_PROGRAM = "Document starts a program through DDE"
-OFFICE_LINK = "Document has a DDE link to Office data"
 TOO_COMPLEX = "Document has fields too complex to read"
-# DDE services Office itself answers to: a link to a workbook or another document's data.
-OFFICE_SERVICES = {"excel", "winword", "msaccess", "powerpnt", "powerpoint", "msproject", "visio", "outlook"}
 
 # No real document comes near these; one that reaches them is reported, since they could hide a field.
 MAX_FIELDS = 100_000        # fields read from one document
@@ -50,7 +45,6 @@ MAX_EVALUATED = 16 << 20    # characters of nested fields evaluated in one docum
 MAX_INSTRUCTION = 32 << 10  # characters of one instruction or result
 MAX_TEXT = 64 << 20         # characters of a .doc's text
 MAX_GROUPS = 10_000         # RTF groups followed
-MAX_SHOWN = 240             # characters of a command that are shown
 
 _INTERPRETER = re.compile(r"(?:^|[\\/\s\"'])(" + "|".join(INTERPRETERS) + r")(?:\.exe)?(?=$|[\s\"'])", re.I)
 _PROGRAM_PATH = re.compile(r"[\\/]|\.(?:exe|com|bat|cmd|scr|pif)\b", re.I)
@@ -503,10 +497,6 @@ def rtf_findings(data: bytes) -> list[Finding]:
 
 # ---------------------------------------------------------------- what a field does
 
-def _clean(text: str) -> str:
-    return " ".join("".join(c if c >= " " and c != "\x7f" else " " for c in text).split())[:MAX_SHOWN]
-
-
 def rate(fields: list[Field], updates_on_open: bool = False) -> list[Finding]:
     """Findings for the DDE fields among fields."""
     out, budget = [], Budget()
@@ -522,7 +512,7 @@ def rate(fields: list[Field], updates_on_open: bool = False) -> list[Finding]:
                 break
             args.append(w)
         service, topic = (args + ["", ""])[:2]
-        detail = f"{kind} field{' (built from other fields)' if f.built() else ''}: {_clean(f'{service} {topic}')}"
+        detail = f"{kind} field{' (built from other fields)' if f.built() else ''}: {shown(f'{service} {topic}')}"
         base = re.split(r"[\\/]", service.strip().strip("\"'"))[-1].strip().lower()
         name = base.split()[0] if base else ""
         if _INTERPRETER.search(service) or _INTERPRETER.search(topic):
