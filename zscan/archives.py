@@ -10,7 +10,6 @@ import bz2
 import gzip
 import io
 import lzma
-import re
 import tarfile
 from dataclasses import dataclass
 from typing import Iterator
@@ -394,43 +393,3 @@ def libarchive_members(data: bytes, kind: str, budget: Budget, listing: Listing 
             yield Member(current)                                       # its name is still checked
     for name in unread:
         yield Member(name, encrypted=_key(name) in encrypted)           # names are still checked
-
-
-# ---------------------------------------------------------------- tricks in member names
-
-_PROGRAM = r"(?:exe|scr|com|pif|bat|cmd|vbs|vbe|js|jse|wsf|wsh|hta|lnk|ps1|cpl|msi|jar)"
-_DOCUMENT = r"(?:pdf|docx?|xlsx?|pptx?|rtf|txt|jpe?g|png|gif|bmp|mp3|mp4|avi|mkv|mov|zip|rar)"
-# WinRAR before 6.23 (CVE-2023-38831) ran "Invoice.pdf .cmd" when the user opened "Invoice.pdf ".
-_SPACE_TRICK = re.compile(r"\.[a-z0-9]{1,5} +\." + _PROGRAM + r"$", re.I)
-_DOUBLE_EXTENSION = re.compile(r"\." + _DOCUMENT + r"\." + _PROGRAM + r"$", re.I)
-_STREAM = re.compile(r".:[^\\/]*\." + _PROGRAM + r"$", re.I)     # name:hidden.exe
-_RLO = "\u202e"   # makes "invoice\u202efdp.exe" display as "invoiceexe.pdf"
-
-
-def name_tricks(names) -> list[tuple[int, str, str]]:
-    """Member names that exploits and droppers use, as (severity, title, detail). Each trick is
-    reported once, with how many members use it."""
-    hits: dict[str, tuple[int, list[str]]] = {}
-
-    def add(severity, title, name):
-        hits.setdefault(title, (severity, []))[1].append(name)
-
-    for name in names:
-        parts = re.split(r"[\\/]+", name)
-        base = parts[-1]
-        if ".." in parts or re.match(r"[A-Za-z]:|\\\\|//", name):
-            # Zip slip; WinRAR's ACE bug (CVE-2018-20250) used C:\ paths to reach the Startup folder,
-            # and CVE-2025-8088 hid the ..\ steps in an NTFS stream name.
-            add(4, "Member name climbs out of the folder it unpacks to", name)
-        elif name.startswith(("/", "\\")):
-            add(3, "Member name is an absolute path", name)
-        if _SPACE_TRICK.search(base):
-            add(4, "Decoy name with a program behind a space (WinRAR CVE-2023-38831)", name)
-        elif _DOUBLE_EXTENSION.search(base):
-            add(3, "Program disguised with a document extension", name)
-        if _STREAM.search(base[2:] if re.match(r"[A-Za-z]:", base) else base):
-            add(3, "Program hidden in an NTFS stream of another file", name)
-        if _RLO in name:
-            add(3, "Name reversed by a right-to-left override character", name)
-    return [(sev, title, ns[0] if len(ns) == 1 else f"{len(ns)} members, e.g. {ns[0]}")
-            for title, (sev, ns) in hits.items()]

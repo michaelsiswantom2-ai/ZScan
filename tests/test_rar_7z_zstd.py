@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from zscan import libarchive
-from zscan.archives import Limits, name_tricks
+from zscan.archives import Limits
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -191,28 +191,6 @@ def test_zstd_is_never_read_past_the_limits(engine, tmp_path):
 
 
 # ------------------------------------------------------------------ tricks in member names
-
-@pytest.mark.parametrize("name, title, severity", [
-    ("../../evil.sh", "Member name climbs out of the folder it unpacks to", 4),
-    ("C:\\Users\\Public\\Start Menu\\Programs\\Startup\\x.exe", "Member name climbs out of the folder it unpacks to", 4),
-    ("decoy.pdf:..\\..\\AppData\\Roaming\\x.lnk", "Member name climbs out of the folder it unpacks to", 4),
-    ("/etc/cron.d/job", "Member name is an absolute path", 3),
-    ("Invoice.pdf .cmd", "Decoy name with a program behind a space (WinRAR CVE-2023-38831)", 4),
-    ("photos/beach.jpg.exe", "Program disguised with a document extension", 3),
-    ("readme.txt:update.exe", "Program hidden in an NTFS stream of another file", 3),
-    ("invoice\u202efdp.exe", "Name reversed by a right-to-left override character", 3),
-])
-def test_name_tricks(name, title, severity):
-    assert (severity, title) in [(s, t) for s, t, _ in name_tricks([name])]
-
-
-@pytest.mark.parametrize("name", [
-    "word/document.xml", "pkg-1.0/setup.py", "./data/file.txt", "jquery.min.js", "archive.tar.gz",
-    "Screenshot from 2024-01-01 12-00-00.png", "logs/12:00:00.log", "app.vshost.exe", "setup v2 .txt",
-])
-def test_ordinary_names_are_left_alone(name):
-    assert name_tricks([name]) == []
-
 
 def test_name_tricks_count_once_per_trick(engine, tmp_path):
     z = make_zip({"../a.txt": b"1", "../b.txt": b"2", "ok.txt": b"3"})

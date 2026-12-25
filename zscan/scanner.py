@@ -15,10 +15,11 @@ from typing import Iterable, Iterator
 from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
                msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, regfile, scriptlet,
                shellfiles, signature, smuggling, wmi, zips)
+from . import names as file_names
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
 from .archives import (ARCHIVE_TYPES, ENCRYPTED, UNLOCKED, UNSUPPORTED_ARCHIVES, ZIP_BOMB, Budget, Limits, Member,
-                       iter_members, name_tricks)
+                       iter_members)
 from .config import cache_dir
 from .elf import elf_findings
 from .ml.model import MODEL_LABELS, MlScorer
@@ -291,6 +292,8 @@ class Scanner:
             rep.error = f"cannot read: {e.strerror or e}"
             return rep
         rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        if not rep.skipped:
+            rep.findings += file_names.on_disk(path.name, rep.file_type, data)
         if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
             self._signature_check(rep, path, data)
         return rep
@@ -354,6 +357,7 @@ class Scanner:
             rep.script_kind = analysis.script_kind(data)
 
         f = rep.findings
+        f += file_names.posing(display, rep.file_type)
         found, notes = self.yara.scan(data)
         f += found
         rep.unscanned += notes
@@ -407,7 +411,7 @@ class Scanner:
         elif rep.file_type == "rtf":
             f += documents.rtf_findings(data)
         elif rep.file_type == "lnk":
-            f += lnk.lnk_findings(data)
+            f += lnk.lnk_findings(data, display)
         if rep.file_type in TEXT_OR_DATA and rep.size <= shellfiles.MAX_SIZE:
             f += shellfiles.findings(data)
         if rep.file_type in TEXT_OR_DATA and rep.size <= msc.MAX_SIZE:
@@ -699,7 +703,7 @@ class Scanner:
         if opened:
             rep.findings.append(Finding("archive", UNLOCKED, 1, f"{len(opened)} member(s), e.g. {opened[0][0]}, "
                                                                 f'with the password "{opened[0][1]}", and scanned'))
-        for severity, title, detail in name_tricks(names):
+        for severity, title, detail in file_names.tricks(names):
             rep.findings.append(Finding("archive", title, severity, detail))
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:

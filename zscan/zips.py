@@ -28,7 +28,7 @@ ENCRYPTED, SIZES_LATER, PATCH, STRONG, UTF8 = 0x1, 0x8, 0x20, 0x40, 0x800      #
 STORED, DEFLATED = zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED
 MAX_ENTRIES = 100_000           # entries read from a directory that zipfile refuses, or without one
 MAX_ENDS = 16                   # end records tried, from the last
-MAX_MEASURED = 256 << 20        # bytes unpacked to find where entries of unknown size end
+MAX_MEASURED = 256 << 20        # bytes gone through to find where entries of unknown size end
 CHUNK = 16 << 10                # bytes unpacked at a time to do so
 MAX_LEAD = 1 << 20              # bytes that may stand in front of an archive
 # How an archive starts. The second and third: made to be split over several disks, but it fit on one.
@@ -276,16 +276,17 @@ def _walk(data: bytes, listed: list) -> tuple[list[zipfile.ZipInfo], int, bool]:
         return listed, 0, False
     starts, j = sorted(known), 0
     out, left_out, at, left, cut, last = [], 0, 0, MAX_MEASURED, False, None
+    ahead = -1                      # the next header that makes sense: looked for again once it is behind
     while len(out) < MAX_ENTRIES:
-        m = _HEADER.search(data, at)
-        here = m.start() if m else -1
+        if ahead < at:
+            m = _HEADER.search(data, at)
+            ahead = m.start() if m else len(data)
         while j < len(starts) and starts[j] < at:
             if last in known and starts[j] > last:
                 return listed, 0, False
             j += 1
-        if j < len(starts) and not 0 <= here < starts[j]:
-            here = starts[j]
-        if here < 0 or here + _OWN.size > len(data):
+        here = min(ahead, starts[j]) if j < len(starts) else ahead
+        if here + _OWN.size > len(data):
             break
         last = here
         if here in known:
@@ -304,24 +305,25 @@ def _walk(data: bytes, listed: list) -> tuple[list[zipfile.ZipInfo], int, bool]:
         if 0xFFFFFFFF in (packed, size) and len(big := _extra(extra, 1)) >= 16:
             size, packed = struct.unpack_from("<QQ", big)
         end, cut = start + packed, False
-        if (flags & SIZES_LATER and not packed) or (
-                end != len(data) and not _RECORD.match(data, end)
-                and not (method == STORED and zlib.crc32(memoryview(data)[start:end]) == crc)):
-            # The sizes come after the data, or are wrong.
-            packed, size, crc, cut = _measure(data, start, method, left)
-            left -= size
+        later = flags & SIZES_LATER and not packed
+        if later or (end != len(data) and not _RECORD.match(data, end)):
+            # The sizes come after the data, or are wrong, or something else follows the entry.
+            packed, size, crc, cut, work = _measure(data, start, method, left, None if later else (packed, crc))
+            left -= work
         out.append(_info(data[here + 30:here + 30 + n], flags, method, crc, packed, size, here, extra))
         left_out += 1
         at = start + min(packed, len(data) - start)
     return out + [known[i] for i in starts if not 0 <= i <= len(data) - _OWN.size], left_out, cut
 
 
-def _measure(data: bytes, start: int, method: int, left: int) -> tuple[int, int, int, bool]:
-    """(packed size, size, checksum, cut short) of an entry's data, found by unpacking it."""
+def _measure(data: bytes, start: int, method: int, left: int, said: tuple | None) -> tuple[int, int, int, bool, int]:
+    """(packed size, size, checksum, cut short, bytes gone through) of an entry's data, found by
+    unpacking it. said: the size and checksum in its header, which are right if they fit stored data."""
+    work = 0
     if method == DEFLATED:
         unpack, at, todo, size, crc = zlib.decompressobj(-15), start, b"", 0, 0
         try:
-            while not unpack.eof and size < left and (todo or at < len(data)):
+            while not unpack.eof and max(size, at - start) < left and (todo or at < len(data)):
                 if not todo:
                     todo = data[at:at + CHUNK]
                     at += len(todo)
@@ -331,16 +333,21 @@ def _measure(data: bytes, start: int, method: int, left: int) -> tuple[int, int,
                 crc = zlib.crc32(piece, crc)
         except zlib.error:
             pass
+        work = max(size, at - start)
         if unpack.eof:
-            return at - start - len(unpack.unused_data), size, crc, False
+            return at - start - len(unpack.unused_data), size, crc, False, work
+    elif method == STORED and said and (whole := min(said[0], len(data) - start)) <= left:
+        work = whole
+        if zlib.crc32(memoryview(data)[start:start + whole]) == said[1]:
+            return whole, whole, said[1], False, work
     # Stored, or too much to unpack here: up to the next record, which gives the sizes if it is the entry's own.
     m = _RECORD.search(data, start)
     end = m.start() if m else len(data)
     if data[end:end + 4] == SIZES and end + 16 <= len(data):
         crc, packed, size = struct.unpack_from("<III", data, end + 4)
         if packed == end - start:
-            return packed, size, crc, False
-    return end - start, end - start, zlib.crc32(data[start:end]), m is None
+            return packed, size, crc, False, work
+    return end - start, end - start, zlib.crc32(data[start:end]), m is None, work
 
 
 # ---------------------------------------------------------------- unpacking

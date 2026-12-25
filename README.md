@@ -11,13 +11,14 @@ opened in memory, never extracted to disk.
 | Check | What it looks for |
 |---|---|
 | Hashes | MD5, SHA-1, SHA-256 of every file |
-| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), and member names that exploits use (see "Tricks in member names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
+| Archives | Looks inside zip (incl. docx, jar, apk, whl), tar, gzip, bzip2, xz, Zstandard, 7-Zip, RAR, Windows cabinets (`.cab`) and ISO 9660 disk images (`.iso`, `.img`; a small image holding a shortcut or script is MED, a program LOW, since mailed disk images were the usual way around Windows' "from the internet" warning; UDF-only images are reported as not fully scanned), inside self-extracting 7-Zip, RAR and zip programs, NSIS installers, Windows Installer packages (`.msi`) and Mac installer packages (`.pkg`, with the files they install and their install scripts), inside saved email (see the next row), and inside PyInstaller-frozen Python programs, up to 3 levels deep, in memory. Flags zip bombs (overlapping entries, or compression beyond 1000:1 that would expand to 1 GiB or more; smaller members are simply read), password-protected members (opened and scanned when the message that brought the archive gives the password), and member names that exploits use (see "Misleading file names"). An archive takes the verdict of its worst member, shown as `outer.zip!inner/file.exe`. |
 | Saved email | Saved messages (`.eml`, Apple Mail's `.emlx`, Outlook's `.msg`), mailboxes (mbox files, such as Thunderbird's folders) and `winmail.dat` are opened like archives: every body (text, HTML, Outlook's compressed RTF) and every attachment is scanned on its own, and forwarded or attached messages are opened in turn (`invoice.eml!Invoice.zip!Invoice.pdf.js`). An attachment that runs code when opened (a script, shortcut, HTA or Help file) is HIGH; a program or installer, a disk image, a OneNote notebook, or a shortcut, connection or settings file (`.url`, `.rdp`, `.reg`...) MED, also inside an attached archive; a web page LOW. A password-protected zip, PDF or Office document sent with its password in the message is opened with that password and scanned, and is MED (see "Saved email" below). |
 | PDF files | A PDF's JavaScript, its attached files and anything hidden in or after it are taken out and scanned like files of their own (`report.pdf!javascript.js`, `report.pdf!invoice.exe`). A script that runs by itself when the document opens is LOW; one that carries shellcode, fills memory for an exploit (heap spray), calls a Reader function known from exploits, or saves an attached file and opens it is MED to HIGH. A launch action that starts a program or command is HIGH, attached files are judged like mail attachments, a program hidden in the document's data is HIGH, and a program or archive after its end MED. Keywords disguised with `#xx` escapes are MED. Encrypted documents that open without a password, as most do, are decrypted first, and so are ones that need a password the message carrying them gives (see "PDF files" below). |
 | Pictures, sound, video and fonts | Recognised by their content, not their name (40 kinds: PNG, JPEG, GIF, WebP, HEIC, icons, game textures, MP3, WAV, MP4, MOV, MKV, Windows Media, Flash, TrueType, OpenType and more), and followed to where they really end. A program or archive after that end, or a Windows program stored whole inside, is MED; a program written into the file as base64 text (how current malware loaders hide their next stage in a downloaded picture) is HIGH. Each is taken out and scanned like a file of its own (`photo.jpg!after-end-of-file.exe`). Their compression is not taken for packing (see "Pictures, sound, video and fonts" below). |
 | Community YARA | `zscan --update` downloads the [YARA-Forge](https://github.com/YARAHQ/yara-forge) rule package (about 5,000 curated rules in `core`) and loads it automatically from then on; when they are more than 30 days old, each scan says so (JSON: `community_rules_age_days`) |
 | Bundled YARA | Starter rules in `zscan/rules/` (EICAR, UPX packing for Windows, Linux and Mac files, ransomware recovery-blocking commands, injection API strings in programs and in scripts that call Windows directly, Office auto-exec macros, PHP webshells), or your own with `-r` |
 | Threat intel | Offline known-bad hash lists (`--hashlist`, plus the MalwareBazaar list from `--update`). With `--intel`: CIRCL hashlookup (known-good files), MalwareBazaar and VirusTotal. Only hashes are sent, never file contents. |
+| Misleading names | A name that says something else than what the file is: `Invoice.pdf.exe`, a real ending pushed out of sight by blanks, a name that reads backwards, a program called `photo.jpg`, a shortcut called `Invoice.pdf` that starts a program (see "Misleading file names" below). |
 | Entropy | Whole-file and per-section Shannon entropy (packed or encrypted content). Per section only for code: compressed icons and debug data are random-looking in normal programs too. Not for pictures, sound and video, which are compressed by design, nor for the compressed debug information in Linux programs. Files over 1 MiB are measured on a 1 MiB sample spread through them |
 | Signatures (Windows) | Checks with Windows' own WinVerifyTrust, offline, whether a program or a flagged file is validly signed, by its own signature or by one of Windows' catalogs (which sign most of Windows, including its driver files and manifests). On a validly signed file ZScan's general warning signs are listed but not counted; a file changed after it was signed is flagged (see "Windows signatures" below). |
 | PE heuristics (Windows) | Packer section names, writable+executable sections (except the start-up section of old drivers), entry point outside or in the last section, missing imports, import combos that suggest injection, keylogging, anti-debugging or privilege tweaks, bad timestamps, overlays (not counting a signature block). Only files whose MZ header points at a PE header count as Windows programs; DOS and 16-bit programs (`.fon` bitmap fonts, the Win16 stubs in SysWOW64) are typed `dos` and left alone |
@@ -696,8 +697,8 @@ OLE files) and in the `\objdata` of an RTF document (an OLE 1.0 object written a
   disk image, notebook or shortcut, connection or settings file MED, a web page LOW; the file's
   content counts as well as its names, so a program labelled `report.pdf` is caught. The label,
   the name the file is saved under when opened and the name it was packaged from are all looked at,
-  and the decoy tricks of archive member names (`Invoice.pdf.js`, a space before the real
-  extension, a right-to-left override) are flagged as in archives.
+  and misleading names (`Invoice.pdf.js`, a space before the real extension, a right-to-left
+  override) are flagged as in archives.
 - Embedded documents (an Office 2007+ file in a `Package` stream, a PDF in `CONTENTS`) are scanned
   like attachments, so an embedded workbook's macros or remote template are found.
 - Equation Editor objects (Microsoft Equation 3.0, an `Equation Native` stream). EQNEDT32.EXE copied
@@ -925,6 +926,10 @@ stands behind something else (Chrome's `.crx` extensions, Java's `.jmod` modules
 packed as `.pyz`, a web page) is opened as well, and a script or page in front of it is scanned like
 one of its files (`tool.pyz!in-front-of-the-archive`).
 
+No archive can keep the reader busy for long: it goes through a file once, and unpacks at most 256 MiB to
+find out where entries end that don't say so. (In versions 0.48 and 0.49 a file made for the purpose could
+take more than an hour.)
+
 ### RAR, 7-Zip and Zstandard
 
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
@@ -1054,23 +1059,33 @@ Old drivers mark the section of their start-up code (`INIT`, which Windows disca
 has started) writable as well as executable. In a driver that is listed as INFO rather than as a
 sign of packing.
 
-### Tricks in member names
+### Misleading file names
 
-Some archive attacks give themselves away by their member names alone. In every kind of archive,
-ZScan flags:
+People judge a file by its name, and Windows leaves out the endings it knows: `Invoice.pdf.exe` shows
+as `Invoice.pdf`. ZScan flags names that say something else than what the file is, on disk, in every
+kind of archive, in mail and in documents:
 
-- names that climb out of the folder they unpack to (`../`, `C:\`, `\\server\`): HIGH. This is
-  "zip slip". WinRAR's ACE bug (CVE-2018-20250) used it to drop programs into the Startup folder, and
-  CVE-2025-8088 hid the `..\` steps in an NTFS stream name.
-- absolute paths such as `/etc/cron.d/job`: MED
-- a decoy name with a program behind a space, `Invoice.pdf .cmd` (WinRAR CVE-2023-38831): HIGH
-- programs disguised with a document extension, such as `beach.jpg.exe`: MED
-- programs hidden in an NTFS stream of another file, such as `readme.txt:update.exe`: MED
-- names reversed by a right-to-left override character, so that `invoice[RLO]fdp.exe` shows as
-  `invoiceexe.pdf`: MED
+| Trick | On disk | In an archive |
+|---|---|---|
+| The real ending is pushed out of sight by blanks or underscores: `Invoice.pdf________.exe`. In 2024, 26 blanks of the braille alphabet kept Windows' own warning from showing that `Books_A0UJKO.pdf` ended in `.hta` (CVE-2024-43461, [BleepingComputer](https://www.bleepingcomputer.com/news/security/windows-vulnerability-abused-braille-spaces-in-zero-day-attacks/)) | HIGH | HIGH |
+| A character that turns the reading direction, so that `invoice[RLO]fdp.exe` shows as `invoiceexe.pdf` ([MITRE T1036.002](https://attack.mitre.org/techniques/T1036/002)); MED if the real ending is harmless | HIGH | HIGH |
+| A second ending that runs: `beach.jpg.exe` ([MITRE T1036.007](https://attack.mitre.org/techniques/T1036/007/)) | MED | MED |
+| A shortcut called like a document: `Invoice.pdf.lnk`. Windows never shows the ending of a shortcut | MED if it starts a program that isn't an installed one | MED (`.url` and the like too) |
+| A program, or a script that says so in its first line, called like a document, a picture, sound or a text: `photo.jpg` | MED | MED |
+| A decoy with a program behind a space, `Invoice.pdf .cmd` (WinRAR CVE-2023-38831) | HIGH | HIGH |
+| A way out of the folder the archive unpacks to (`../`, `C:\`, `\\server\`), known as "zip slip". WinRAR's ACE bug (CVE-2018-20250) used it to drop programs into the Startup folder | | HIGH |
+| An absolute path such as `/etc/cron.d/job` | | MED |
+| A program in an NTFS stream of another file: `readme.txt:update.exe` | | MED |
 
-Each trick counts once per archive, however many members use it. Names are checked even for members
-that could not be unpacked, such as password-protected ones.
+In an archive each trick counts once, however many members use it, and names are checked even for
+members that could not be unpacked, such as password-protected ones. On disk, a valid Windows signature
+excuses a second ending and an odd name for a program, but not an ending that is out of sight.
+
+Software has odd names too, so some are left alone: programs named in dotted words (GRASS GIS's
+`r.out.png.exe`, .NET's `Contoso.Reports.Pdf.exe`), scripts deep in larger archives that are named after
+what they make or test (`test.pdf.js`), the shortcuts Windows makes itself (its list of recent documents
+holds an `Invoice.pdf.lnk`, but that one opens `Invoice.pdf`), and on disk a `.js` file that doesn't use
+Windows' script host.
 
 ### Community rules (`--update`)
 
@@ -1223,6 +1238,10 @@ Checked on a stock Linux box (nothing on it is malware), with the YARA-Forge cor
 | Ordinary Office files: 1,898 from the test sets of Apache POI, gnumeric and four spreadsheet libraries for R, Ruby and Perl (996 spreadsheets, the rest documents, slides, web pages, XML and text) | The same findings as ZScan 0.48, in the same time, with one more INFO: one of POI's workbooks really has a DDE link to a price feed |
 | CSV files: 3.9 million random texts full of quotes, separators and formulas, read by ZScan and by a plain reader that goes character by character | ZScan finds all 2.9 million links the plain reader does. It finds 9,285 more, where a separator and a sign stand inside quotes earlier in the line |
 | Excel, CSV and XML files built to be slow (127 kinds, 64 MB each: floods of cells, quotes, records, links, tags) | At most 10 s and 410 MB of memory, most under 3 s |
+| Misleading names: the 8,443,588 file names in all of Ubuntu 24.04's packages | None is flagged in its package. Taken out of it, 28 are: `test.pdf.js`, of one maths library |
+| Misleading names: 161,623 files installed on this machine, 38 of them Windows and 4,219 Linux programs, with their contents | None flagged |
+| Zip files built to keep the reader busy (4 kinds, up to 16 MB) | Under 0.5 s each; ZScan 0.49 took 8 to 24 s for smaller ones, and four times as long for twice as many entries |
+| 896 real zip files (Office documents and others) and 40,000 small ones with random damage, against the reader of ZScan 0.49 | The same files, but for 18 damaged ones in which a wrong size is now put right |
 | Pictures, sound and fonts on the whole machine (6,882 files: 6,596 pictures, 183 fonts, 103 sound files) | All recognised, none hiding anything, in under 3 s of processor time for the lot. With ZScan 0.39, 559 of them had a LOW "Very high file entropy" warning; now none has |
 | Test pictures and sounds of the Pillow and mutagen projects (1,160 files in dozens of formats, many deliberately broken or unusual: multi-picture JPEGs, truncated PNGs, odd TIFFs, every MP3 tag version) | All clean, nothing taken for hidden. 882 recognised as media; LOW entropy warnings went from 222 with ZScan 0.39 to 20, all on formats it doesn't recognise yet (Targa, Blizzard textures, FLIC animations, OptimFROG, AC-3) |
 | Speed against ZScan 0.40 on 39,498 files (8.7 GB: this machine, the PDF and media test sets, 48 Windows DLLs and programs from the llvmlite, pyarrow and onnxruntime packages) | 2.1 times less processor time (825 s to 385 s), 5.8 times less on the Windows programs. The same findings, verdicts and scores on every file (leaving out 2 the system rewrote between the two runs); 7 entropy figures moved in the third decimal |
@@ -1245,6 +1264,10 @@ over 64 MiB, and RAR test files that are password-protected or solid RAR 4.
 - Zip files: an archive behind a Linux or Mac program is not opened (behind a Windows program it is),
   and files marked as password-protected in both places are taken to be, even if they aren't. Which
   damaged documents Word really repairs was not tested: that is what ANY.RUN and SANS report.
+- RAR archives can carry NTFS streams, whose names were used to drop programs into the Startup folder
+  (WinRAR CVE-2025-8088). ZScan doesn't read those streams yet, nor does it follow links in archives.
+- Misleading names: letters of other alphabets that look like Latin ones are not looked for, and
+  neither are icons (a program with the icon of a PDF file).
 - Mac signatures: the code is checked against its signature, but not who signed it (no certificate
   chain, revocation or notarisation check). Installer packages show who signed them, unchecked too.
 - Mac login items (Background Task Management) are not listed by `--autoruns`.

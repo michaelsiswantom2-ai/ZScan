@@ -201,7 +201,8 @@ def test_watch(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.time, "sleep", fake_sleep)
     code, out, _ = run(capsys, "--watch", "--scan-existing", "--quarantine", folder)
     assert code == 2
-    assert out.count(ODD_FILE_SHOWN) == 2 and "quarantine: moved: " in out
+    # in the line about the file, the finding on its name and the line on quarantine
+    assert out.count(ODD_FILE_SHOWN) == 3 and "quarantine: moved: " in out
 
 
 def test_keys(tmp_path, monkeypatch, capsys):
