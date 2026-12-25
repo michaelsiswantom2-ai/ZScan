@@ -40,6 +40,12 @@ def titles(rep) -> dict:
     return {f.title: f for f in rep.findings}
 
 
+def about(rep) -> list:
+    """What was found in a file's content. On Windows, a flagged file on disk (not one in an archive)
+    also gets a note on its signature."""
+    return [(f.title, f.severity) for f in rep.findings if f.source != "signature"]
+
+
 def deflated(files) -> bytes:
     return make_zip(files, zipfile.ZIP_DEFLATED)
 
@@ -559,7 +565,7 @@ def test_a_script_in_front_of_an_archive_is_a_file_of_its_own(scanner, tmp_path)
         rep = scan(scanner, tmp_path, "b.bat", script + make_zip({"a.bin": random.Random(1).randbytes(size)}))
         front, inner = rep.children
         assert front.path.endswith("b.bat!in-front-of-the-archive") and inner.path.endswith("b.bat!a.bin")
-        assert [(f.title, f.severity) for f in front.findings] == [(f.title, f.severity) for f in alone.findings] != []
+        assert about(front) == about(alone) != []
         assert rep.verdict == alone.verdict == "suspicious"
     # Blank lines and other data in front aren't.
     for data in (b"\r\n \r\n", b"Cr24" + bytes(range(256))):
@@ -577,9 +583,9 @@ def test_entropy_is_that_of_what_stands_in_front(scanner, tmp_path):
 
 def test_a_page_in_front_of_an_archive_is_still_checked(scanner, tmp_path):
     page = b"<html><script>x = 'powershell.exe -enc SQBFAFgA -w hidden'</script></html>\n"
-    alone = titles(scan(scanner, tmp_path, "a.hta", page)).keys()
+    alone = about(scan(scanner, tmp_path, "a.hta", page))
     rep = scan(scanner, tmp_path, "b.hta", page + deflated({"a.txt": b"hello"}))
-    assert alone and alone <= titles(rep).keys() and alone == titles(rep.children[0]).keys()
+    assert {title for title, _ in alone} <= titles(rep).keys() and about(rep.children[0]) == alone != []
     assert [c.path.split("!")[-1] for c in rep.children] == ["in-front-of-the-archive", "a.txt"]
 
 
