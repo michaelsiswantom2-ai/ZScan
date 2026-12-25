@@ -40,6 +40,7 @@ EXAMPLES = {
     "Turns off Gatekeeper, the Mac's app check": b"sudo spctl --master-disable",
     "Removes the Mac's download quarantine mark": b"xattr -r -d com.apple.quarantine /Applications/X.app",
     "Reads or edits the Mac privacy database (TCC.db)": b"~/Library/Application Support/com.apple.TCC/TCC.db",
+    "Batch file that unpacks a cabinet from itself": b'cls && extrac32 /y "%~f0" "%tmp%\\x.exe"',
     "Large base64 blob": base64.b64encode(random.Random(1).randbytes(300)),
 }
 

@@ -9,7 +9,7 @@ from zscan import names, signature
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
-from samples import benign_pe, build_elf, build_lnk, build_macho, make_zip
+from samples import benign_pe, build_cab, build_elf, build_lnk, build_macho, make_tar, make_zip
 
 CLIMBS = "Member name climbs out of the folder it unpacks to"
 ABSOLUTE = "Member name is an absolute path"
@@ -21,6 +21,7 @@ STREAM = "Program hidden in an NTFS stream of another file"
 REVERSED = "Name reversed by a right-to-left override character"
 POSES = "Program with the name of a document or picture"
 SHORTCUT = "Shortcut with the name of a document starts a program"
+ALSO = "Script that is another kind of file as well"
 
 BRAILLE = "Books_A0UJKO.pdf" + "\u2800" * 26 + ".hta"       # the name from CVE-2024-43461's zero-day attacks
 PE = benign_pe()
@@ -223,6 +224,37 @@ def test_a_program_with_the_name_of_a_document_or_picture(scanner, tmp_path, nam
 ])
 def test_names_that_fit_their_files(scanner, tmp_path, name, data):
     assert named(scan(scanner, tmp_path, name, data)) == {}
+
+
+# A cabinet with a line for cmd.exe behind its header, as in the .cmd files of ModiLoader (December 2024)
+UNPACKS_ITSELF = build_cab({"x.exe": PE}, b'\r\ncls && extrac32 /y "%~f0" "%tmp%\\x.exe" && start "" "%tmp%\\x.exe"\r\n')
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1\x08\0\0\0\0:~\x9bU\0\0\0\0IEND\xaeB`\x82"
+
+
+@pytest.mark.parametrize("name, data, what", [
+    ("PO_1234.cmd", UNPACKS_ITSELF, "cab"), ("run.BAT", make_zip({"a.txt": b"hello"}), "zip"), ("a.hta", PNG, "png"),
+    ("a.bat", make_tar({"a.txt": b"hello"}), "tar"), ("a.cmd", PE, "Windows program"),
+    ("a.hta", b"%PDF-1.4\n%%EOF\n", "pdf")])
+def test_a_script_that_is_another_kind_of_file_too(scanner, tmp_path, name, data, what):
+    """cmd.exe and mshta pass over what makes no sense to them and run the rest of a file."""
+    rep = scan(scanner, tmp_path, name, data)
+    assert named(rep) == {ALSO: 3} and rep.verdict == "suspicious"
+    assert [f.detail for f in rep.findings if f.title == ALSO] == [f"{what} named .{name.rpartition('.')[2].lower()}"]
+
+
+@pytest.mark.parametrize("name, data", [
+    ("a.bat", b"@echo off\r\n"), ("a.cmd", b"@rem \xe9t\xe9\r\n"), ("a.hta", b"<html></html>"), ("a.bat", b""),
+    ("a.bat", b"#!/bin/sh\n"), ("a.js", make_zip({"a.txt": b"hello"})), ("bat", PE)])
+def test_scripts_that_are_nothing_else(scanner, tmp_path, name, data):
+    assert named(scan(scanner, tmp_path, name, data)) == {}
+
+
+def test_a_batch_file_that_unpacks_itself(scanner, tmp_path):
+    rep = scan(scanner, tmp_path, "PO_1234.cmd", UNPACKS_ITSELF)
+    assert {f.title: f.severity for f in rep.findings}["Batch file that unpacks a cabinet from itself"] == 4
+    assert [c.path.rpartition("!")[2] for c in rep.children] == ["x.exe"]
+    # Under the name of a cabinet these are only bytes that nothing reads.
+    assert [f.title for f in scan(scanner, tmp_path, "PO_1234.cab", UNPACKS_ITSELF).findings if f.severity > 1] == []
 
 
 def test_a_signed_program_may_have_an_odd_name(scanner, tmp_path, monkeypatch):

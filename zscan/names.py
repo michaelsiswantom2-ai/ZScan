@@ -41,6 +41,11 @@ _NO_PROGRAM = _NO_SCRIPT | {"txt", "log", "csv", "md", "xml", "json", "html", "h
 _KINDS = {"pe": "Windows program", "elf": "Linux program", "macho": "Mac program", "macho-fat": "Mac program",
           "script": "script"}
 
+# cmd.exe and mshta pass over what makes no sense to them and run the rest. So such a file can be another kind of file
+# as well, which keeps scanners busy: the .cmd files of the ModiLoader malware are cabinets that unpack themselves
+# (December 2024, https://asec.ahnlab.com/en/85834/).
+_RUN_IN_ANYTHING = {"bat", "cmd", "hta"}
+
 # What a double click opens with WinRAR once that is installed, and the parts of split archives (.r00, .001).
 _WINRARS = {"rar", "zip", "zipx", "7z", "arj", "cab", "iso", "jar", "lzh", "lha", "tar", "gz", "tgz", "z", "taz",
             "bz2", "tbz", "tbz2", "xz", "txz", "lz", "tlz", "zst", "tzst", "uu", "uue", "xxe"}
@@ -187,9 +192,17 @@ def for_winrar(name: str) -> bool:
     return ending in _WINRARS or bool(_PART.fullmatch(ending))
 
 
+def runs_in_anything(name: str) -> bool:
+    """The name is that of a script that works whatever else is in the file."""
+    return split(name.rstrip(" .")).ending in _RUN_IN_ANYTHING
+
+
 def posing(name: str, file_type: str) -> list:
-    """A program with the name of a document, a picture, sound or a text."""
+    """A program with the name of a document, a picture, sound or a text, or a script that is also something else."""
     ending = split(name).ending
+    if file_type not in ("text", "script", "data") and runs_in_anything(name):
+        return [Finding("name", "Script that is another kind of file as well", 3,
+                        f"{_KINDS.get(file_type, file_type)} named .{ending}", heuristic=True)]
     if file_type in _KINDS and ending in (_NO_SCRIPT if file_type == "script" else _NO_PROGRAM):
         return [Finding("name", "Program with the name of a document or picture", 3,
                         f"{_KINDS[file_type]} named .{ending}", heuristic=True)]

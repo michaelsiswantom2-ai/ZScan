@@ -178,16 +178,17 @@ HIDDEN_ARCHIVES = {"zip", "rar", "7z", "gzip", "bzip2", "xz", "zstd", "cab", "is
 
 
 def detect_type(data: bytes) -> str:
+    from . import tar
     if data[:2] == b"MZ":
         if _has_pe_signature(data):
             return "pe"
-        if not _looks_like_text(data):
+        if not _looks_like_text(data) and not tar.starts(data):
             # Windows only runs an MZ file as a program if "PE\0\0" follows. The rest are DOS
             # and 16-bit programs (NE, LE, LX: .fon bitmap fonts, Win16 stubs in SysWOW64),
             # Windows update deltas and cut-off files. Calling them broken PE files was noise.
             return "dos"
     for magic, name in MAGIC:
-        if data.startswith(magic):
+        if data.startswith(magic) and not (name == "cpio" and tar.starts(data)):    # just the name of a file in it
             if name == "script" and data.startswith(b"#!AMR") and not _looks_like_text(data):
                 return "amr"        # voice recordings from older phones: binary, after a "#!AMR" line
             return name
@@ -202,10 +203,10 @@ def detect_type(data: bytes) -> str:
         return "iso"
     if b"BEA01" in descriptors and any(d in (b"NSR02", b"NSR03") for d in descriptors):
         return "udf"
-    if data[257:262] == b"ustar":
-        return "tar"
     if _looks_like_text(data):
-        return "text"
+        return "text"           # also with the mark of a tar archive in the right place
+    if data[257:262] == b"ustar" or tar.starts(data):
+        return "tar"
     # Pictures, sound, video and fonts. After the text check: a script that starts like a GIF or a
     # Flash file is still a script.
     return media.detect(data) or "data"
@@ -261,6 +262,8 @@ SUSPICIOUS_PATTERNS = [
     (rb"software\\microsoft\\windows\\currentversion\\run", "Registry Run-key persistence", 3,
      (rb"software\microsoft\windows\currentversion\run",)),
     (rb"schtasks(?:\.exe)?\s+/create", "Scheduled task creation", 2, (b"schtasks",)),
+    (rb"extrac32(?:\.exe)?\s[^\n]{0,60}%~?(?:f|dpnx)?0", "Batch file that unpacks a cabinet from itself", 4,
+     (b"extrac32",)),
     # Install instructions ("curl https://... | bash") are everywhere in READMEs, so the plain
     # form is weak; the same thing aimed at a bare IP address is how droppers look.
     (rb"(?:curl|wget)\s[^\n|]{1,200}\|\s*(?:ba)?sh\b", "Pipe-to-shell download", 2, (b"curl", b"wget")),

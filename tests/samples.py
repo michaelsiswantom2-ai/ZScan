@@ -612,20 +612,23 @@ def build_nsis(files, method="zlib", solid=False, wide=False, extra_blocks=()) -
     return first + body
 
 
-def build_cab(files: dict) -> bytes:
-    """A Microsoft cabinet with one uncompressed folder holding the files ({name: data})."""
+def build_cab(files: dict, reserve: bytes = b"") -> bytes:
+    """A Microsoft cabinet with one uncompressed folder holding the files ({name: data}). Behind its header can
+    be room for anything else."""
     names = list(files)
     data = b"".join(files.values())
     entries, off = b"", 0
     for n in names:
         entries += struct.pack("<IIHHHH", len(files[n]), off, 0, 0x5A21, 0, 0x20) + n.encode() + b"\0"
         off += len(files[n])
-    head_size, folder_size = 36, 8
+    head_size, folder_size = 36 + (4 + len(reserve) if reserve else 0), 8
     files_at = head_size + folder_size
     data_at = files_at + len(entries)
     block = struct.pack("<IHH", 0, len(data), len(data)) + data       # one CFDATA block (<32 KiB)
     total = data_at + len(block)
-    header = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, files_at, 0, 3, 1, 1, len(names), 0, 0, 0)
+    header = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, files_at, 0, 3, 1, 1, len(names), 4 if reserve else 0, 0, 0)
+    if reserve:
+        header += struct.pack("<HBB", len(reserve), 0, 0) + reserve
     folder = struct.pack("<IHH", data_at, 1, 0)                         # stored, no compression
     return header + folder + entries + block
 
