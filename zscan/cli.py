@@ -18,6 +18,7 @@ from . import processes as processes_mod
 from . import cryptokeys
 from . import quarantine as quarantine_mod
 from . import seen as seen_files
+from .reports import shown
 from .watch import Watcher
 from .signature import VALID as SIGNED_OK
 from .scanner import CLOUD_ONLY, CRASHED, OWN_FILE, Scanner, WorkerCrashed, remember_report
@@ -32,17 +33,25 @@ PROGRESS_EVERY = 30.0       # seconds between --progress lines
 RULES_STALE_DAYS = 30     # YARA-Forge publishes new rules every week or so
 
 
+def _say(line: str, out=None) -> None:
+    """Print a line with text in it that is not ZScan's own (a file's name, a server's answer), so
+    that nothing in that text can act on the terminal."""
+    print(shown(line), file=out)
+
+
 def render_text(rep, verbose: bool, color: bool) -> str:
     v = rep.verdict
     tag = f"{COLORS[v]}{v.upper():10}{RESET}" if color else f"{v.upper():10}"
-    lines = [f"{tag} score={rep.score:3d}  {rep.path}"]
+    return f"{tag} " + "\n".join(map(shown, _text_lines(rep, verbose)))
+
+
+def _text_lines(rep, verbose: bool) -> list:
+    lines = [f"score={rep.score:3d}  {rep.path}"]
     if rep.error:
-        lines.append(f"    ! {rep.error}")
-        return "\n".join(lines)
+        return lines + [f"    ! {rep.error}"]
     if rep.skipped:
-        lines.append(f"    - skipped: {rep.skipped}")
-        return "\n".join(lines)
-    if verbose or v != "clean":
+        return lines + [f"    - skipped: {rep.skipped}"]
+    if verbose or rep.verdict != "clean":
         sig = rep.signature
         signed = ""
         if sig:
@@ -61,10 +70,10 @@ def render_text(rep, verbose: bool, color: bool) -> str:
             lines.append(f"    [{SEV_LABEL[f.severity]:4}] {f.title}{detail}{uncounted}")
     if rep.unscanned:
         # Say so even for "clean" files: a gap in coverage should never be silent.
-        shown = rep.unscanned[:3]
-        more = len(rep.unscanned) - len(shown)
-        lines.append("    ~ not fully scanned: " + "; ".join(shown) + (f" (+{more} more)" if more else ""))
-    return "\n".join(lines)
+        gaps = rep.unscanned[:3]
+        more = len(rep.unscanned) - len(gaps)
+        lines.append("    ~ not fully scanned: " + "; ".join(gaps) + (f" (+{more} more)" if more else ""))
+    return lines
 
 
 def to_dict(rep) -> dict:
@@ -80,10 +89,10 @@ def run_update(pack: str) -> int:
     ok = True
     try:
         meta = update_community(pack)
-        print(f"YARA-Forge '{meta['pack']}' rules: {meta['rules']} rules, "
-              f"version {meta['version'] or '?'} ({meta['created'] or 'unknown date'})")
+        _say(f"YARA-Forge '{meta['pack']}' rules: {meta['rules']} rules, "
+             f"version {meta['version'] or '?'} ({meta['created'] or 'unknown date'})")
     except Exception as e:  # noqa: BLE001 - report any failure and carry on
-        print(f"error: could not update YARA-Forge rules: {e}", file=sys.stderr)
+        _say(f"error: could not update YARA-Forge rules: {e}", sys.stderr)
         ok = False
     try:
         path, n = intel.update_bazaar_list()
@@ -91,7 +100,7 @@ def run_update(pack: str) -> int:
     except intel.NoAuthKey as e:
         print(f"note: skipped the MalwareBazaar hash list: {e}", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
-        print(f"warning: could not fetch MalwareBazaar hash list: {e}", file=sys.stderr)
+        _say(f"warning: could not fetch MalwareBazaar hash list: {e}", sys.stderr)
     print(f"Cache folder: {cache_dir()}")
     return 0 if ok else 3
 
@@ -103,7 +112,7 @@ def run_update_ml() -> int:
         print(f"error: {e}", file=sys.stderr)
         return 3
     except Exception as e:  # noqa: BLE001 - report any failure, e.g. no network
-        print(f"error: could not download the ML models: {e}", file=sys.stderr)
+        _say(f"error: could not download the ML models: {e}", sys.stderr)
         return 3
     for kind, m in metas.items():
         print(f"EMBER2024 {MODEL_LABELS[kind]} model: {m['trees']} trees, {m['bytes'] / 1e6:.1f} MB, "
@@ -323,7 +332,7 @@ def main(argv=None) -> int:
         if not target.exists():
             if os.path.normcase(str(target)) in a.process_files:
                 continue        # the program ended since the process list was read
-            print(f"error: {target} does not exist", file=sys.stderr)
+            _say(f"error: {target} does not exist", sys.stderr)
             missing += 1
         else:
             paths.append(target)
@@ -407,9 +416,9 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
                 cloud[_top_folder(rep.path)] += 1
             if a.progress and time.monotonic() - last >= PROGRESS_EVERY:
                 last = time.monotonic()
-                print(f"progress: {sum(counts.values()):,} files in {_minutes(last - started)} "
-                      f"({counts['malicious']} malicious, {counts['suspicious']} suspicious, "
-                      f"{counts['error']} unreadable); now at {rep.path}", file=sys.stderr, flush=True)
+                _say(f"progress: {sum(counts.values()):,} files in {_minutes(last - started)} "
+                     f"({counts['malicious']} malicious, {counts['suspicious']} suspicious, "
+                     f"{counts['error']} unreadable); now at {rep.path}", sys.stderr)
             if a.format == "json":
                 reports.append(rep)
                 continue
@@ -445,7 +454,7 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
     if scanner.online:
         scanner.online.save_cache()
         for w in scanner.online.warnings:
-            print(f"warning: {w}", file=sys.stderr)
+            _say(f"warning: {w}", sys.stderr)
 
     if a.json:
         summary = dict(counts, partly_scanned=partial, skipped_reasons=dict(skipped_why),
@@ -479,24 +488,24 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
             print(f"\nFolders that could not be opened ({len(unreadable)}), so the files in them were not scanned:",
                   file=out)
             for line in unreadable[:20]:
-                print(f"    {line}", file=out)
+                _say(f"    {line}", out)
             if len(unreadable) > 20:
                 print(f"    ... and {len(unreadable) - 20} more", file=out)
         if crashed:
             # Usually a bug in a native library (YARA, a decompressor) hit by an odd file.
             print(f"\nFiles that crashed a scan worker ({len(crashed)}), so they were not scanned:", file=out)
             for path in crashed:
-                print(f"    {path}", file=out)
+                _say(f"    {path}", out)
         if own:
             print(f"\nSkipped as ZScan's own files ({len(own)}), recognised by exact content:", file=out)
             for path in own[:20]:
-                print(f"    {path}", file=out)
+                _say(f"    {path}", out)
             if len(own) > 20:
                 print(f"    ... and {len(own) - 20} more", file=out)
         if cloud:
             print("\nCloud-only files (not downloaded, so not scanned), by folder:", file=out)
             for folder, n in cloud.most_common(10):
-                print(f"    {folder} ({n:,})", file=out)
+                _say(f"    {folder} ({n:,})", out)
             if len(cloud) > 10:
                 print(f"    ... and {len(cloud) - 10} more folders", file=out)
         if a.autoruns:
@@ -505,11 +514,11 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
             print(f"\nStarts automatically: {len(a.autorun_entries)} entries; their files are scanned above"
                   + (f"; {len(risky)} with a risky command line:" if risky else "; none with a risky command line"),
                   file=out)
-            shown = [(e, e.findings()) for e in a.autorun_entries] if a.verbose else risky
-            for e, fs in shown:
-                print(f"    {e.where}\n        {e.command[:300]}", file=out)
+            for e, fs in [(e, e.findings()) for e in a.autorun_entries] if a.verbose else risky:
+                _say(f"    {e.where}", out)
+                _say(f"        {e.command[:300]}", out)
                 for f in fs:
-                    print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}", file=out)
+                    _say(f"        [{SEV_LABEL[f.severity]:4}] {f.title}", out)
         if getattr(a, "processes", False):
             _print_processes(a, procs, out)
         if moved:
@@ -517,16 +526,16 @@ def _scan_and_report(a, scanner: Scanner, paths: list, missing: int, out) -> int
             print(f"\nQuarantine: {len(done)} of {len(moved)} malicious file(s) moved to {quarantine_mod.folder()}"
                   " (zscan --restore ID puts one back):", file=out)
             for r in moved:
-                print(f"    {'moved' if r.moved else 'NOT moved'}: {r.path}  [{r.detail}]", file=out)
+                _say(f"    {'moved' if r.moved else 'NOT moved'}: {r.path}  [{r.detail}]", out)
         if scanner.excluded:
             print(f"\nLeft out by --exclude ({len(scanner.excluded)}; folders end with {os.sep}):", file=out)
             for path in scanner.excluded[:20]:
-                print(f"    {path}", file=out)
+                _say(f"    {path}", out)
             if len(scanner.excluded) > 20:
                 print(f"    ... and {len(scanner.excluded) - 20} more", file=out)
         if scanner.system_folders:
-            print("\nLeft out as Linux system folders with no stored files (kernel views such as /proc):\n    "
-                  + ", ".join(scanner.system_folders), file=out)
+            print("\nLeft out as Linux system folders with no stored files (kernel views such as /proc):", file=out)
+            _say("    " + ", ".join(scanner.system_folders), out)
         if stopped:
             print(f"\nNOTE: {stopped}. Files after the last one listed were not scanned.", file=out)
         total = sum(counts.values())
@@ -600,8 +609,8 @@ def _watch(a, scanner: Scanner, folders: list, out) -> int:
                             continue
                         print(f"[{stamp}] " + render_text(node, a.verbose, color), file=out)
                     if moved:
-                        print(f"[{stamp}] quarantine: {'moved' if moved.moved else 'NOT moved'}: {rep.path}  "
-                              f"[{moved.detail}]", file=out)
+                        _say(f"[{stamp}] quarantine: {'moved' if moved.moved else 'NOT moved'}: {rep.path}  "
+                             f"[{moved.detail}]", out)
                 out.flush()
             time.sleep(a.interval)
     except KeyboardInterrupt:
@@ -641,13 +650,13 @@ def _print_processes(a, results: list, out) -> None:
           + (f"; {unread} could not be read ({who})" if unread else "")
           + (f"; {len(warn)} with warning signs:" if warn else "; none with warning signs"), file=out)
     for p, fs, fl in (results if a.verbose else warn):
-        print(f"    {p.pid:>7}  {p.exe or p.name}" + (f"  ({p.error})" if p.error else ""), file=out)
+        _say(f"    {p.pid:>7}  {p.exe or p.name}" + (f"  ({p.error})" if p.error else ""), out)
         for f in fs:
             if f.severity > 1 or a.verbose:
                 detail = f"  ({f.detail})" if f.detail and f.detail != p.exe else ""
-                print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}{detail}", file=out)
+                _say(f"        [{SEV_LABEL[f.severity]:4}] {f.title}{detail}", out)
         for kind, f, verdict in fl:
-            print(f"        {kind} found {verdict.upper()}: {f}", file=out)
+            _say(f"        {kind} found {verdict.upper()}: {f}", out)
 
 
 def _quarantine_files(items: list) -> list:
@@ -673,16 +682,16 @@ def _keys_command(a) -> int:
             print(file=out)
         else:
             weak = sorted((k for k in keys if k.worst() >= 3), key=lambda k: (-k.worst(), k.where))
-            shown = sorted(keys, key=lambda k: (-k.worst(), k.where)) if a.verbose else weak
-            print(f"Crypto keys in {', '.join(paths) or '(no default key folders found)'}: {len(keys)} keys and "
-                  f"certificates in {read} files; {sum(k.worst() >= 4 for k in keys)} broken or far too short, "
-                  f"{sum(k.worst() == 3 for k in keys)} weak", file=out)
-            for k in shown:
-                print(f"    {k.where}\n        {k.kind}, {k.label}", file=out)
+            _say(f"Crypto keys in {', '.join(paths) or '(no default key folders found)'}: {len(keys)} keys and "
+                 f"certificates in {read} files; {sum(k.worst() >= 4 for k in keys)} broken or far too short, "
+                 f"{sum(k.worst() == 3 for k in keys)} weak", out)
+            for k in sorted(keys, key=lambda k: (-k.worst(), k.where)) if a.verbose else weak:
+                _say(f"    {k.where}", out)
+                _say(f"        {k.kind}, {k.label}", out)
                 for f in k.problems:
                     if f.severity > 1 or a.verbose:
-                        print(f"        [{SEV_LABEL[f.severity]:4}] {f.title}" + (f" ({f.detail})" if f.detail
-                              and f.severity > 1 else ""), file=out)
+                        _say(f"        [{SEV_LABEL[f.severity]:4}] {f.title}" + (f" ({f.detail})" if f.detail
+                             and f.severity > 1 else ""), out)
             pq = sum(any(f.severity == 1 for f in k.problems) for k in keys)
             if pq:
                 print(f"\nNot quantum-safe: {pq} of {len(keys)} keys (RSA, DSA, elliptic curve). A large quantum "
@@ -699,9 +708,9 @@ def _keys_command(a) -> int:
 def _quarantine_command(a) -> int:
     try:
         if a.restore:
-            print(f"restored to {quarantine_mod.restore(a.restore, a.restore_to)}")
+            _say(f"restored to {quarantine_mod.restore(a.restore, a.restore_to)}")
         elif a.quarantine_delete:
-            print(f"deleted for good: the quarantined copy of {quarantine_mod.delete(a.quarantine_delete)}")
+            _say(f"deleted for good: the quarantined copy of {quarantine_mod.delete(a.quarantine_delete)}")
         else:
             notes = quarantine_mod.entries()
             if a.json:
@@ -710,11 +719,11 @@ def _quarantine_command(a) -> int:
             elif not notes:
                 print(f"quarantine is empty ({quarantine_mod.folder()})")
             for n in ([] if a.json else notes):
-                print(f"{n['id']}  {n['quarantined_at']}  {n['original_path']}")
+                _say(f"{n['id']}  {n['quarantined_at']}  {n['original_path']}")
                 for f in n.get("findings", [])[:3]:
-                    print(f"    {f}")
+                    _say(f"    {f}")
     except (quarantine_mod.QuarantineError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        _say(f"error: {e}", sys.stderr)
         return 3
     return 0
 

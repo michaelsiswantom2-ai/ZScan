@@ -30,6 +30,8 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Iterator
 
+from ..reports import shown
+
 DATASET_URL = "https://huggingface.co/datasets/joyce8/EMBER2024/resolve/main/{name}"
 KIND_FILES = {"elf": "ELF", "pdf": "PDF", "apk": "APK"}      # file_type spelling in the data
 THRESHOLDS = (0.5, 0.9, 0.99, 0.999)
@@ -184,7 +186,7 @@ def describe_local(scores: list, top: int) -> list:
     lines.append(f"  a threshold above {np.quantile(s, 0.999):.4f} would flag at most 0.1% of these files")
     lines.append(f"highest scoring {min(top, len(s))} (check whether these really are trustworthy):")
     for path, score in sorted(scores, key=lambda x: -x[1])[:top]:
-        lines.append(f"  {score:.4f}  {path}")
+        lines.append(f"  {score:.4f}  {shown(path)}")
     return lines
 
 
