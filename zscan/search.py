@@ -6,9 +6,11 @@ nothing but "<input " has 150,000 of them, which takes hours. Here the text is g
 from __future__ import annotations
 
 import re
+import shlex
 from typing import AnyStr
 
-SHORT = 64          # characters: what is looked for in front of something else is shorter
+SHORT = 64                      # characters: what is looked for in front of something else is shorter
+MAX_COMMAND = 32 << 10          # characters of a command line; Windows allows no more
 _IN_STRING = re.compile(r"\\.|\"", re.S)
 
 
@@ -37,3 +39,17 @@ def quoted(text: str, at: int) -> tuple[str, int]:
         if m.group(0) == '"':
             return text[begin:m.start()], at
     return text[begin:], len(text)
+
+
+def words(command: str, posix: bool = True) -> list[str]:
+    """The words of a command line, taken apart as a shell does it, and just at the spaces from a quote on that is left
+    open. Only of its beginning: shlex takes four times as long for a word twice as long."""
+    command, out = command[:MAX_COMMAND], []
+    reader = shlex.shlex(command, posix=posix)
+    reader.whitespace_split, reader.commenters = True, ""
+    try:
+        for word in reader:
+            out.append(word)
+    except ValueError:
+        out += command.split()[len(out):]
+    return out

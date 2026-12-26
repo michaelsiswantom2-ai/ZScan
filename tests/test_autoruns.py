@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 
 import pytest
 
@@ -116,6 +117,16 @@ def test_risky_windows_command_lines():
                r"C:\Windows\System32\SecurityHealthSystray.exe",
                r'"C:\Program Files (x86)\Steam\steam.exe" -silent'):
         assert Entry("HKCU\\...\\Run: ok", ok).findings() == [], ok
+
+
+def test_very_long_command_lines(tmp_path):
+    script = tmp_path / "run.sh"
+    script.write_text("true")
+    begun = time.process_time()
+    for more in ("a" * 900_000, "'" + "a" * 900_000, '"' * 900_001):
+        assert autoruns.program_of(f"{script} {more}") == autoruns.program_of(f"/bin/sh {script} {more}") == str(script)
+        assert autoruns.program_of(more) == ""
+    assert time.process_time() - begun < 2
 
 
 def test_scheduled_task_xml(tmp_path):

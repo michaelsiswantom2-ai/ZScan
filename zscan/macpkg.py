@@ -78,22 +78,24 @@ def _parse_xml(raw: bytes) -> _Node:
     """A small element tree. Documents with a DTD are refused: a table of contents never has one,
     and that keeps entity tricks (billion laughs, external entities) out."""
     parser = expat.ParserCreate()
+    parser.buffer_text = True           # fewer calls for a text of many lines and references
     root = _Node("", {})
-    stack, count = [root], [0]
+    stack, count = [(root, [])], [0]    # the open elements, each with the pieces of its text
 
     def start(tag, attrs):
         count[0] += 1
         if count[0] > MAX_NODES:
             raise XarError("table of contents too large")
         node = _Node(tag, attrs)
-        stack[-1].children.append(node)
-        stack.append(node)
+        stack[-1][0].children.append(node)
+        stack.append((node, []))
 
     def end(_tag):
-        stack.pop()
+        node, pieces = stack.pop()
+        node.text = "".join(pieces)
 
     def text(data):
-        stack[-1].text += data
+        stack[-1][1].append(data)
 
     def refuse(*_args):
         raise XarError("table of contents declares a DTD")
@@ -152,9 +154,12 @@ def read_toc(data: bytes) -> Toc:
 
 
 def _walk(node: _Node):
-    yield node
-    for c in node.children:
-        yield from _walk(c)
+    """An element and all that are in it, in the order of the document."""
+    todo = [node]
+    while todo:
+        node = todo.pop()
+        yield node
+        todo += reversed(node.children)
 
 
 def _files(node: _Node, prefix: str, out: list, depth: int) -> None:

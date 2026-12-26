@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import plistlib
 import re
-import shlex
 
 from . import xmltags
 from .analysis import Finding
-from .search import behind
+from .search import behind, words
 
 MAX_SIZE = 1 << 20
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"}
@@ -89,11 +88,8 @@ def _inline(program: str, args: list) -> str:
 
 def _first_word(command: str) -> str:
     """The program an inline command starts, when it names one by its full path."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        words = command.split()
-    return words[0] if words and words[0].startswith("/") else ""
+    first = next(iter(words(command)), "")
+    return first if first.startswith("/") else ""
 
 
 def main_file(j: dict) -> str:

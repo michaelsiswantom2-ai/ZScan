@@ -21,6 +21,7 @@ from pathlib import Path
 from . import xmltags
 from .analysis import Finding, string_findings
 from .lnk import RISKY_ARGS, _INTERP
+from .search import words
 
 
 @dataclass
@@ -74,13 +75,9 @@ def program_of(cmd: str) -> str:
     first argument that names a file (the script it runs)."""
     expanded = os.path.expandvars(cmd)
     first = _first_word(expanded)
-    words = []
-    try:
-        words = shlex.split(expanded, posix=os.name != "nt")
-    except ValueError:
-        words = expanded.split()
     if _INTERP.search(first) or re.search(r"(^|/)(ba|z|da)?sh$|python[0-9.]*$|perl$|node$", first):
-        candidates = words[1:] + [first]        # the script it runs matters more than the interpreter
+        # The script it runs matters more than the interpreter.
+        candidates = words(expanded, posix=os.name != "nt")[1:] + [first]
     else:
         candidates = [first]
     for w in candidates:

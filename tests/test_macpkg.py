@@ -2,6 +2,8 @@
 package's own warning signs. Every sample is built here (see samples.build_pkg) and runs nothing."""
 import gzip
 import random
+import struct
+import time
 import zlib
 
 import pytest
@@ -187,6 +189,27 @@ def test_signed_product_package():
         certificate_standin(INSTALLER), certificate_standin("Developer ID Certification Authority", "Apple Root CA"),
         certificate_standin("Apple Root CA", "Apple Root CA")])
     assert titles(data)["Mac installer package"].detail == f"signed by {INSTALLER} (certificate not checked)"
+
+
+def xar_with(contents_list: str) -> bytes:
+    raw = f"<xar><toc>{contents_list}</toc></xar>".encode()
+    packed = zlib.compress(raw)
+    return b"xar!" + struct.pack(">HHQQI", 28, 1, len(packed), len(raw), 1) + packed
+
+
+def test_contents_list_made_of_small_pieces():
+    # Each line end and each reference reaches the reader by itself, two million of them here.
+    begun = time.process_time()
+    (entry,) = macpkg.read_toc(xar_with("<file><name>" + "\n&#97;" * 1_000_000 + "</name></file>")).entries
+    assert entry.path == "\n".join("a" * 1_000_000)
+    assert time.process_time() - begun < 10
+
+
+def test_contents_list_with_very_deep_elements():
+    deep = "<a>" * 100_000 + "</a>" * 100_000
+    listing = f"<signature>{deep}</signature><file>{deep}<name>run.sh</name></file>" + "<file>" * 9999 + "</file>" * 9999
+    found = macpkg.read_toc(xar_with(listing)).entries
+    assert found[0].path == "run.sh" and len(found) < 100
 
 
 def test_xar_that_is_not_a_package():

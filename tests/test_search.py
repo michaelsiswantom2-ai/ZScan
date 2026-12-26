@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from zscan.search import behind
+from zscan.search import behind, quoted, words
 
 
 def texts(letters: list, n: int = 3000) -> list:
@@ -40,3 +40,20 @@ def test_behind_in_a_long_text(unit):
     begun = time.process_time()
     behind(re.compile(r"\bcurl\b"), "\n|", re.compile(r"\|\s*sh\b"), unit * ((1 << 20) // len(unit)))
     assert time.process_time() - begun < 3
+
+
+def test_quoted():
+    assert quoted(r'a "b \" \\" c', 3) == (r'b \" \\', 11)
+    assert quoted('""', 1) == ("", 2) and quoted('"a\n', 1) == ("a\n", 3) and quoted('"a\\', 1) == ("a\\", 3)
+    begun = time.process_time()
+    assert quoted('"' + '\\"' * 1_000_000 + '"', 1) == ('\\"' * 1_000_000, 2_000_002)
+    assert time.process_time() - begun < 5
+
+
+def test_words():
+    assert words(r'"C:\a b\c.exe" -x "y z"', posix=False) == [r'"C:\a b\c.exe"', "-x", '"y z"']
+    assert words("'/opt/my tool' a\\ b # c") == ["/opt/my tool", "a b", "#", "c"]
+    assert words("it's open") == ["it's", "open"] and words(" \n") == words("") == []
+    assert words("'/opt/my tool' " + "''" * 100_000)[0] == "/opt/my tool"       # the end is cut off within quotes
+    assert words(r"py 'a b' C:\it's\x.py", posix=False)[-1] == r"C:\it's\x.py"
+    assert words("a " + "b" * 1_000_000 + " c") == ["a", "b" * ((32 << 10) - 2)]

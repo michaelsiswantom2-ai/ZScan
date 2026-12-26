@@ -2,6 +2,7 @@
 here with plistlib; the programs they name do not exist or are harmless stand-ins."""
 import os
 import plistlib
+import time
 
 import pytest
 
@@ -109,6 +110,16 @@ def test_commands_written_into_the_job():
     assert launchd.main_file(launchd.job(pm2)).endswith("/pm2/bin/pm2")
     brew = item(["/bin/zsh", "-lc", 'eval "$(/opt/homebrew/bin/brew shellenv)"; syncthing'])
     assert {t: f.severity for t, f in check(brew).items()} == {"Launch item runs a command written into it": 2}
+
+
+@pytest.mark.parametrize("command, program", [
+    ("/opt/tool/run " + "a" * 900_000, "/opt/tool/run"), ("'/opt/my tool/run' " + "'" * 900_000, "/opt/my tool/run"),
+    ("/" + "a" * 900_000, "/aaaaa"), ("'" + "a" * 900_000, "/bin/sh"), ("", "/bin/sh"), (" \n ", "/bin/sh")])
+def test_very_long_commands(command, program):
+    begun = time.process_time()
+    found = launchd.main_file(launchd.job(item(["/bin/sh", "-c", command])))
+    assert found[:6] == "/aaaaa" if program == "/aaaaa" else found == program
+    assert time.process_time() - begun < 1
 
 
 @pytest.mark.parametrize("args", [
