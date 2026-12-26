@@ -23,6 +23,7 @@ import re
 import struct
 from dataclasses import dataclass
 from email.message import Message
+from functools import lru_cache
 from typing import Iterator
 
 from . import xmltags
@@ -30,6 +31,7 @@ from .analysis import Finding
 from .archives import ENCRYPTED, UNLOCKED, Budget, Member
 from .names import PROGRAMS, RUNS_CODE
 from .oleobjects import packaged
+from .search import quoted
 
 TYPES = ("email", "mbox", "tnef")      # file types of their own; an Outlook .msg file stays "ole"
 ATTACHMENT = "mail-attachment"          # group: what a message carries counts once
@@ -522,8 +524,66 @@ EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "a
               "text/html": ".html", "text/plain": ".txt"}
 
 
+LONG_FIELD = 200                        # characters
+_IN_FIELD = re.compile(r"[;\"]")
+_PARAMETER = re.compile(r"(boundary|charset|name|filename)(?:\*(\d{1,9})?(\*?))?")
+
+
+class _Policy(email.policy.EmailPolicy):
+    """Python takes a time that grows with the square of a header field's length to read it, hours for a megabyte.
+    So the long ones are cut to what matters in them first, and each is read only once."""
+
+    def header_source_parse(self, sourcelines: list[str]) -> tuple[str, str]:
+        name, value = super().header_source_parse(sourcelines)
+        if len(value) > LONG_FIELD:
+            value = _shorter(value) if name.lower().startswith("content-") else value[:10 * LONG_FIELD]
+        return name, value
+
+    @lru_cache(maxsize=256)
+    def header_fetch_parse(self, name: str, value: str) -> str:
+        return super().header_fetch_parse(name, value)
+
+
+def _shorter(value: str) -> str:
+    """A Content-Type, Content-Disposition or Content-Transfer-Encoding field with only the parameters used here, and
+    of a very long one its beginning and end. A parameter can be in pieces ("name*0=a; name*1=b")."""
+    parts, begin, at = [], 0, 0
+    while m := _IN_FIELD.search(value, at):
+        at = m.end()
+        if m.group(0) == '"':
+            at = quoted(value, at)[1]
+        else:
+            parts.append(value[begin:m.start()])
+            begin = at
+    parts.append(value[begin:])
+    whole: dict[str, str] = {}          # programs take the first of several with the same name
+    pieces: dict[str, dict] = {}
+    for part in parts[1:]:
+        name, _, text = part.partition("=")
+        m = _PARAMETER.fullmatch(name.strip().lower())
+        text = text.strip()
+        if m and m.group(2):
+            pieces.setdefault(m.group(1), {}).setdefault(int(m.group(2)), (m.group(3), _ends(text, 200)))
+        elif m:
+            whole.setdefault(m.group(0), _ends(text, 2000))
+    for name, numbered in pieces.items():
+        texts = sorted(numbered.items())
+        if len(texts) > 40:
+            texts = list(enumerate(text for _, text in texts[:10] + texts[-10:]))
+        whole.update((f"{name}*{i}{star}", text) for i, (star, text) in texts)
+    kind = re.split(r"[(\s]", parts[0].strip(), maxsplit=1)[0][:LONG_FIELD]
+    return "; ".join([kind, *(f"{name}={text}" for name, text in whole.items())])
+
+
+def _ends(text: str, most: int) -> str:
+    return text if len(text) <= most else text[:most // 2] + text[-most // 2:]
+
+
+_POLICY = _Policy()
+
+
 def _parse(data: bytes) -> Message:
-    return email.message_from_bytes(data, policy=email.policy.default)
+    return email.message_from_bytes(data, policy=_POLICY)
 
 
 def _leaves(msg: Message, depth: int = 0) -> Iterator[Message]:
@@ -577,7 +637,7 @@ def _header(msg: Message, name: str) -> str:
     try:
         return str(msg.get(name, "") or "")
     except Exception:  # noqa: BLE001 - a header the parser cannot make sense of
-        return ""
+        return next((value for field, value in msg.raw_items() if field.lower() == name), "")
 
 
 def _decode(data: bytes, charset: str | None) -> str:

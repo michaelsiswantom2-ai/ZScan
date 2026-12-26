@@ -3,6 +3,7 @@ message is built here (see the mail builders in samples.py); the only "malware" 
 import base64
 import random
 import re
+import time
 
 import pytest
 
@@ -63,6 +64,30 @@ def test_saved_mail_is_recognised():
     # Non-ASCII text makes a message "data" rather than "text"; it is still one.
     utf8 = build_eml(subject="Rechnung für Dezember", text="Grüße aus Köln " * 50)
     assert mail.kind(utf8, analysis.detect_type(utf8)) == "email"
+
+
+@pytest.mark.parametrize("junk", [";", "; ", "a, ", ". ", "\\", "(", "(a) ", "; x=y", '; x="; \\\\"', "; x*1*=%41", "=?utf-8?q?a?= ", "\n x",
+                                  "; charset=a", "; name*7=b", "[", "\xe9", "x@y.z,"])
+def test_long_header_fields(junk):
+    """Python's own functions take hours for some fields with a megabyte. What matters in them is still found."""
+    more, begun = junk * (400_000 // len(junk)), time.process_time()
+    message = (f"From: a@example.com, {more}\nTo: {more}\nSubject: Offer {more}\nMIME-Version: 1.0\n"
+               f'Content-Type: multipart/mixed; x=y{more}; boundary="b;b"; z="1"{more}\n\n--b;b\nContent-Type: text/plain{more}\n\n'
+               f"Hello\n--b;b\nContent-Type: application/octet-stream; x=y{more}\nContent-Transfer-Encoding: base64 {more}\n"
+               f'Content-Disposition: attachment; x=y{more}; FileName = "a;\\"b.js"; z="1"{more}\n\ndmFyIGE7\n--b;b--\n')
+    box, parts = opened(message.encode("latin-1"), "email")
+    assert parts == [("body.txt", b"Hello"), ('a;"b.js', b"var a;")]
+    assert box.subject.startswith("Offer ") and box.sender.startswith("a@example.com")
+    assert time.process_time() - begun < 10
+
+
+def test_long_parameters():
+    """The beginning and the end of a name are kept: it is the ending that counts."""
+    for name in (f'filename="{"a" * 100_000}.js"', "; ".join(f"filename*{i}={'a' * 40}" for i in range(20_000)) + '; filename*20000=".js"'):
+        message = build_eml(attachments=[("x.bin", b"var a;")])
+        assert b'filename="x.bin"' in message
+        [_, (found, data)] = opened(message.replace(b'filename="x.bin"', name.encode()))[1]
+        assert found.startswith("aaaa") and data == b"var a;", found
 
 
 def test_a_message_with_the_fewest_fields_mail_programs_accept():

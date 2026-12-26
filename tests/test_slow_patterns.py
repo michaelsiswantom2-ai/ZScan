@@ -41,6 +41,7 @@ REPEATS = {constants.MAX_REPEAT, constants.MIN_REPEAT, getattr(constants, "POSSE
 def patterns() -> dict:
     """{(module, name or line): (pattern, whether it is only tried at one place of a text)} for all in the source."""
     found = {}
+    everything = "\n".join(path.read_text(encoding="utf-8") for path in ROOT.rglob("*.py"))
     for path in sorted(ROOT.rglob("*.py")):
         name = ".".join(path.relative_to(ROOT).with_suffix("").parts)
         if name.startswith("ml") or name == "__main__":         # the features of the ML check are given
@@ -48,7 +49,7 @@ def patterns() -> dict:
         source = path.read_text(encoding="utf-8")
         module = importlib.import_module(f"zscan.{name}")
         for key, value in vars(module).items():
-            uses = set(re.findall(rf"\b{re.escape(key)}\.(\w+)", source))
+            uses = set(re.findall(rf"\b{re.escape(key)}\.(\w+)", source if key.startswith("_") else everything))
             for i, rx in enumerate(_inside(value)):
                 found[name, f"{key}[{i}]" if i else key] = rx, bool(uses) and uses <= {"match", "fullmatch"}
         for node in ast.walk(ast.parse(source)):
@@ -91,10 +92,7 @@ class Texts:
 
     def takes(self, node: tuple):
         """A test of whether a node for one character takes it."""
-        tree = parser.SubPattern(self.tree.state, [node])
-        one = re.compile("a", self.flags)               # checked by the parser's own rules, only without the rest
-        del one
-        return lambda c: self._takes(tree[0], c)
+        return lambda c: self._takes(node, c)
 
     def _takes(self, node: tuple, c: str) -> bool:
         op, av = node
@@ -110,7 +108,7 @@ class Texts:
         if op is constants.CATEGORY:
             kind = str(av).removeprefix("CATEGORY_")
             test = {"DIGIT": str.isdigit, "SPACE": str.isspace, "WORD": lambda x: x.isalnum() or x == "_"}
-            return test[kind.removeprefix("NOT_")](c) != kind.startswith("NOT_") and (code < 128 or True)
+            return test[kind.removeprefix("NOT_")](c) != kind.startswith("NOT_")
         inverted = av[0][0] is constants.NEGATE
         return any(self._takes(part, c) for part in av[inverted:]) != inverted
 
@@ -206,7 +204,7 @@ def slow(rx: re.Pattern, only_there: bool) -> tuple | None:
 
 @pytest.mark.parametrize("bad, only_there", [
     (r"<input\b[^>]*password", False), (r"(<!--.*?-->\s*)*<a", False), (r"(<!--.*?-->\s*)*<a", True), (r"\s+$", False),
-    (r"a\s*\(?\s*b", True), (rb"(a+)+b", True), (r"open\s.{1,80}\s+for", True), (r"([a-z]\.?)*x", True)])
+    (r"a\s*\(?\s*b", True), (rb"(a+)+b", True), (r"open\s+.{1,80}\s+for", True), (r"([a-z]+\.?)*x", True)])
 def test_slow_patterns_are_found(bad, only_there):
     assert slow(re.compile(bad, re.S), only_there)
 

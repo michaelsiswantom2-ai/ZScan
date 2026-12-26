@@ -22,7 +22,7 @@ import json
 import re
 
 from .analysis import Finding
-from .search import behind
+from .search import behind, quoted
 
 MAX_SIZE = 1 << 20
 GROUP = "package"
@@ -72,7 +72,6 @@ def _hook_finding(hook: str, command: str) -> Finding | None:
 
 
 _JSON_TOKEN = re.compile(r"[\[\]{}\"]")
-_JSON_IN_STRING = re.compile(r"\\.|\"", re.S)
 
 
 def _json(text: str) -> object:
@@ -88,9 +87,7 @@ def _json(text: str) -> object:
     while m := _JSON_TOKEN.search(text, at):
         at = m.end()
         if m.group(0) == '"':
-            while (m := _JSON_IN_STRING.search(text, at)) and m.group(0) != '"':
-                at = m.end()
-            at = m.end() if m else len(text)
+            at = quoted(text, at)[1]
         elif m.group(0) in "[{":
             level += 1
             if level == 11:

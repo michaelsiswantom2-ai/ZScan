@@ -1,4 +1,4 @@
-"""Searching text that may be made to take long.
+"""Searching and reading text that may be made to take long.
 
 A pattern such as <input[^>]*password goes on to the end of the text from each "<input" that it finds. A megabyte of
 nothing but "<input " has 150,000 of them, which takes hours. Here the text is gone through once.
@@ -9,6 +9,7 @@ import re
 from typing import AnyStr
 
 SHORT = 64          # characters: what is looked for in front of something else is shorter
+_IN_STRING = re.compile(r"\\.|\"", re.S)
 
 
 def behind(first: re.Pattern[AnyStr], stops: AnyStr, second: re.Pattern[AnyStr], text: AnyStr
@@ -25,3 +26,14 @@ def behind(first: re.Pattern[AnyStr], stops: AnyStr, second: re.Pattern[AnyStr],
         if there:
             return m
     return None
+
+
+def quoted(text: str, at: int) -> tuple[str, int]:
+    """What a string holds, as it is written, and the place behind it. `at` is behind its first double quote; a
+    backslash makes the next character part of it. One that is never closed has all that comes."""
+    begin = at
+    while (m := _IN_STRING.search(text, at)) is not None:
+        at = m.end()
+        if m.group(0) == '"':
+            return text[begin:m.start()], at
+    return text[begin:], len(text)

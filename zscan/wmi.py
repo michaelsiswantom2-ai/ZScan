@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 
 from .analysis import Finding
+from .search import quoted
 
 MAX_SIZE = 8 << 20
 _CONSUMER = re.compile(r"instance\s+of\s+(CommandLineEventConsumer|ActiveScriptEventConsumer)"
@@ -24,7 +25,6 @@ _CONSUMER = re.compile(r"instance\s+of\s+(CommandLineEventConsumer|ActiveScriptE
 _BINDING = re.compile(r"instance\s+of\s+__FilterToConsumerBinding\b", re.I)
 _PROPERTIES = ("commandlinetemplate", "executablepath", "scripttext", "scriptingengine")
 _MARK = re.compile(r"\"|//|/\*")                # begins a string or a comment
-_IN_STRING = re.compile(r"\\.|\"", re.S)
 _BRACE = re.compile(r"[{}]")
 
 
@@ -73,17 +73,14 @@ def _split(text: str) -> tuple[str, list[str]]:
     code, strings, at = [], [], 0
     while m := _MARK.search(text, at):
         code.append(text[at:m.start()])
-        start = at = m.end()
         if m.group(0) == '"':
-            while (m := _IN_STRING.search(text, at)) and m.group(0) != '"':
-                at = m.end()
-            strings.append(text[start:m.start() if m else None])
+            string, at = quoted(text, m.end())
+            strings.append(string)
             code.append("\0")
-            at = m.end() if m else len(text)
         else:
             code.append(" ")
             end = "\n" if m.group(0) == "//" else "*/"
-            at = text.find(end, at)
+            at = text.find(end, m.end())
             at = at + len(end) if at >= 0 else len(text)
     code.append(text[at:])
     return "".join(code), strings
