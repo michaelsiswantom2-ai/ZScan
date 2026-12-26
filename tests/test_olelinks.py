@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from zscan import oleobjects, olelinks
+from zscan import cfb, oleobjects, olelinks
 from zscan.archives import Budget, Limits
 from zscan.olelinks import Link
 from zscan.scanner import Scanner
@@ -415,11 +415,9 @@ def test_office_2007_object_file(scanner, tmp_path):
 @pytest.mark.parametrize("name", ["package.doc", "package.xls", "package.ppt", "formula.xls"])
 def test_libreoffice_objects_are_embedded_not_linked(name):
     """LibreOffice writes the 20-byte \\x01Ole stream of an embedded object: no link."""
-    import olefile
     data = object_samples.FILES[name]
-    ole = olefile.OleFileIO(data)
-    streams = [p for p in ole.listdir() if p[-1] == "\x01Ole"]
-    assert streams and all(ole.get_size(p) == 20 for p in streams)
+    streams = [e for storage in cfb.CompoundFile(data).root.walk() if (e := storage.stream("\x01Ole"))]
+    assert streams and all(e.size == 20 for e in streams)
     objects = oleobjects.Objects(data, "ole")
     list(objects.members(Budget(Limits())))
     assert objects.links == []

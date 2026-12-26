@@ -29,6 +29,7 @@ from .analysis import Finding
 from .excel import MACRO, PADDED
 
 MAX_SOURCE = 4 << 20     # decompressed source per module
+MAX_ALL_SOURCE = 32 << 20
 MAX_MODULES = 500
 
 
@@ -40,14 +41,22 @@ class CompressionError(ValueError):
 
 def decompress(data: bytes, limit: int = MAX_SOURCE) -> bytes:
     """MS-OVBA 2.4.1 CompressedContainer -> bytes. Raises CompressionError on malformed input."""
-    if not data or data[0] != 1:
-        raise CompressionError("not a compressed container")
+    out, _end, trouble = _unpacked(data, 0, limit)
+    if trouble:
+        raise CompressionError(trouble)
+    return out
+
+
+def _unpacked(data: bytes, pos: int, limit: int) -> tuple[bytes, int, str]:
+    """What is in the container that starts at a place, up to where it ends or is damaged; that place, and what is wrong."""
     out = bytearray()
-    pos = 1
+    if data[pos:pos + 1] != b"\1":
+        return b"", pos, "not a compressed container"
+    pos += 1
     while pos + 2 <= len(data):
-        header = int.from_bytes(data[pos:pos + 2], "little")
+        header = data[pos] | data[pos + 1] << 8
         if (header >> 12) & 0b111 != 0b011:
-            raise CompressionError("bad chunk signature")
+            return bytes(out), pos, "bad chunk signature"
         chunk_end = min(len(data), pos + (header & 0x0FFF) + 3)
         pos += 2
         start = len(out)
@@ -58,6 +67,10 @@ def decompress(data: bytes, limit: int = MAX_SOURCE) -> bytes:
             while pos < chunk_end:
                 flags = data[pos]
                 pos += 1
+                if not flags:                   # eight bytes as they are
+                    out += data[pos:min(pos + 8, chunk_end)]
+                    pos += 8
+                    continue
                 for bit in range(8):
                     if pos >= chunk_end:
                         break
@@ -66,19 +79,22 @@ def decompress(data: bytes, limit: int = MAX_SOURCE) -> bytes:
                         pos += 1
                         continue
                     if pos + 2 > chunk_end:
-                        raise CompressionError("truncated copy token")
-                    token = int.from_bytes(data[pos:pos + 2], "little")
+                        return bytes(out), pos, "truncated copy token"
+                    token = data[pos] | data[pos + 1] << 8
                     pos += 2
                     bits = max((len(out) - start - 1).bit_length(), 4)
                     length = (token & (0xFFFF >> bits)) + 3
                     src = len(out) - ((token >> (16 - bits)) + 1)
                     if src < start:
-                        raise CompressionError("copy token points before the chunk")
-                    for i in range(length):          # may overlap itself, so byte by byte
-                        out.append(out[src + i])
+                        return bytes(out), pos, "copy token points before the chunk"
+                    piece = out[src:src + length]
+                    if len(piece) < length:     # it copies what it writes: the piece over and over
+                        piece = (piece * (length // len(piece) + 1))[:length]
+                    out += piece
+            pos = min(pos, chunk_end)
         if len(out) > limit:
-            raise CompressionError("expands past the size limit")
-    return bytes(out)
+            return bytes(out[:limit]), pos, "expands past the size limit"
+    return bytes(out), pos, ""
 
 
 def module_offsets(dir_stream: bytes) -> dict:
@@ -107,17 +123,23 @@ def module_offsets(dir_stream: bytes) -> dict:
 _ATTRIBUT = re.compile(rb"\x00Attribut")
 
 
-def _find_source(stream: bytes) -> bytes | None:
+def _find_source(stream: bytes, limit: int) -> tuple[bytes, bool, int]:
     """No usable dir stream: find the compressed source the way olevba does, by the chunk that
-    starts with 'Attribute VB_Name', which every module begins with."""
+    starts with 'Attribute VB_Name', which every module begins with. Returns the longest one if all
+    are damaged, whether it is whole, and how much of the limit is left."""
+    best, filled = b"", len(stream.rstrip(b"\0"))
     for m in _ATTRIBUT.finditer(stream):
         start = m.start() - 3       # container signature 0x01 and the 2-byte chunk header
-        if start >= 0 and stream[start] == 1:
-            try:
-                return decompress(stream[start:])
-            except CompressionError:
-                continue
-    return None
+        if start < 0 or stream[start] != 1:
+            continue
+        source, end, trouble = _unpacked(stream, start, MAX_SOURCE)
+        limit -= max(len(source), end - start, 100)
+        if not trouble or end >= filled:
+            return source, True, limit
+        best = max(best, source, key=len)
+        if limit <= 0:
+            break
+    return best, False, limit
 
 
 @dataclass
@@ -134,6 +156,7 @@ def extract_vba(data: bytes) -> Macros:
     except cfb.CfbError as e:
         found.notes.append(f"OLE structure unreadable ({e}): macros not checked")
         return found
+    left = MAX_ALL_SOURCE
     try:
         for vba in ole.root.walk():
             if vba.name.upper() != "VBA":
@@ -149,19 +172,24 @@ def extract_vba(data: bytes) -> Macros:
                 if len(found.modules) >= MAX_MODULES:
                     found.notes.append(f"more than {MAX_MODULES} VBA modules: the rest not checked")
                     return found
+                if left <= 0:
+                    found.notes.append(f"more than {MAX_ALL_SOURCE >> 20} MB of VBA source: the rest not checked")
+                    return found
                 raw = module.read()
-                source = None
+                source, whole = b"", False
                 if name in offsets:
-                    try:
-                        source = decompress(raw[offsets[name]:])
-                    except CompressionError:
-                        source = None
-                if source is None:
-                    source = _find_source(raw)
-                if source is None:
+                    source, end, trouble = _unpacked(raw, offsets[name], MAX_SOURCE)
+                    left -= max(len(source), end - offsets[name])
+                    whole = not trouble or not any(raw[end:])
+                if not whole:
+                    other, whole, left = _find_source(raw, left)
+                    source = max(source, other, key=len)
+                if not source:
                     if name in offsets:
                         found.notes.append(f"VBA module {name}: source unreadable")
                     continue
+                if not whole:
+                    found.notes.append(f"VBA module {name}: only partly readable")
                 found.modules.append((module.path, source))
     except Exception as e:  # noqa: BLE001
         found.notes.append(f"VBA macros only partly read ({type(e).__name__}: {e})")

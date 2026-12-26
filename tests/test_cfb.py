@@ -12,6 +12,7 @@ from zscan.archives import Budget, Limits
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
+import object_samples
 from samples import (Storage, build_cfb, build_doc_with_macros, build_msg, build_msi_tables, build_word97, build_xls, ole10_native,
                      vba_source)
 
@@ -153,6 +154,21 @@ def test_a_file_in_pieces():
         ole = cfb.CompoundFile(moved(data, rng.sample(range(len(data) // 512 - 1), len(data) // 512 - 1)))
         assert paths(ole) == paths(whole) and not ole.damaged
         assert all(a.read() == b.read() for x, y in zip(ole.root.walk(), whole.root.walk()) for a, b in zip(x.streams, y.streams))
+
+
+def test_the_same_as_another_reader():
+    """olefile, a widely used library, finds the same in files from LibreOffice and in those of the other tests."""
+    olefile = pytest.importorskip("olefile")
+    files = [data for name, data in object_samples.FILES.items() if data[:8] == cfb.MAGIC] + list(DOCUMENTS.values())
+    assert len(files) > 9
+    for data in files + [moved(build_cfb(TREE), random.Random(4).sample(range(len(build_cfb(TREE)) // 512 - 1), len(build_cfb(TREE)) // 512 - 1))]:
+        other, ole = olefile.OleFileIO(data), cfb.CompoundFile(data)
+        assert sorted(paths(ole)) == sorted("/".join(p) for p in other.listdir())
+        for storage in ole.root.walk():
+            assert storage.clsid == (other.getclsid(storage.path.split("/")) if storage.path else other.root.clsid)
+            for stream in storage.streams:
+                path = stream.path.split("/")
+                assert stream.read() == other.openstream(path).read() and stream.size == other.get_size(path)
 
 
 # ---------------------------------------------------------------- damaged files
@@ -350,6 +366,14 @@ def test_links_that_go_in_a_circle_or_out_of_the_directory():
         assert paths(ole) == ["a", "b", "c"] and [read(ole, n) for n in "abc"] == [b"1", b"2", b"3"]
     far = put(data, {entries(data)["c"] + 72: 5000, entries(data)["a"] + 68: 4})
     assert paths(cfb.CompoundFile(far)) == ["a", "b", "c"]
+
+
+def test_the_root_as_the_top_of_its_own_tree():
+    """What is on its left and right is found, as that of any other entry."""
+    data = build_cfb({"a": b"1", "Longer than Root Entry": b"2"})
+    root, ids = entry_at(data, 0), {name: n for n, name in enumerate(entries(data))}
+    changes = {root + 68: ids["a"], root + 72: ids["Longer than Root Entry"], root + 76: 0, entries(data)["a"] + 72: NONE}
+    assert paths(cfb.CompoundFile(put(data, changes))) == ["Longer than Root Entry", "a"]
 
 
 def renamed(data: bytes, names: dict[str, str]) -> bytes:

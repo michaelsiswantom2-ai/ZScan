@@ -90,7 +90,6 @@ class CompoundFile:
     def _read_tree(self, data: bytes) -> None:
         """Every entry counts for one storage: the one that is nearest to the top."""
         seen = bytearray(len(data) // 128)
-        seen[0] = 1
         level = [(self.root, struct.unpack_from("<I", data, 76)[0])]
         for _ in range(MAX_DEPTH):
             level = [found for storage, child in level for found in self._read_storage(data, storage, child, seen)]
@@ -122,7 +121,7 @@ class CompoundFile:
             entry = Entry(self._file, name, above, clsid, first, size | upper << 32 if long else size)
             (storage.streams if kind == _STREAM else storage.storages).append(entry)
             if right_of and left_of:
-                storage._names[kind, *key] = entry
+                storage._names[(kind, *key)] = entry
             else:
                 storage._names.setdefault((kind, *key), entry)
             if kind == _STORAGE and child < len(seen):
