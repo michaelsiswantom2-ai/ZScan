@@ -23,7 +23,7 @@ MAX_META = 1 << 20                      # it doesn't read longer names and pax h
 OLD, UNFIXED, NEW = range(3)            # version 6 and older ones, 7 up to 7.5.15, and later ones
 NUMBERS = (("mode", 100, 108), ("uid", 108, 116), ("gid", 116, 124), ("size", 124, 136), ("mtime", 136, 148),
            ("devmaj", 329, 337), ("devmin", 337, 345), ("atime", 476, 488), ("ctime", 488, 500))
-KEYS = {"path", *(key for key, _, _ in NUMBERS)}
+KEYS = {"path", "linkpath", *(key for key, _, _ in NUMBERS)}
 
 _OCTAL = re.compile(rb"\s*([+-]?[0-7]+)")
 _LINE = re.compile(r"\s*0*([1-9]\d{0,7})(?!\d)", re.A)
@@ -31,16 +31,21 @@ _JAVASCRIPTS = re.compile(r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|Inf
                           r"0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+", re.A)
 
 
-def files(data: bytes, spend: Callable[[int], bool]) -> list[tuple[str, int, int, tuple]]:
+def files(data: bytes, spend: Callable[[int], bool]) -> tuple[list[tuple[str, int, int, tuple]], list[tuple]]:
     """Each file that one of its versions finds: its name, where its contents are, and how long they should be. It knows
-    nothing of files with holes. `spend` counts the work, and says when it is too much."""
-    found, differ = _read(data, NEW, spend)
-    return found + [file for version in (UNFIXED, OLD) if differ for file in _read(data, version, spend)[0]]
+    nothing of files with holes. And each link: its name, its target, and whether it is a hard link. `spend` counts the
+    work, and says when it is too much."""
+    found, links, differ = _read(data, NEW, spend)
+    for version in (UNFIXED, OLD) if differ else ():
+        more = _read(data, version, spend)
+        found, links = found + more[0], links + more[1]
+    return found, links
 
 
-def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list, bool]:
-    """The files that this version finds, and whether others may find more, as they read pax headers differently."""
-    found, differ, own, every, at, zeros = [], False, {}, {}, 0, False
+def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list, list, bool]:
+    """The files and links that this version finds, and whether others may find more, as they read pax headers
+    differently."""
+    found, links, differ, own, every, at, zeros = [], [], False, {}, {}, 0, False
     while at + BLOCK <= len(data) and spend(1000):
         block = data[at:at + BLOCK]
         at += BLOCK
@@ -83,18 +88,23 @@ def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list
                 body = data[at:at + int(size)]
                 if not spend(16 * len(body)):
                     break
-                if kind in b"LN":
-                    own["path"] = _text(body)
-                elif kind != b"K":
+                if kind in b"KLN":
+                    own["linkpath" if kind == b"K" else "path"] = _text(body)
+                else:
                     lines = _pax(body, version)
                     differ = differ or b"size=" in body or not lines.get("path", True)
                     (every if kind == b"g" else own).update(lines)
         else:
-            own = {}
             if kind in b"\x0007" and not folder:
                 found.append((name, at, int(size), ()))
+            elif link:                  # it has a target, or the header would have been refused
+                target = every.get("linkpath") or own.get("linkpath") or _text(block[157:257])
+                if not spend(4 * len(name + target)):
+                    break
+                links.append((name, target, kind == b"1"))
+            own = {}
         at += int(-(-size // BLOCK)) * BLOCK
-    return found, differ
+    return found, links, differ
 
 
 def _number(field: bytes) -> int | None:

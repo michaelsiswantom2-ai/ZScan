@@ -1,9 +1,10 @@
 """Read archive members in memory so they can be scanned.
 
 Nothing is written to disk and nothing is executed. Limits guard against
-zip bombs and huge archives. 7-Zip and Zstandard files are unpacked by libarchive
-(see libarchive.py). RAR files have a reader of their own, which leaves only
-compressed files to it (see rar.py), and so have tar archives (see tar.py).
+zip bombs and huge archives. RAR, 7-Zip and tar files have readers of their own
+(see rar.py, sevenzip.py and tar.py). The first two leave some or all unpacking to
+libarchive (see libarchive.py), which also reads disk images, cabinets and
+Zstandard files.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ LABELS = {"rar": "RAR", "7z": "7-Zip", "zstd": "Zstandard", "iso": "ISO 9660 dis
           "chm": "Compiled HTML Help"}
 # Finding group for zip-bomb signs: an archive with many bomb-like members is one trait, counted once.
 ZIP_BOMB = "zip-bomb"
-MAX_STARTS = 50                 # times that libarchive starts again behind a damaged member
+LINKED = "marked as a link, its contents are not read"
 
 
 @dataclass
@@ -42,8 +43,9 @@ class Limits:
     # the archive or a member would expand to bomb_bytes or more.
     max_ratio: int = 1000
     bomb_bytes: int = 1024 * 1024 * 1024
-    # 7-Zip and RAR: bytes unpacked in all, counting the members a solid archive makes us unpack
-    # just to get past them, so that reaching a small file behind a huge one stays bounded.
+    # 7-Zip, RAR, cabinets, disk images and cpio: bytes unpacked in all, counting the members a
+    # solid archive makes us unpack just to get past them, so that reaching a small file behind a
+    # huge one stays bounded.
     max_work_bytes: int = 512 * 1024 * 1024
     # Password-protected zip data decrypted with the passwords a message gives, per top-level file
     # (the classic method runs at about 3 MB a second in Python).
@@ -61,6 +63,7 @@ class Member:
     damage: str = ""              # what is wrong with a member that was read all the same
     stream: str = ""              # ":notes" when it is an NTFS stream, whose name then is "cv.pdf:notes"
     finding: object = None        # no member at all, but something about the archive (an analysis.Finding)
+    link: object = None           # programs make a link of it (a links.Link). It can have data all the same
 
 
 class Budget:
@@ -84,6 +87,20 @@ class Budget:
         return True
 
 
+class Work:
+    """What may still be done, in bytes."""
+
+    def __init__(self, left: int):
+        self.left, self.over = left, False
+
+    def spend(self, n: int) -> bool:
+        if n > self.left:
+            self.over = True
+            return False
+        self.left -= n
+        return True
+
+
 def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member]:
     try:
         if file_type == "zip":
@@ -94,7 +111,10 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
         elif file_type == "rar":
             from . import rar
             yield from rar.members(data, budget)
-        elif file_type in ("7z", "iso", "cab"):
+        elif file_type == "7z":
+            from . import sevenzip
+            yield from sevenzip.members(data, budget)
+        elif file_type in ("iso", "cab"):
             yield from libarchive_members(data, file_type, budget)
         elif file_type == "onenote":
             from . import onenote
@@ -136,6 +156,7 @@ def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member
 
 
 def _zip_members(data: bytes | zips.Zip, budget: Budget) -> Iterator[Member]:
+    from . import links
     lim = budget.limits
     try:
         zf = zips.open(data)
@@ -184,13 +205,15 @@ def _zip_members(data: bytes | zips.Zip, budget: Budget) -> Iterator[Member]:
                     yield Member(info.filename, bomb=bomb, note="holds more than its header says, and than is read")
                     continue
                 budget.take(len(body) - size)
-            yield Member(info.filename, body, damage=damage)
+            link = links.made(info.filename, info.external_attr, body, info.create_system != 3)
+            yield Member(info.filename, body, damage=damage, link=link)
         except Exception as e:  # noqa: BLE001 - zlib.error, BadZipFile, lzma/bz2 errors, ...
             yield Member(info.filename, note=f"unreadable: {type(e).__name__}: {e}")
 
 
 def _locked_zip_member(data: bytes, info, budget: Budget) -> Member:
     """A password-protected member, opened if one of the passwords the message gives fits."""
+    from . import links
     lim = budget.limits
     if budget.passwords and info.file_size <= lim.max_member_bytes:
         from . import zipcrypt
@@ -198,7 +221,8 @@ def _locked_zip_member(data: bytes, info, budget: Budget) -> Member:
         if opened is not None:
             if not budget.take(len(opened[0])):
                 return Member(info.filename, encrypted=True, note="archive size budget used up, skipped")
-            return Member(info.filename, opened[0], encrypted=True, password=opened[1])
+            return Member(info.filename, opened[0], encrypted=True, password=opened[1],
+                          link=links.made(info.filename, info.external_attr, opened[0], info.create_system != 3))
     return Member(info.filename, encrypted=True, note="password-protected")
 
 
@@ -286,55 +310,51 @@ def too_large(member: Member, size: int, archive_size: int, budget: Budget) -> M
 
 
 def libarchive_members(data: bytes, kind: str, budget: Budget) -> Iterator[Member]:
-    """Members of a 7-Zip file, cabinet or disk image, unpacked in memory by libarchive. It stops at a
-    damaged one, where 7-Zip gives a warning and goes on. So reading starts again behind that one."""
+    """Members of a cabinet or disk image, unpacked in memory by libarchive. Damage can stop that before the end."""
     from . import libarchive
     lim, label = budget.limits, LABELS[kind]
     if not libarchive.available(kind):
         yield Member("", note=f"{label} archive: contents not scanned ({libarchive.why_not()})")
         return
     done, work, stopped = 0, 0, ""      # members dealt with, bytes unpacked for it, and what stopped that
-    for _ in range(MAX_STARTS):
-        start = done
-        try:
-            with libarchive.Reader(data, kind) as reader:
-                for n, entry in enumerate(reader.entries()):
-                    if n >= lim.max_members:
-                        yield Member("", note=f"only the first {lim.max_members} members scanned")
-                        return
-                    # In a solid archive each member is unpacked on the way to the next one, read or
-                    # skipped, and libarchive can't tell whether a 7-Zip file is solid.
-                    work += entry.size or 0
-                    if n < start:
-                        continue
-                    if work > lim.max_work_bytes:
-                        raise libarchive.ArchiveError("reading on would mean unpacking more than "
-                                                      f"{lim.max_work_bytes >> 20} MiB")
-                    done = n + 1
-                    yield _libarchive_member(entry, len(data), budget)
-                return
-        except libarchive.ArchiveError as e:
-            if not done and "header is encrypted" in str(e):
-                yield Member("", encrypted=True, note="password-protected, even the member names")
-                return
-            stopped = str(e)
-            if done == start:
-                break
-    rest = []
     try:
         with libarchive.Reader(data, kind) as reader:
-            rest = [Member(entry.name, encrypted=entry.encrypted)
-                    for entry in itertools.islice(reader.entries(), done, lim.max_members)]
+            for entry in reader.entries(links=True):
+                if done >= lim.max_members:
+                    yield Member("", note=f"only the first {lim.max_members} members scanned")
+                    return
+                # In a cabinet each member is unpacked on the way to the next one, read or skipped.
+                work += entry.size or 0
+                if work > lim.max_work_bytes:
+                    stopped = f"reading on would mean unpacking more than {lim.max_work_bytes >> 20} MiB"
+                    break
+                done += 1
+                yield _libarchive_member(entry, len(data), budget)
+    except libarchive.ArchiveError as e:
+        stopped = str(e)
+    if not stopped:
+        return
+    rest = []                           # their names are still checked
+    try:
+        with libarchive.Reader(data, kind) as reader:
+            for entry in itertools.islice(reader.entries(links=True), done, lim.max_members):
+                rest.append(Member(entry.name, encrypted=entry.encrypted, link=_libarchive_link(entry)))
     except libarchive.ArchiveError:
         pass
-    if stopped:
-        yield Member("", note=f"{label} unpacking stopped: {stopped}"
-                              + (f" ({len(rest)} more member(s) not read)" if rest else ""))
-    yield from rest             # their names are still checked
+    yield Member("", note=f"{label} unpacking stopped: {stopped}"
+                          + (f" ({len(rest)} more member(s) not read)" if rest else ""))
+    yield from rest
+
+
+def _libarchive_link(entry):
+    from . import links
+    return links.Link(entry.name, entry.target, entry.hard) if entry.target else None
 
 
 def _libarchive_member(entry, archive_size: int, budget: Budget) -> Member:
     from . import libarchive
+    if entry.target is not None:
+        return Member(entry.name, note=None if entry.target else LINKED, link=_libarchive_link(entry))
     member, size = Member(entry.name, encrypted=entry.encrypted), entry.size
     cap = min(budget.limits.max_member_bytes, budget.limits.max_total_bytes - budget.used)
     if entry.encrypted:

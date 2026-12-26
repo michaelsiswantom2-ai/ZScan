@@ -163,9 +163,6 @@ MAGIC = [
     (b"ITSF\x03\0\0\0", "chm"),
     (b"ITSF\x02\0\0\0", "chm"),
     (b"xar!\0\x1c", "xar"),               # Mac installer packages (.pkg), .xip
-    (b"070707", "cpio"),                   # the Payload and Scripts of a .pkg, unpacked
-    (b"070701", "cpio"),
-    (b"070702", "cpio"),
     (b"pbzx", "pbzx"),                     # Apple's chunked xz, around a cpio archive
     (b"\x78\x9f\x3e\x22", "tnef"),          # winmail.dat: Outlook's attachments, wrapped
 ]
@@ -188,10 +185,14 @@ def detect_type(data: bytes) -> str:
             # Windows update deltas and cut-off files. Calling them broken PE files was noise.
             return "dos"
     for magic, name in MAGIC:
-        if data.startswith(magic) and not (name == "cpio" and tar.starts(data)):    # just the name of a file in it
+        if data.startswith(magic):
             if name == "script" and data.startswith(b"#!AMR") and not _looks_like_text(data):
                 return "amr"        # voice recordings from older phones: binary, after a "#!AMR" line
             return name
+    if data[:4] == b"0707" or data[:2] in (b"\xc7\x71", b"\x71\xc7"):
+        from . import cpio
+        if cpio.starts(data) and not tar.starts(data):      # it can also be the name of a file in a tar archive
+            return "cpio"
     if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and 0 < int.from_bytes(data[4:8], "big") <= 30:
         return "macho-fat"     # a universal Mac binary; Java class files start the same, then a version >= 45
     if data[:3] == b"BZh" and data[3:4] in _BZIP2_LEVELS and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):

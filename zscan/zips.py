@@ -232,13 +232,14 @@ def _central(data: bytes, at: int, moved: int) -> list[zipfile.ZipInfo]:
     out = []
     while data[at:at + 4] == CENTRAL and at + 46 <= len(data) and len(out) < MAX_ENTRIES:
         flags, method, _, crc, packed, size, n, x, c = struct.unpack_from("<HHIIIIHHH", data, at + 8)
-        offset, = struct.unpack_from("<I", data, at + 42)
+        attributes, offset = struct.unpack_from("<II", data, at + 38)
         extra = data[at + 46 + n:at + 46 + n + x]
         if 0xFFFFFFFF in (size, packed, offset):                # zip64: the real ones are in the extra field
             big = _extra(extra, 1)
             values = iter(struct.unpack(f"<{len(big) // 8}Q", big[:len(big) // 8 * 8]))
             size, packed, offset = (next(values, v) if v == 0xFFFFFFFF else v for v in (size, packed, offset))
         out.append(_info(data[at + 46:at + 46 + n], flags, method, crc, packed, size, offset + moved, extra))
+        out[-1].external_attr = attributes
         at += 46 + n + x + c
     return out
 

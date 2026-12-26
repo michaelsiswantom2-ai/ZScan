@@ -7,7 +7,7 @@ import zipfile
 
 import pytest
 
-from zscan.archives import Limits
+from zscan.archives import Limits, Work
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -39,6 +39,12 @@ def test_clean_zip(engine, tmp_path):
     rep = scan(engine, tmp_path, "ok.zip", make_zip({"a.txt": b"hello", "b.exe": benign_pe()}))
     assert rep.verdict == "clean"
     assert len(rep.children) == 2
+
+
+def test_the_work_that_is_left():
+    work = Work(10)
+    assert [(work.spend(n), work.left, work.over) for n in (4, 7, 6, 0, 1)] == [
+        (True, 6, False), (False, 6, True), (True, 0, True), (True, 0, True), (False, 0, True)]
 
 
 def test_nested_zip_in_tar_gz(engine, tmp_path):

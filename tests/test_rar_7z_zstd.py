@@ -168,22 +168,6 @@ def test_password_protected_7z(engine, tmp_path):
     assert [f.detail for f in rep.findings] == ["even the member names are encrypted"]
     two = make_7z({"a": b"a" * 1000, "b": b"b" * 1000}, password="pw")
     assert [(m.name, m.encrypted, m.note) for m in seven(two)] == [(name, True, "password-protected") for name in "ab"]
-    assert [(m.name, m.encrypted) for m in seven(two, max_work_bytes=1000)] == [("a", True), ("", False), ("b", True)]
-
-
-@needs_libarchive
-def test_the_limits_of_a_7z():
-    data = make_7z({name: name.encode() * 1000 for name in "abc"})
-
-    def read(**limits):
-        return [(m.name, m.data and len(m.data), m.note, m.bomb) for m in seven(data, **limits)]
-    whole = [(name, 1000, None, 0) for name in "abc"]
-    assert read(max_members=3) == whole
-    assert read(max_members=2) == whole[:2] + [("", None, "only the first 2 members scanned", 0)]
-    assert read(max_total_bytes=2500) == whole[:2] + [("c", None, "archive size budget used up, skipped", 0)]
-    for kw in {}, {"bomb_bytes": 1001, "max_ratio": 1}, {"bomb_bytes": 1000, "max_ratio": 1000}:
-        assert read(max_member_bytes=999, **kw) == [(name, None, "larger than 0 MiB, skipped", 0) for name in "abc"]
-    assert {bomb for *_, bomb in read(max_member_bytes=999, bomb_bytes=1000, max_ratio=1)} == {3}
 
 
 @needs_libarchive
@@ -235,25 +219,12 @@ def test_what_can_be_read_of_a_damaged_7z_member(engine, tmp_path):
     assert rep.unscanned == [f"a.txt: only its first {rep.children[0].size:,} bytes could be read"]
 
 
-@needs_libarchive
-def test_7z_names_that_are_not_reached_are_still_checked(engine, tmp_path):
+def test_many_damaged_blocks_of_a_7z(engine, tmp_path):
     last = "Invoice.pdf" + " " * 30 + ".exe"
     data = make_7z(*[{f"{i}.txt": b"text " * 20} for i in range(80)], {last: b"MZ"})
     rep = scan(engine, tmp_path, "a.7z", data.replace(data[32:40], b"\x7f" * 8))
-    assert members(rep) == [] and "Real file ending pushed out of sight" in titles(rep)
-    for kw, more in ({}, 31), ({"max_members": 60}, 10):
-        notes = [m.note for m in seven(data.replace(data[32:40], b"\x7f" * 8), **kw) if m.note]
-        assert notes[-1].startswith("7-Zip unpacking stopped")
-        assert notes[-1].endswith(f"({more} more member(s) not read)")
-
-
-@needs_libarchive
-def test_a_7z_that_cannot_be_read_at_all_is_tried_only_once(monkeypatch):
-    opened = []
-    monkeypatch.setattr(libarchive, "Reader", lambda *a, real=libarchive.Reader: opened.append(a) or real(*a))
-    data = make_7z({"a.txt": b"a"})
-    m, = seven(data[:-20] + bytes(20))
-    assert m.note.startswith("7-Zip unpacking stopped: ") and len(opened) == 2      # the second time for the names
+    assert members(rep) == [last] and rep.unscanned[0].startswith("0.txt: unreadable: ")
+    assert rep.unscanned[-1] == "... and 70 more archive members not scanned"
 
 
 # ------------------------------------------------------------------ Zstandard

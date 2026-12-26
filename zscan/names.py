@@ -99,9 +99,14 @@ def split(name: str) -> Name:
     return Name(body, document, stem[len(body):], ending.lower())
 
 
+def ending(name: str) -> str:
+    """The ending that counts on Windows, which drops dots and spaces behind it."""
+    return split(name.rstrip(" .")).ending
+
+
 def _document(body: str) -> str:
-    ending = body.rpartition(".")[2].lower() if "." in body else ""
-    return ending if ending in _DOCUMENTS else ""
+    last = body.rpartition(".")[2].lower() if "." in body else ""
+    return last if last in _DOCUMENTS else ""
 
 
 def short(name: str) -> str:
@@ -188,22 +193,21 @@ def on_disk(name: str, file_type: str, data: bytes) -> list:
 
 
 def for_winrar(name: str) -> bool:
-    ending = split(name.rstrip(" .")).ending
-    return ending in _WINRARS or bool(_PART.fullmatch(ending))
+    return ending(name) in _WINRARS or bool(_PART.fullmatch(ending(name)))
 
 
 def runs_in_anything(name: str) -> bool:
     """The name is that of a script that works whatever else is in the file."""
-    return split(name.rstrip(" .")).ending in _RUN_IN_ANYTHING
+    return ending(name) in _RUN_IN_ANYTHING
 
 
 def posing(name: str, file_type: str) -> list:
     """A program with the name of a document, a picture, sound or a text, or a script that is also something else."""
-    ending = split(name).ending
+    last = split(name).ending
     if file_type not in ("text", "script", "data") and runs_in_anything(name):
         return [Finding("name", "Script that is another kind of file as well", 3,
-                        f"{_KINDS.get(file_type, file_type)} named .{ending}", heuristic=True)]
-    if file_type in _KINDS and ending in (_NO_SCRIPT if file_type == "script" else _NO_PROGRAM):
+                        f"{_KINDS.get(file_type, file_type)} named .{last}", heuristic=True)]
+    if file_type in _KINDS and last in (_NO_SCRIPT if file_type == "script" else _NO_PROGRAM):
         return [Finding("name", "Program with the name of a document or picture", 3,
-                        f"{_KINDS[file_type]} named .{ending}", heuristic=True)]
+                        f"{_KINDS[file_type]} named .{last}", heuristic=True)]
     return []

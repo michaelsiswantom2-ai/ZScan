@@ -1,4 +1,5 @@
-"""A small ctypes binding to libarchive, used to unpack RAR, 7-Zip and Zstandard files in memory.
+"""A small ctypes binding to libarchive, used to unpack cabinets, disk images and Zstandard files in memory, and what
+is packed in RAR files, or with PPMd or Zstandard in 7-Zip files.
 
 Windows ships libarchive as System32\\archiveint.dll (its tar.exe and File Explorer use it),
 Linux distributions as libarchive.so.13 and macOS as libarchive.2.dylib, so nothing has to be
@@ -14,7 +15,8 @@ import sys
 from typing import Iterator
 
 _EOF, _OK, _RETRY, _WARN = 1, 0, -10, -20
-_IFMT, _IFREG = 0o170000, 0o100000
+_IFMT, _IFREG, _IFLNK, _IFDIR = 0o170000, 0o100000, 0o120000, 0o040000
+MAX_IDLE = 1000                 # times that it may give no data, though it says that all is well
 
 # What each kind of file needs switched on: (required, optional). Old copies of libarchive may
 # lack some (RAR 5 support arrived in 3.4, in 2019).
@@ -114,10 +116,13 @@ def _declare(lib) -> None:
         ("archive_error_string", ctypes.c_char_p, [vp]),
         ("archive_entry_pathname", ctypes.c_char_p, [vp]),
         ("archive_entry_pathname_w", ctypes.c_wchar_p, [vp]),
+        ("archive_entry_hardlink", ctypes.c_char_p, [vp]),
+        ("archive_entry_hardlink_w", ctypes.c_wchar_p, [vp]),
+        ("archive_entry_symlink", ctypes.c_char_p, [vp]),
+        ("archive_entry_symlink_w", ctypes.c_wchar_p, [vp]),
         ("archive_entry_size", ctypes.c_int64, [vp]),
         ("archive_entry_size_is_set", i, [vp]),
         ("archive_entry_filetype", ctypes.c_uint, [vp]),
-        ("archive_entry_hardlink", ctypes.c_char_p, [vp]),
     ]:
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = res, args
@@ -128,15 +133,21 @@ def _declare(lib) -> None:
 
 
 class Entry:
-    """A regular file in the archive. Its data can be read only until the next entry."""
+    """A file in the archive. Its data can be read only until the next entry. Or a link, which has a target instead."""
 
-    def __init__(self, reader: "Reader", name: str, size: int | None, encrypted: bool):
+    def __init__(self, reader: "Reader", name: str, size: int | None, encrypted: bool, target: str | None = None,
+                 hard: bool = False):
         self._reader, self.name, self.size, self.encrypted = reader, name, size, encrypted
+        self.target, self.hard = target, hard
 
     def read(self, limit: int) -> bytes:
         """The file's bytes, but never more than limit + 1 of them. An ArchiveError says that there is
         something wrong with them, or that not all of them can be read."""
         return self._reader._read(limit)
+
+    def pieces(self) -> Iterator[bytes]:
+        """The file's bytes as they come, if it isn't a sparse one."""
+        return (ctypes.string_at(block, size) for block, size, *_ in self._reader._blocks() if size)
 
 
 class Reader:
@@ -168,7 +179,7 @@ class Reader:
             self._lib.archive_read_free(self._a)
             self._a = None
 
-    def entries(self) -> Iterator[Entry]:
+    def entries(self, links: bool = False) -> Iterator[Entry]:
         lib, entry = self._lib, ctypes.c_void_p()
         encrypted = getattr(lib, "archive_entry_is_encrypted", None)
         while True:
@@ -179,34 +190,47 @@ class Reader:
                 continue
             if r < _WARN:
                 raise ArchiveError(self._error())
-            if (lib.archive_entry_filetype(entry) & 0xFFFF & _IFMT) != _IFREG or lib.archive_entry_hardlink(entry):
-                continue        # folders, links and hard links to files already listed
+            kind, name = lib.archive_entry_filetype(entry) & _IFMT, self._text("pathname", entry)
+            hard = self._text("hardlink", entry)                    # to a file that has been listed already
             size = lib.archive_entry_size(entry) if lib.archive_entry_size_is_set(entry) else None
-            yield Entry(self, self._name(entry), size, bool(encrypted and encrypted(entry) > 0))
+            if hard or kind == _IFLNK:
+                if links:
+                    yield Entry(self, name, 0, False, hard or self._text("symlink", entry), bool(hard))
+            elif kind == _IFREG or size and kind != _IFDIR:
+                # What has contents is a file, even if it is marked as a device. Folders on disks have a size, too.
+                yield Entry(self, name, size, bool(encrypted and encrypted(entry) > 0))
 
-    def _name(self, entry) -> str:
-        name = self._lib.archive_entry_pathname_w(entry)
-        if name is None:
-            raw = self._lib.archive_entry_pathname(entry) or b""
-            name = raw.decode("utf-8", "replace")
-        return name
+    def _text(self, what: str, entry) -> str:
+        text = getattr(self._lib, f"archive_entry_{what}_w")(entry)
+        if text is None:
+            text = (getattr(self._lib, f"archive_entry_{what}")(entry) or b"").decode("utf-8", "replace")
+        return text
 
-    def _read(self, limit: int) -> bytes:
+    def _blocks(self) -> Iterator[tuple[int, int, int, str]]:
+        """The file's data as they come: where in memory, how many bytes, where in the file, and what is wrong with
+        them. They are only there until the next ones come."""
         block, size, offset = ctypes.c_void_p(), ctypes.c_size_t(), ctypes.c_int64()
         where = [ctypes.byref(field) for field in (block, size, offset)]
+        idle = 0
+        while (r := self._lib.archive_read_data_block(self._a, *where)) != _EOF:
+            idle = 0 if size.value else idle + 1
+            if r not in (_OK, _WARN) or idle > MAX_IDLE:
+                raise ArchiveError(self._error() if idle <= MAX_IDLE else "no more data comes")
+            yield block.value, size.value, offset.value, self._error() if r == _WARN else ""
+
+    def _read(self, limit: int) -> bytes:
         parts, total, wrong = [], 0, ""
-        while total <= limit:
-            r = self._lib.archive_read_data_block(self._a, *where)
-            if r == _EOF:
-                break
-            if r not in (_OK, _WARN):
-                raise ArchiveError(self._error(), b"".join(parts))
-            if r == _WARN:
-                wrong = self._error()           # such as a wrong checksum: the data comes all the same
-            gap = min(max(offset.value - total, 0), limit + 1 - total)          # zeros that aren't stored
-            n = min(size.value, limit + 1 - total - gap)
-            parts += [bytes(gap), ctypes.string_at(block, n) if n else b""]
-            total += gap + n
+        try:
+            for block, size, offset, warning in self._blocks():
+                wrong = warning or wrong        # such as a wrong checksum: the data comes all the same
+                gap = min(max(offset - total, 0), limit + 1 - total)            # zeros that aren't stored
+                n = min(size, limit + 1 - total - gap)
+                parts += [bytes(gap), ctypes.string_at(block, n) if n else b""]
+                total += gap + n
+                if total > limit:
+                    break
+        except ArchiveError as e:
+            wrong = str(e)
         if wrong:
             raise ArchiveError(wrong, b"".join(parts))
         return b"".join(parts)

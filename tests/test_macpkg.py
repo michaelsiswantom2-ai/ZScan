@@ -90,6 +90,17 @@ def test_cpio_and_pbzx_on_their_own():
         assert got == [("etc/x.conf", b"a=1\n"), ("bin/run", b"#!/bin/sh\n")]
 
 
+def test_what_is_a_file_in_a_xar_archive():
+    """7-Zip unpacks all but folders that have contents."""
+    files = {"a": b"1", "b/c": b"2", "x": b"in x"}
+    for kind in "file", "hardlink", "symlink", "fifo", "character special", "whiteout", "new", "":
+        assert names(build_xar(files, types={"x": kind})) == [("a", b"1"), ("b/c", b"2"), ("x", b"in x")]
+    assert names(build_xar(files, types={"x": "directory"})) == [("a", b"1"), ("b/c", b"2")]
+    # Without contents only what is one is an empty file.
+    kinds = {"b": "fifo", "c": "directory", "d": "hardlink", "e": "new"}
+    assert names(build_xar(dict.fromkeys("abcdef"), types=kinds)) == [("a", b""), ("f", b"")]
+
+
 def test_member_names_keep_their_tricks_visible():
     """Paths climbing out of the folder are kept as written, so the archive check sees them."""
     data = build_xar({"../../Library/LaunchAgents/x.plist": b"<plist/>"})
@@ -110,25 +121,6 @@ def test_members_beyond_the_limits():
     assert names(data, Limits(max_member_bytes=1000)) == [
         ("a", "larger than 1000 bytes or the archive size budget, skipped"), ("b", b"small")]
     assert names(data, Limits(max_members=1))[0][1].startswith("only the first 1 of 2 files")
-    many = build_cpio([(f"./f{i}", b"x") for i in range(30)])
-    got = [(m.name, m.note) for m in macpkg.cpio_members(many, "Payload", Budget(Limits(max_members=10)))]
-    assert got[-1] == ("", "only the first 10 files of Payload scanned") and len(got) == 11
-
-
-def test_cpio_bomb_stops_at_the_work_limit():
-    """A small pbzx Payload that unpacks to a lot: reading stops at the work limit."""
-    cpio = build_cpio([(f"./f{i}", b"\0" * (4 << 20)) for i in range(20)])
-    payload = build_pbzx(cpio, chunk=1 << 22)
-    assert len(payload) < len(cpio) // 100
-    got = list(macpkg.cpio_members(payload, "Payload", Budget(Limits(max_work_bytes=32 << 20))))
-    assert got[-1].note.startswith("Payload: stopped after unpacking")
-    assert sum(len(m.data or b"") for m in got) <= 32 << 20
-
-
-def test_empty_entries_count_as_work():
-    cpio = build_cpio([(f"./d{i}", None) for i in range(5000)])
-    got = list(macpkg.cpio_members(cpio, "Payload", Budget(Limits(max_work_bytes=100_000))))
-    assert got and got[-1].note.startswith("Payload: stopped after unpacking")
 
 
 def test_budget_is_shared_with_the_rest_of_the_scan():
@@ -164,17 +156,6 @@ def test_member_data_past_the_end_and_unknown_methods():
     assert names(odd) == [("a", "stored with an unknown method (application/x-made-up), not unpacked")]
     bad = build_xar({"a": b"x" * 100}, encodings={"a": "application/x-bzip2-but-not-really"})
     assert names(bad)[0][1].startswith("unreadable")
-
-
-def test_damaged_cpio():
-    cpio = build_cpio([("./a", b"hello"), ("./b", b"world")])
-    assert [(m.name, m.data or m.note) for m in macpkg.cpio_members(cpio[:82], "P", Budget(Limits()))] == \
-        [("P/a", "cut off")]
-    broken = cpio[:76 + 4 + 5] + b"XXXXXX" + cpio[76 + 4 + 5 + 6:]
-    got = [(m.name, m.data or m.note) for m in macpkg.cpio_members(broken, "P", Budget(Limits()))]
-    assert got == [("P/a", b"hello"), ("P/", "damaged cpio header, the rest is not unpacked")]
-    assert [m.note for m in macpkg.cpio_members(b"garbage", "P", Budget(Limits()))] == \
-        ["not a cpio archive, not unpacked"]
 
 
 def test_fuzzed_packages_never_crash():

@@ -2,6 +2,7 @@
 import pytest
 
 from zscan import libarchive, msi
+from zscan.archives import Budget, Limits, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -39,6 +40,16 @@ def test_cabinet_members_are_scanned(scanner, tmp_path):
     assert rep.file_type == "cab"
     assert [p.replace("\\", "/") for p in paths(rep)] == ["readme.txt", "tools/e.com"]
     assert rep.verdict == "malicious"
+
+
+@needs_cab
+@pytest.mark.parametrize("limits, cut", [(Limits(), 1000), (Limits(max_work_bytes=1000), 0)], ids=["damaged", "too much"])
+def test_names_in_a_cabinet_are_checked_where_unpacking_stops(limits, cut):
+    cab = build_cab({"readme.txt": b"hello", "data.bin": bytes(3000), "..\\..\\Startup\\evil.exe": b"MZ"})
+    members = list(iter_members(cab[:len(cab) - cut], "cab", Budget(limits)))
+    assert members[0].data == b"hello" and not members[0].note
+    assert [m.name.replace("\\", "/") for m in members if m.name][1:] == ["data.bin", "../../Startup/evil.exe"]
+    assert members[-1].data is None and "Windows cabinet unpacking stopped: " in " ".join(m.note or "" for m in members)
 
 
 @needs_cab

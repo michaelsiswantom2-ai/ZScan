@@ -34,6 +34,7 @@ from typing import Iterator, NamedTuple
 
 from . import analysis, media, npm, pytar, rar, zips
 from .archives import Budget, Member, too_large
+from .links import Link
 from .names import short, split
 from .zips import PARTLY
 
@@ -204,7 +205,7 @@ class _Pax:
     def __init__(self, lines: list, bad: bool = False, odd: bool = False, cut: bytes | None = None):
         self.lines, self.bad, self.odd = lines, bad, odd
         self.get = dict(lines).get
-        self.path = self.get(b"path", b"")
+        self.path, self.target = self.get(b"path", b""), self.get(b"linkpath", b"")
         self.name = _cut(self.get(b"GNU.sparse.name", b"")) or _cut(self.path)
         self.size = self._last(b"size")
         self.real = self._last(b"GNU.sparse.size", b"GNU.sparse.realsize")      # that of a file with holes
@@ -263,7 +264,7 @@ def _pax(body: bytes) -> _Pax:
         if body[end - 1] != 10:
             bad, cut = True, value if key == b"size" else None
             break
-        if key in (b"path", b"size") or key.startswith(b"GNU.sparse"):
+        if key in (b"path", b"linkpath", b"size") or key.startswith(b"GNU.sparse"):
             lines.append((key, value))
         at = end
     return _Pax(lines, bad, at < len(body), cut)        # for libarchive a zero makes no sense there either
@@ -285,6 +286,7 @@ class _Told(NamedTuple):
     """What the headers in front of a file say about it."""
     long: bytes = b""               # GNU tar's long name, by its size,
     gnus: bytes = b""               # and up to the end of the block, as GNU tar itself reads it
+    targets: tuple[bytes, ...] = ()     # its long target of a link, read in both ways
     own: _Pax | None = None
     all: _Pax | None = None         # what a pax header says about all files that follow. Only GNU tar minds that,
     every: _Pax | None = None       # and goes by both of them
@@ -330,6 +332,19 @@ def _names(head: _Head, told: _Told) -> list[str]:
     return [raw.decode("utf-8", "replace") for raw in found]
 
 
+def _targets(head: _Head, told: _Told) -> list[str]:
+    """What programs take for the target of a link. For libarchive also what is no link by its kind is a hard one, if a
+    header in front of it gives a target."""
+    own = told.own.target if told.own else b""
+    found = [*told.targets, own]
+    if head.kind in (b"1", b"2"):
+        found += [pax.target for pax in (told.every, told.all) if pax]
+        if not (any(told.targets) and len(told.targets[0]) < 16384) and \
+                (not own or b"\0" in own or told.own.odd):       # this is also set if a line makes no sense
+            found.append(head.block[157:257])
+    return [raw.decode("utf-8", "replace") for raw in dict.fromkeys(map(_cut, found)) if raw]
+
+
 def _sizes(head: _Head, told: _Told) -> tuple[int, ...]:
     """What programs take for the size of an entry, first what most of them do. None if it can't be read."""
     own, every = told.own, told.every
@@ -353,12 +368,13 @@ def _in_order(parts: tuple) -> bool:
 # ---------------------------------------------------------------- from header to header
 
 class Tar:
-    """The files that programs find in an archive. differs: some don't find a file that others do. odd: what else
-    is unusual about it. stopped: why some of it isn't read."""
+    """The files and links that programs find in an archive. differs: some don't find a file that others do. odd: what
+    else is unusual about it. stopped: why some of it isn't read."""
 
     def __init__(self, data: bytes):
         self.data, self.left = data, WORK
         self.files: dict[File, None] = {}
+        self.links: dict[Link, None] = {}
         self.odd: dict[str, None] = {}
         self.stopped = ""
         self.others: list[tuple[int, int]] = []     # where something else stands than files, and where that ends
@@ -478,10 +494,10 @@ class Tar:
         start = at + BLOCK
         for size in head.sizes:
             more = {}
-            if head.kind == b"L":
+            if head.kind in (b"L", b"K"):
                 name = _cut(self.data[start:start + _blocks(min(size, MAX_NAME))])
-                more = {"long": name[:size], "gnus": name}
-            elif head.kind != b"K":
+                more = {"long": name[:size], "gnus": name} if head.kind == b"L" else {"targets": (name[:size], name)}
+            else:
                 self._pax = True
                 body = self.data[start:start + min(size, MAX_PAX)]
                 if size > MAX_PAX:
@@ -498,7 +514,8 @@ class Tar:
     def _entry(self, at: int, head: _Head, told: _Told, way: int) -> Iterator[tuple[int, _Told, int]]:
         """A file, link or folder."""
         names, kind, sizes = _names(head, told), head.kind, _sizes(head, told)
-        self._spend(4 * sum(map(len, {*names})))
+        targets = _targets(head, told)
+        self._spend(4 * sum(map(len, {*names, *targets})))
         if not sizes:
             return
         if way == BEHIND:
@@ -508,13 +525,20 @@ class Tar:
         if told.all and told.all.holes or told.own and told.own.holes and not (
                 told.own.usual and kind == b"0" and head.mark[:6] == b"ustar\0" and not head.stars):
             self._mix(names[0])
+        if kind == b"2":                                        # 7-Zip takes the contents for the target
+            targets += [_cut(self.data[at + BLOCK:at + BLOCK + size]).decode("utf-8", "replace")
+                        for size in sizes if size < TARGET]
+        for target in dict.fromkeys(filter(None, targets)):
+            self.links.update((Link(name, target, kind != b"2"), None) for name in names)
+        if targets and kind not in (b"1", b"2"):                # it is one file with its target: both get its contents
+            names = [names[0], *targets, *names[1:]]
         if kind == b"D":                                        # a folder, with a list of what is in it. Python makes a
             ends = [at + BLOCK + _blocks(size) for size in sizes]                                   # file of that
             self._forks += [_Fork(min(end, ends[0]), max(end, ends[0]), names[0], SURE) for end in ends[1:]]
             for size in filter(None, sizes):
                 self._add(names, at + BLOCK, size)
         elif kind in EMPTY or kind == b"V":
-            ends = self._empty(at, head, names, sizes, bool(told.own) and told.own.size is not None)
+            ends = self._empty(at, head, names, targets, sizes, bool(told.own) and told.own.size is not None)
         else:
             ends = self._file(at, head, told, names, sizes)
         for end in ends:
@@ -525,7 +549,7 @@ class Tar:
     def _add(self, names: list, *where) -> None:
         self.files[File(tuple(dict.fromkeys(name.rstrip("/") for name in names)), *where)] = None
 
-    def _empty(self, at: int, head: _Head, names: list, sizes: tuple, given: bool) -> list[int]:
+    def _empty(self, at: int, head: _Head, names: list, targets: list, sizes: tuple, given: bool) -> list[int]:
         """What should have no contents: a link, folder, device or pipe. If its header gives a size all the same, some
         programs pass over so much, and others read on right behind the header. The place for most comes first."""
         body, kind = at + BLOCK, head.kind
@@ -538,11 +562,9 @@ class Tar:
                 kind == b"2" and size == len(target)
             if end > body and not usual:
                 self._forks.append(_Fork(body, end, names[0], CARELESS))
-            if kind == b"1" and target and not usual:       # it is one file with its target: both get these contents
-                names = [*names, target.decode("utf-8", "replace")]
             if kind != b"5":
-                self._unexpected(names, body, size, not usual if kind != b"2" else
-                                 size >= TARGET or end > len(self.data) or not target)
+                self._unexpected([*names, *targets] if kind == b"1" and not usual else names, body, size, not usual
+                                 if kind != b"2" else size >= TARGET or end > len(self.data) or not target)
         return [*ends, body] if given or kind == b"V" else [body, *ends]
 
     def _unexpected(self, names: list, body: int, size: int, unpacked: bool) -> None:
@@ -715,8 +737,10 @@ class Tar:
         places, new, other = {start for start, _ in known}, {}, ""
         for program, read in (("npm", npm.files), ("Python", pytar.files)):
             self.left, last = WORK, {}
+            files, links = read(self.data, self._spend)
+            self.links.update((Link(*link), None) for link in links)
             # In the order of their places, as they can be there many times: no row of zeros is gone through twice then.
-            for name, start, size, parts in sorted(read(self.data, self._spend), key=itemgetter(1)):
+            for name, start, size, parts in sorted(files, key=itemgetter(1)):
                 if parts and not self._spend(100 * len(parts)):
                     break
                 name, place = name.rstrip("/"), where(start, size, parts)
@@ -818,6 +842,11 @@ def members(data: bytes, budget: Budget) -> Iterator[Member]:
             # The ending of a name can decide what a file is, so it is scanned once more under this one.
             again = split(other).ending != split(name).ending and member.data is not None and budget.take(size)
             yield Member(other, member.data if again else None, damage=member.damage if again else "")
+    links = list(archive.links)
+    if len(links) > lim.max_members:
+        yield Member("", note=f"only the first {lim.max_members} of {len(links)} links followed")
+    for link in links[:lim.max_members]:
+        yield Member(link.name, link=link)
     for kind, start, end in archive.hidden():
         size, words = end - start, analysis.PROGRAM_WORDS.get(kind, kind)
         if kind in HIDES:
