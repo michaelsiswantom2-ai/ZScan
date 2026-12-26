@@ -18,6 +18,12 @@ def test_parse():
     assert motw.parse("nothing here") is None
 
 
+@pytest.mark.parametrize("zone", ["--3", "\N{SUPERSCRIPT THREE}", "3" * 5000, "", "3.0"])
+def test_zones_that_are_no_numbers(zone):
+    """Whoever makes a file can write anything into this stream."""
+    assert motw.parse(f"ZoneId={zone}\nHostUrl=https://192.0.2.1/a\n") == {"downloaded_from": "https://192.0.2.1/a"}
+
+
 def test_never_reads_colon_names_elsewhere(tmp_path):
     if sys.platform == "win32":
         pytest.skip("Windows reads the real stream")

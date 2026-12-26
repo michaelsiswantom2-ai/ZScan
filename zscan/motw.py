@@ -8,6 +8,7 @@ nothing is changed, and only on Windows (elsewhere a name with a colon would be 
 """
 from __future__ import annotations
 
+import re
 import sys
 
 ZONES = {0: "this computer", 1: "local intranet", 2: "trusted sites", 3: "internet", 4: "restricted sites"}
@@ -22,7 +23,7 @@ def parse(text: str) -> dict | None:
         if not sep:
             continue
         key, value = key.strip().lower(), value.strip()
-        if key == "zoneid" and value.lstrip("-").isdigit():
+        if key == "zoneid" and re.fullmatch(r"-?[0-9]{1,9}", value):
             out["zone"] = ZONES.get(int(value), f"zone {value}")
         elif key == "hosturl" and value:
             out["downloaded_from"] = value[:500]

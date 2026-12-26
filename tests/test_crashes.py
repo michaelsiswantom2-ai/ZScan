@@ -2,15 +2,16 @@
 whole-drive scan: that file is named, everything else is still scanned."""
 import json
 from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
 
 import pytest
 
 import zscan.scanner as scanner_mod
 from zscan.cli import main
-from zscan.scanner import CRASHED, Scanner, WorkerCrashed
+from zscan.scanner import CHECK_FAILED, CRASHED, Scanner, WorkerCrashed
 from zscan.yara_engine import YaraEngine
 
-from samples import EICAR
+from samples import EICAR, make_zip
 
 CRASH_ON = "ZSCAN_TEST_CRASH_ON"     # workers exit abruptly on files whose name contains this
 
@@ -34,6 +35,40 @@ def test_the_crashing_file_is_named_and_the_rest_is_scanned(tree, monkeypatch):
     crashed = [r for r in reports if r.error]
     assert [r.path for r in crashed] == [str(tree / "b-boom.bin")] and crashed[0].error == CRASHED
     assert next(r for r in reports if r.path.endswith("eicar.com")).verdict == "malicious"
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("name", ["_intel", "_roll_up", "_with_origin"])
+def test_an_error_after_the_checks_does_not_end_the_scan(tree, monkeypatch, name, jobs):
+    """These run in the main process, however many others there are."""
+    def fail(*_args):
+        raise ValueError("made to fail")
+    (tree / "e.zip").write_bytes(make_zip({"eicar.com": EICAR}))
+    monkeypatch.setattr(Scanner, name, fail)
+    reports = {r.path: r for r in Scanner(YaraEngine(community=False)).scan_many(sorted(tree.iterdir()), jobs)}
+    assert len(reports) == len(list(tree.iterdir()))
+    assert reports[str(tree / "eicar.com")].verdict == "malicious"
+    note, = reports[str(tree / "e.zip")].unscanned
+    assert note.startswith(CHECK_FAILED) and "ValueError: made to fail" in note
+
+
+def test_an_error_while_reading_does_not_end_the_scan(tree, monkeypatch):
+    read = scanner_mod.read_regular_file
+
+    def fail(path, most):
+        if path.name == "b-boom.bin":
+            raise MemoryError
+        return read(path, most)
+    monkeypatch.setattr(scanner_mod, "read_regular_file", fail)
+    paths = sorted(tree.iterdir())
+    reports = list(Scanner(YaraEngine(community=False)).scan_many(paths))
+    assert [r.path for r in reports] == [str(p) for p in paths]
+    assert [(r.path, r.verdict) for r in reports if r.error] == [(str(tree / "b-boom.bin"), "error")]
+
+
+def test_a_name_that_no_file_can_have():
+    rep = Scanner(YaraEngine(community=False)).scan_file(Path("a\0b"))
+    assert rep.error.startswith("cannot read: ")
 
 
 def test_crashed_files_are_listed_in_the_report(tree, monkeypatch, capsys):

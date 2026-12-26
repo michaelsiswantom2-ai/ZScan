@@ -234,9 +234,13 @@ def build_elf(*, bits=64, big=False, load_flags=5, entry=None, text=None, import
     return bytes(out)
 
 
-def make_tar(files):
+def make_tar(files, links=None):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            t.addfile(info)
         for name, data in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)

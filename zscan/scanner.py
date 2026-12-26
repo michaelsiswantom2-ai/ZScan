@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import itertools
 import multiprocessing
 import os
 import re
 import stat
+import traceback
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
                msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, rar, regfile,
@@ -251,6 +253,41 @@ def onenote_findings(rep: FileReport) -> list:
     return []
 
 
+class _Checks:
+    """Runs the checks of one file. One that fails, perhaps on a file made for that, is noted in the report: it must
+    neither end the scan nor hide what the others find."""
+
+    def __init__(self, rep: FileReport):
+        self.rep = rep
+
+    def __call__(self, check: Callable, *args) -> None:
+        """Adds what it finds, and what it says that it could not look at, to the report."""
+        found = self.get(check, *args, otherwise=[])
+        found, notes = found if isinstance(found, tuple) else (found, [])
+        self.rep.findings += found
+        self.rep.unscanned += notes
+
+    def get(self, check: Callable, *args, otherwise=None):
+        """What it gives."""
+        try:
+            return check(*args)
+        except Exception as e:  # noqa: BLE001 - whatever it is
+            self._note(e)
+            return otherwise
+
+    def each(self, items: Iterator) -> Iterator:
+        """All of them, up to where getting the next one fails."""
+        try:
+            yield from items
+        except Exception as e:  # noqa: BLE001 - whatever it is
+            self._note(e)
+
+    def _note(self, e: Exception) -> None:
+        places = [f"{frame.f_globals.get('__name__')}.{frame.f_code.co_name}" for frame, _ in traceback.walk_tb(e.__traceback__)]
+        where = [place.partition(".")[2] for place in places if place.startswith("zscan.")][-1]
+        self.rep.unscanned.append(f"{CHECK_FAILED} ({where}: {type(e).__name__}: {str(e)[:100]})")
+
+
 class Scanner:
     """Two phases, so the slow part can run in worker processes:
 
@@ -291,14 +328,15 @@ class Scanner:
                 rep.skipped = f"larger than {self.max_bytes // (1024 * 1024)} MiB"
                 return rep
             data = read_regular_file(path, self.max_bytes)
-        except OSError as e:
-            rep.error = f"cannot read: {e.strerror or e}"
+        except (OSError, ValueError) as e:              # ValueError: a name that no file can have
+            rep.error = f"cannot read: {getattr(e, 'strerror', None) or e}"
             return rep
         rep = self.analyze_bytes(data, str(path), Budget(self.limits), depth=0)
+        check = _Checks(rep)
         if not rep.skipped:
-            rep.findings += file_names.on_disk(path.name, rep.file_type, data)
+            check(file_names.on_disk, path.name, rep.file_type, data)
         if self.signatures and not rep.skipped and rep.file_type not in CONTAINER_TYPES:
-            self._signature_check(rep, path, data)
+            check.get(self._signature_check, rep, path, data)
         return rep
 
     def _signature_check(self, rep: FileReport, path: Path, data: bytes = b"") -> None:
@@ -345,26 +383,28 @@ class Scanner:
 
     def analyze_bytes(self, data: bytes, display: str, budget: Budget, depth: int) -> FileReport:
         rep = FileReport(path=display, size=len(data))
+        _Checks(rep).get(self._analyze, rep, data, budget, depth)
+        return rep
+
+    def _analyze(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         rep.hashes = analysis.hashes(data)
         if rep.hashes["sha256"] in self.own_hashes:
             rep.skipped = OWN_FILE
-            return rep
+            return
+        check, display = _Checks(rep), rep.path
         rep.entropy = round(analysis.shannon_entropy(data), 3)
-        rep.file_type = analysis.detect_type(data)
+        rep.file_type = check.get(analysis.detect_type, data, otherwise="data")
         # Saved mail is opened like an archive; an Outlook item keeps its type ("ole"), so the
         # document checks still run on it.
-        mail_kind = mail.kind(data, rep.file_type)
+        mail_kind = check.get(mail.kind, data, rep.file_type)
         if mail_kind in mail.TYPES:
             rep.file_type = mail_kind
         if rep.file_type == "text" and depth > 0:
-            rep.script_kind = analysis.script_kind(data)
+            rep.script_kind = check.get(analysis.script_kind, data, otherwise="")
 
-        f = rep.findings
-        f += file_names.posing(display, rep.file_type)
-        found, notes = self.yara.scan(data)
-        f += found
-        rep.unscanned += notes
-        extra = analysis.appended_data(data) if self.unpack and rep.file_type == "pe" else None
+        check(file_names.posing, display, rep.file_type)
+        check(self.yara.scan, data)
+        extra = check.get(analysis.appended_data, data) if self.unpack and rep.file_type == "pe" else None
         # A zip archive with something in front of it, which Office repairs in a document, a RAR
         # archive, which WinRAR opens like any other, or a tar archive, which 7-Zip opens. A script,
         # page or other archive may stand there, so that is scanned like one of the archive's files,
@@ -373,25 +413,25 @@ class Scanner:
         packed = ""                 # its kind, if it can be read
         locked = 3                  # how much it counts that it needs a password
         loose = rep.file_type in ("text", "script", "data")
-        front = data[:zips.lead(data)] if loose else b""
+        front = data[:check.get(zips.lead, data, otherwise=0)] if loose else b""
         if rep.file_type == "zip" or front:
             try:
                 archive, packed = zips.open(data), "zip"
                 members = iter_members(archive, packed, budget)
             except Exception as e:  # noqa: BLE001 - nothing in it can be read
                 members = iter([Member("", note=f"unreadable zip: {type(e).__name__}: {e}")])
-        elif loose and (front := data[:rar.lead(data)]):
+        elif loose and (front := data[:check.get(rar.lead, data, otherwise=0)]):
             packed = "rar"
             members = iter_members(data, packed, budget)
             # Disk images, caches and git's pack files have archives somewhere inside, locked ones too.
-            locked = 3 if file_names.for_winrar(display) else 1
-        elif loose and not tar.starts(data) and (front := data[:tar.lead(data)]):
+            locked = 3 if check.get(file_names.for_winrar, display) else 1
+        elif loose and not check.get(tar.starts, data) and (front := data[:check.get(tar.lead, data, otherwise=0)]):
             packed = "tar"
             members = iter_members(data, packed, budget)
         if front.strip() and (analysis.detect_type(front) in ("text", "script") or rar.lead(front) or tar.lead(front)):
             members = itertools.chain([Member(FRONT, front)], members)
             locked = 3              # a script can open it
-        bundle = pyinstaller.find(data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
+        bundle = check.get(pyinstaller.find, data) if self.unpack and rep.file_type in ("pe", "elf", "macho") else None
         if bundle is not None:
             extra = analysis.Appended(bundle.start, bundle.end, "pyinstaller",
                                       signed=extra is not None and extra.signed and bundle.start >= extra.start)
@@ -400,62 +440,59 @@ class Scanner:
         # chance, so skip compressed or encrypted content, and containers whose members
         # are scanned on their own once unpacked (for a self-extracting archive, that part).
         # Not if the name makes it a script that runs all the same.
-        skip_strings = not file_names.runs_in_anything(display) and (
+        skip_strings = not check.get(file_names.runs_in_anything, display) and (
             rep.size > 4096 and rep.entropy > 7.2
             or self.unpack and (rep.file_type in CONTAINER_TYPES or mail_kind == "msg"))
-        strings = [] if skip_strings else analysis.string_findings(data[:extra.start] if sfx else data)
+        strings = [] if skip_strings else check.get(analysis.string_findings, data[:extra.start] if sfx else data, otherwise=[])
         if rep.file_type in BINARY_TYPES or rep.file_type in DATA_TYPES:
             # Compiled programs embed lots of harmless text (help strings, docs, e.g. Go tools
             # mention Invoke-Expression), and so do binary data files such as databases and
             # caches (Windows' WMI repository names the Run key), so string hits count less.
             for s in strings:
                 s.severity = max(1, s.severity - 1)
-        f += strings
+        rep.findings += strings
         if rep.file_type in ("text", "script") and not skip_strings:
-            f += obfuscation.findings(data)
+            check(obfuscation.findings, data)
         macros = None
         if rep.file_type == "ole":
-            macros = documents.extract_vba(data)
-            f += documents.macro_findings(macros.modules)
-            f += excel.xls_findings(data)
-            f += fields.doc_findings(data)
-            rep.unscanned += macros.notes
+            macros = check.get(documents.extract_vba, data)
+            if macros is not None:
+                check(documents.macro_findings, macros.modules)
+                rep.unscanned += macros.notes
+            check(excel.xls_findings, data)
+            check(fields.doc_findings, data)
         elif archive is not None:
-            f += zip_findings(archive, display)
-            f += documents.ooxml_findings(archive)
-            found, notes = apk.check(archive)
-            f += found
-            rep.unscanned += notes
+            check(zip_findings, archive, display)
+            check(documents.ooxml_findings, archive)
+            check(apk.check, archive)
         elif rep.file_type == "rtf":
-            f += documents.rtf_findings(data)
+            check(documents.rtf_findings, data)
         elif rep.file_type == "lnk":
-            f += lnk.lnk_findings(data, display)
+            check(lnk.lnk_findings, data, display)
         if rep.file_type in TEXT_OR_DATA and rep.size <= shellfiles.MAX_SIZE:
-            f += shellfiles.findings(data)
+            check(shellfiles.findings, data)
         if rep.file_type in TEXT_OR_DATA and rep.size <= msc.MAX_SIZE:
-            f += msc.findings(data)
+            check(msc.findings, data)
         if rep.file_type in ("text", "script"):
-            f += packages.findings(rep.path, data)
+            check(packages.findings, rep.path, data)
         if rep.file_type in TEXT_OR_DATA and rep.size <= regfile.MAX_SIZE:
-            f += regfile.findings(data)
+            check(regfile.findings, data)
         if (rep.file_type == "text" or rep.file_type in DATA_TYPES) and rep.size <= launchd.MAX_SIZE:
-            f += launchd.findings(data)
-        if rep.file_type in TEXT_OR_DATA and fields.is_word_xml(data):
-            f += fields.word_xml_findings(data)
+            check(launchd.findings, data)
+        if rep.file_type in TEXT_OR_DATA and check.get(fields.is_word_xml, data):
+            check(fields.word_xml_findings, data)
         if rep.file_type not in ("zip", "ole"):         # Excel goes by a file's name for the rest, not by its type
-            f += dde.findings(display, data)
-            if dde.is_sylk(data):
-                f += excel.sylk_findings(data)
-        if rep.file_type in ("text", "script") and phishing.is_page(data):
-            f += phishing.findings(data)
+            check(dde.findings, display, data)
+            if check.get(dde.is_sylk, data):
+                check(excel.sylk_findings, data)
+        if rep.file_type in ("text", "script") and check.get(phishing.is_page, data):
+            check(phishing.findings, data)
         if rep.file_type == "pe":
-            f += analysis.pe_findings(data)
+            check(analysis.pe_findings, data)
         elif rep.file_type == "elf":
-            f += elf_findings(data)
+            check(elf_findings, data)
         elif rep.file_type in ("macho", "macho-fat"):
-            found, notes = macho.findings(data)
-            f += found
-            rep.unscanned += notes
+            check(macho.findings, data)
         # Whole-file entropy matters mostly for executables; compressed formats
         # (zip, gzip, pdf streams, pictures, sound and video) are naturally near 8.0.
         # A self-extracting archive or PyInstaller bundle is compressed by design and its files are
@@ -466,69 +503,68 @@ class Scanner:
         elif self.unpack and (archive is not None or front):
             entropy = round(analysis.shannon_entropy(front), 3) if len(front) > 4096 else 0
         elif rep.file_type == "elf" and rep.entropy > 7.5:
-            entropy = round(elf.entropy(data), 3)
+            entropy = round(check.get(elf.entropy, data, otherwise=0), 3)
         else:
             entropy = rep.entropy
         if entropy > 7.5 and rep.size > 4096 and rep.file_type in ("pe", "elf", "macho", "macho-fat", "data", "script"):
-            f.append(Finding("entropy", "Very high file entropy", 2,
-                             f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
+            rep.findings.append(Finding("entropy", "Very high file entropy", 2,
+                                        f"{entropy} bits/byte (encrypted or packed content?)", group=PACKING))
 
         if self.ml is not None:
-            self._ml_check(rep, data)
+            check.get(self._ml_check, rep, data)
 
         if self.unpack:
             if members is not None:
-                self._unpack(rep, data if archive is None else archive, budget, depth, packed, members, locked)
+                check.get(self._unpack, rep, data if archive is None else archive, budget, depth, packed, members, locked)
             elif rep.file_type in ARCHIVE_TYPES:
                 if rep.file_type in mail.TYPES:
-                    self._mail(rep, data, budget, depth, rep.file_type)
+                    check.get(self._mail, rep, data, budget, depth, rep.file_type)
                 elif rep.file_type == pdf.TYPE:
-                    self._pdf(rep, data, budget, depth)
+                    check.get(self._pdf, rep, data, budget, depth)
                 else:
-                    self._unpack(rep, data, budget, depth)
+                    check.get(self._unpack, rep, data, budget, depth)
                 if rep.file_type == "iso":
-                    rep.findings += disk_image_findings(rep, len(data))
+                    check(disk_image_findings, rep, len(data))
                 elif rep.file_type == "onenote":
-                    rep.findings += onenote_findings(rep)
+                    check(onenote_findings, rep)
                 elif rep.file_type == "chm":
-                    rep.findings += chm.chm_findings(data)
+                    check(chm.chm_findings, data)
                 elif rep.file_type == "xar":
-                    rep.findings += macpkg.package_findings(data)
+                    check(macpkg.package_findings, data)
             elif rep.file_type in UNSUPPORTED_ARCHIVES:
                 rep.unscanned.append(f"{UNSUPPORTED_ARCHIVES[rep.file_type]} archive: "
                                      "contents not scanned (format not supported)")
             elif extra is not None:
-                self._appended(rep, data, extra, budget, depth)
+                check.get(self._appended, rep, data, extra, budget, depth)
             elif rep.file_type in media.TYPES:
-                self._media(rep, data, budget, depth)
-            if rep.file_type != "tar" and tar.starts(data):
+                check.get(self._media, rep, data, budget, depth)
+            if rep.file_type != "tar" and check.get(tar.starts, data):
                 chance = rep.file_type == "text" and data[257:262] != b"ustar"      # a number in the right place
                 rep.findings.append(Finding("archive", TWO_KINDS, 1 if chance else 3, "programs that open tar archives "
                                             f"show the files in it, others take it for: {rep.file_type}"))
-                self._unpack(rep, data, budget, depth, kind="tar")
+                check.get(self._unpack, rep, data, budget, depth, "tar")
             if rep.file_type == "ole":
-                self._office(rep, data, budget, depth)
-            if rep.file_type == "ole" and msi.is_msi(data):
+                check.get(self._office, rep, data, budget, depth)
+            if rep.file_type == "ole" and check.get(msi.is_msi, data):
                 # Installer package: its cabinets and the scripts and programs of its custom actions.
                 rep.findings.append(Finding("document", "Windows Installer package", 1))
-                rep.findings += msi.action_findings(msi.custom_actions(data))
-                self._unpack(rep, data, budget, depth, kind="msi")
+                check(msi.action_findings, check.get(msi.custom_actions, data, otherwise=[]))
+                check.get(self._unpack, rep, data, budget, depth, "msi")
             if mail_kind == "msg":
-                self._mail(rep, data, budget, depth, "msg")
-            if rep.file_type in ("text", "script") and smuggling.has_script(data):
-                self._smuggled(rep, data, budget, depth)
-            if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and scriptlet.is_scriptlet(data):
-                self._scriptlet(rep, data, budget, depth)
+                check.get(self._mail, rep, data, budget, depth, "msg")
+            if rep.file_type in ("text", "script") and check.get(smuggling.has_script, data):
+                check.get(self._smuggled, rep, data, budget, depth)
+            if rep.file_type in ("text", "script") and rep.size <= scriptlet.MAX_SIZE and check.get(scriptlet.is_scriptlet, data):
+                check.get(self._scriptlet, rep, data, budget, depth)
             if rep.file_type in TEXT_OR_DATA and rep.size <= wmi.MAX_SIZE:
-                self._mof(rep, data, budget, depth)
+                check.get(self._mof, rep, data, budget, depth)
             if macros is not None:
                 # The macro source, decompressed, gets the same checks as any script.
                 for name, source in macros.modules:
                     rep.children.append(self.analyze_bytes(source, f"{rep.path}{ARCHIVE_SEP}{name}",
                                                            budget, depth + 1))
         if rep.file_type in ("ole", "rtf") and mail_kind != "msg":     # mail.py takes out what an Outlook item carries
-            self._objects(rep, data, budget, depth)
-        return rep
+            check.get(self._objects, rep, data, budget, depth)
 
     def _mail(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str) -> None:
         """A saved message or mailbox: its bodies and attachments, then what it carries as a whole."""
@@ -546,17 +582,17 @@ class Scanner:
         """An encrypted Office document, decrypted when it opens with Excel's built-in password or
         one the message gives. What it decrypts to is the document itself, so it is scanned at the
         same depth; an .xls has its decrypted records read here."""
-        doc = officecrypt.Encrypted(data)
+        doc, check = officecrypt.Encrypted(data), _Checks(rep)
         if doc.kind is None:
             return
-        for m in doc.members(budget):
+        for m in check.each(doc.members(budget)):
             if analysis.detect_type(m.data) == "ole":
                 # Not what Office opens: an OLE file in one counts as a level of nesting, as in archives.
                 self._unpack(rep, data, budget, depth, members=iter([m]))
             else:
                 rep.children.append(self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{m.name}", budget, depth))
         if doc.workbook is not None:
-            rep.findings += excel.biff_findings([doc.workbook], decrypted=True)
+            check(functools.partial(excel.biff_findings, decrypted=True), [doc.workbook])
         rep.findings += doc.found
         rep.unscanned += doc.notes
 
@@ -566,7 +602,7 @@ class Scanner:
         of nesting; Equation Editor data is checked even when nothing is unpacked."""
         objects = oleobjects.Objects(data, rep.file_type)
         nested = []
-        for m in objects.members(budget):
+        for m in _Checks(rep).each(objects.members(budget)):
             if not self.unpack:
                 continue
             if m.data is None:
@@ -583,12 +619,7 @@ class Scanner:
 
     def _media(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """A picture, sound, video or font: the programs and archives hidden in it."""
-        try:
-            look = media.Media(data, rep.file_type)
-        except Exception as e:  # noqa: BLE001 - a hostile file must not stop the scan
-            rep.unscanned.append(f"{media.TYPES[rep.file_type]} unreadable ({type(e).__name__}): "
-                                 "not checked for hidden programs")
-            return
+        look = media.Media(data, rep.file_type)
         if look.hidden:
             self._unpack(rep, data, budget, depth, members=look.members(budget))
         rep.findings += look.found
@@ -597,7 +628,7 @@ class Scanner:
     def _smuggled(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """Files a web page carries as base64 for its script to save (HTML smuggling)."""
         found = smuggling.payloads(data)
-        rep.findings += smuggling.findings(data, found)
+        _Checks(rep)(smuggling.findings, data, found)
         for i, (kind, raw) in enumerate(found, 1):
             name = f"{rep.path}{ARCHIVE_SEP}{smuggling.member_name(i, kind)}"
             if depth >= self.limits.max_depth or not budget.take(len(raw)):
@@ -608,7 +639,7 @@ class Scanner:
     def _scriptlet(self, rep: FileReport, data: bytes, budget: Budget, depth: int) -> None:
         """A Windows Script Component: its script blocks are scanned as scripts."""
         found = scriptlet.scripts(data)
-        rep.findings += scriptlet.findings(data, found)
+        _Checks(rep)(scriptlet.findings, data, found)
         for i, (lang, code) in enumerate(found, 1):
             raw = code.encode("utf-8")
             name = scriptlet.member_name(i, lang)
@@ -692,7 +723,8 @@ class Scanner:
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
         encrypted, opened, skipped, names, streams, damaged, links = [], [], [], [], [], [], []
-        for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
+        check = _Checks(rep)
+        for m in check.each(members if members is not None else iter_members(data, kind or rep.file_type, budget)):
             if m.finding is not None:
                 rep.findings.append(m.finding)
                 continue
@@ -743,13 +775,17 @@ class Scanner:
         others = {link.name: None for link in links}
         for name in names if others else ():
             others.pop(name, None)
-        judged = file_links.Links(links, names)
-        for severity, title, detail in file_names.tricks([*names, *others], streams) + judged.tricks():
+        tricks = check.get(file_names.tricks, [*names, *others], streams, otherwise=[])
+        judged = check.get(file_links.Links, links, names) if links else None
+        if judged is not None:
+            tricks += check.get(judged.tricks, otherwise=[])
+        for severity, title, detail in tricks:
             rep.findings.append(Finding("archive", title, severity, detail))
-        if links:
+        if judged is not None:
             count = Counter([*names, *(link.name for link in links if link.file), *(name for name, *_ in streams)])
-            skipped += self._aliases(rep, iter_members(data, kind or rep.file_type, budget), budget, depth,
-                                     {name: (count[name], others) for name, others in judged.aliases().items()})
+            aliases = {name: (count[name], others) for name, others in check.get(judged.aliases, otherwise={}).items()}
+            skipped += check.get(self._aliases, rep, iter_members(data, kind or rep.file_type, budget), budget, depth,
+                                 aliases, otherwise=[])
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:
             rep.unscanned.append(f"... and {len(skipped) - 10} more archive members not scanned")
@@ -813,14 +849,27 @@ class Scanner:
                                         5 if c.verdict == "malicious" else 3, c.path[len(rep.path) + 1:]))
 
     def scan_file(self, path: Path) -> FileReport:
-        return self._with_origin(self.finalize(self.analyze_file(path)))
+        return self._finished(self._analyzed(path))
+
+    def _analyzed(self, path: Path) -> FileReport:
+        """The first phase, with a report whatever happens: one bad file must not stop the whole scan."""
+        try:
+            return self.analyze_file(path)
+        except Exception as e:  # noqa: BLE001 - such as MemoryError
+            return _failed(path, f"internal error: {type(e).__name__}: {e}")
+
+    def _finished(self, rep: FileReport) -> FileReport:
+        """The second phase, and then what depends on the verdict."""
+        check = _Checks(rep)
+        check.get(self.finalize, rep)
+        check.get(self._with_origin, rep)
+        return rep
 
     @staticmethod
-    def _with_origin(rep: FileReport) -> FileReport:
+    def _with_origin(rep: FileReport) -> None:
         """For a flagged file, where it was downloaded from (Windows' Mark of the Web)."""
         if rep.verdict in ("suspicious", "malicious") and not rep.skipped:
             rep.origin = motw.read(rep.path)
-        return rep
 
     # ------------------------------------------------------------ trees
 
@@ -950,7 +999,7 @@ class Scanner:
                         ready[pos] = rep
                     pool = _new_pool(jobs, config)
                 while next_out in ready:       # hand results out in input order
-                    yield self._with_origin(self.finalize(ready.pop(next_out)))
+                    yield self._finished(ready.pop(next_out))
                     next_out += 1
         finally:
             pool.shutdown(wait=True, cancel_futures=True)   # also runs if the caller stops early (Ctrl-C)
@@ -960,6 +1009,7 @@ class WorkerCrashed(RuntimeError):
     """Scan workers keep dying even without a file to blame, so the scan cannot go on."""
 
 
+CHECK_FAILED = "a check failed"
 CRASHED = "a scan worker crashed on this file, so it was not scanned"
 # Tests only: a worker exits abruptly on files whose name contains this text ("*" means every
 # scan, including the start-up probe). Lets tests imitate a native crash without a real one.
@@ -1056,8 +1106,5 @@ def _worker_probe() -> bool:
 def _worker_scan(path: str) -> FileReport:
     if _CRASH_FOR_TESTS and (_CRASH_FOR_TESTS == "*" or _CRASH_FOR_TESTS in os.path.basename(path)):
         os._exit(70)
-    try:
-        return _WORKER.analyze_file(Path(path))
-    except Exception as e:  # noqa: BLE001 - one bad file must not stop the whole scan
-        return _failed(path, f"internal error: {type(e).__name__}: {e}")
+    return _WORKER._analyzed(Path(path))
 
