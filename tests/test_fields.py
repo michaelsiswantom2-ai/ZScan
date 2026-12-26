@@ -81,7 +81,8 @@ def test_any_namespace_prefix():
 
 
 @pytest.mark.parametrize("raw", ["<![CDATA[" + CMD + "]]>", "&#68;DEAUTO c:\\\\windows\\\\"
-                                 "system32\\\\cmd.exe &quot;/k calc.exe&quot;"])
+                                 "system32\\\\cmd.exe &quot;/k calc.exe&quot;",
+                                 CMD.replace("DDEAUTO", f"&#{'0' * 5000}68;DEAUTO").replace('"', "&quot;")])
 def test_instruction_text_in_cdata_or_character_references(raw):
     body = ('<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>' + raw + '</w:instrText></w:r>'
             '<w:r><w:fldChar w:fldCharType="end"/></w:r>')

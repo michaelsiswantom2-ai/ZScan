@@ -13,6 +13,7 @@ def test_character_references():
     assert xmltags.unescape("&#" + "0" * 5000 + "65;b") == "Ab"         # Python's own function fails on these
     assert xmltags.unescape("&#" + "0" * 5000 + "9" * 5000 + ";b") == "\ufffdb"
     assert xmltags.unescape("&#x" + "0" * 5000 + "41;b") == "Ab"
+    assert xmltags.unescape("&#" + "\u0663" * 12 + ";") == "&#" + "\u0663" * 12 + ";"         # digits, but not those of XML
 
 
 def test_without_sections():

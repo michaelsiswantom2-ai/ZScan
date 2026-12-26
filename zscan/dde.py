@@ -19,7 +19,6 @@ Excel's own formats are read in excel.py, Word's DDE fields in fields.py. Nothin
 from __future__ import annotations
 
 import functools
-import html
 import itertools
 import re
 from array import array
@@ -311,7 +310,7 @@ def _page_links(text: str, budget: Budget) -> Iterator[Link]:
         return
     for m in itertools.chain(_FMLA.finditer(text), _CELL.finditer(text)):
         formula = _TAG.sub("", m.group(m.lastindex or 1)[:MAX_FORMULA])
-        if _HINTED.search(formula) and _SIGNED.match(formula := html.unescape(formula).lstrip()):
+        if _HINTED.search(formula) and _SIGNED.match(formula := xmltags.unescape(formula).lstrip()):
             yield from references(formula, budget)
             if budget.left < 0:
                 return
@@ -329,7 +328,7 @@ _SOURCE = xmltags.Tags("dde-source|dde-connection-decl", "dde-application", "dde
 
 def _xml_links(xml: str, budget: Budget) -> Iterator[Link]:
     """The links in spreadsheets kept as XML, and in the XML parts of .xlsx and OpenDocument files."""
-    if not any(name in xml for name in _NAMESPACES) and not any(name in html.unescape(xml[:4096]) for name in _NAMESPACES):
+    if not any(name in xml for name in _NAMESPACES) and not any(name in xmltags.unescape(xml[:4096]) for name in _NAMESPACES):
         return
     if "dde-" in xml:
         for attrs in _SOURCE.find(xml, xmltags.ANY):                # OpenDocument's lists of links
@@ -341,7 +340,7 @@ def _xml_links(xml: str, budget: Budget) -> Iterator[Link]:
         return
     for m in itertools.chain(_FORMULA.finditer(xml), _REFERS_TO.finditer(xml)):
         if _HINTED.search(formula := m.group(m.lastindex)):
-            yield from references(html.unescape(formula[:MAX_FORMULA]), budget)
+            yield from references(xmltags.unescape(formula[:MAX_FORMULA]), budget)
             if budget.left < 0:
                 return
     pos = 0

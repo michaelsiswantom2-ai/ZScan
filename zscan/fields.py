@@ -20,7 +20,6 @@ stored with them.
 """
 from __future__ import annotations
 
-import html
 import re
 import struct
 from collections.abc import Iterable
@@ -163,7 +162,7 @@ def arguments(instruction: str) -> list[str]:
 # ---------------------------------------------------------------- Word 2007+ and Word XML
 
 _XML = re.compile(xmltags.start("fldChar|instrText|fldSimple|t") + r"|<!\[CDATA\[|<!--")
-_XML_TEXT = re.compile(r"<!\[CDATA\[(.*?)(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|&#?\w{1,32};|<[^<>]*>", re.S)
+_XML_TEXT = re.compile(r"<!\[CDATA\[(.*?)(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|&(?:\w{1,32}|#\w+);|<[^<>]*>", re.S)
 _WANTED = frozenset(("fldchartype", "dirty", "instr"))
 _UPDATE_FIELDS = xmltags.Tags("updateFields", "val")
 WORD_NAMESPACES = {"http://schemas.openxmlformats.org/wordprocessingml/2006/main",      # Office 2007 and later
@@ -181,7 +180,7 @@ def _xml_text(xml: str, start: int, end: int) -> str:
         if m.group(1) is not None:
             text += m.group(1)
         elif m.group(0).startswith("&"):
-            text += html.unescape(m.group(0))
+            text += xmltags.unescape(m.group(0))
         out.append(text)
         start = m.end()
         left -= len(text)

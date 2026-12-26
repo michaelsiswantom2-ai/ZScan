@@ -168,8 +168,9 @@ def test_null_characters_in_a_link(ext):
 
 def test_what_macro_sheets_call():
     sheet = b'<xm:macrosheet xmlns:xm="x"><f>exec(&quot;calc.exe&quot;)</f><f>CALL("u","URLDownloadToFileA&#40;","J")</f></xm:macrosheet>'
-    got = found(build_ooxml({"xl/macrosheets/sheet1.xml": sheet}))
-    assert got[CALLS].detail == "CALL, EXEC, URLDOWNLOADTOFILEA"
+    for data in (sheet, sheet.replace(b"&#40;", b"&#" + b"0" * 5000 + b"40;")):                  # more digits than Python reads
+        got = found(build_ooxml({"xl/macrosheets/sheet1.xml": data}))
+        assert got[CALLS].detail == "CALL, EXEC, URLDOWNLOADTOFILEA"
 
 
 def test_big_link_parts():

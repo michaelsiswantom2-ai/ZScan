@@ -272,6 +272,17 @@ def test_web_pages_named_xls(cell):
 
 # ---------------------------------------------------------------- XML spreadsheets and OpenDocument
 
+@pytest.mark.parametrize("name, data", [
+    ("a.xls", f"<table><tr><td>&#{'0' * 5000}61;cmd|'/c calc.exe'!A1</td></tr></table>"),
+    ("a.xls", f"<table><tr><td x:fmla=\"&#{'0' * 5000}61;cmd|'/c calc.exe'!A1\">0</td></tr></table>"),
+    ("a.xml", excel_2003_xml("", f"=cmd&#{'0' * 5000}124;'/c calc.exe'!A1")),
+    ("a.xml", sheet_xml(f"cmd&#{'0' * 5000}124;'/c calc.exe'!A1")),
+])
+def test_references_with_very_many_digits(name, data):
+    """Excel ignores the zeros in front. Python refuses to read a number with so many."""
+    assert links(data, name) == [("cmd", "/c calc.exe")]
+
+
 @pytest.mark.parametrize("data", [
     excel_2003_xml("cmd|/c calc.exe"),
     excel_2003_xml("", "=cmd|'/c calc.exe'!A1"), excel_2003_xml("", "=1+cmd&#x7C;&apos;/c calc.exe'!A1"),

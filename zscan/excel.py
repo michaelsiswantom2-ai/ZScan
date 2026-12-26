@@ -18,7 +18,6 @@ dde.py, which also reads the formulas in files that aren't zip or OLE.
 """
 from __future__ import annotations
 
-import html
 import io
 import itertools
 import re
@@ -346,7 +345,7 @@ def ooxml_findings(package) -> list[Finding]:
         for name in macros:
             sheet = package.read(name)
             if xmltags.IS_XML.match(sheet):
-                book.search(html.unescape(xmltags.decode(sheet)).encode("utf-8", "replace"))
+                book.search(xmltags.unescape(xmltags.decode(sheet)).encode("utf-8", "replace"))
     for name in links:
         for size in (LINK_START, None):         # a link is at the start, before what the cells of the other file held
             data, whole = package.start(name, size)

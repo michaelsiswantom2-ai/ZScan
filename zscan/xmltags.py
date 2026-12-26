@@ -19,7 +19,7 @@ _XMLNS = re.compile(rf"\bxmlns:({_NAME}){_VALUE}")
 _SPACE = re.compile(r"\s*")
 _SECTION = re.compile(r"<(?:!--|!\[CDATA\[|\?)")
 _SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
-_LONG = re.compile(r"&#0*(\d{8})\d*")
+_LONG = re.compile(r"&#0*([0-9]{8})[0-9]*")
 _BEGINNING = re.compile(r"[\s\ufeff]*(<\?|<!--|<!DOCTYPE|)")
 _IN_DTD = re.compile(r"<!--|<\?|[<>\"']")
 _ROOT = re.compile(rf"<(?:{_NAME}:)?({_NAME})(?=[\s/>])")
