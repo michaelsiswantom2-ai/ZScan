@@ -35,20 +35,9 @@ MAX_MODULES = 500
 
 # ---------------------------------------------------------------- MS-OVBA decompression
 
-class CompressionError(ValueError):
-    pass
-
-
-def decompress(data: bytes, limit: int = MAX_SOURCE) -> bytes:
-    """MS-OVBA 2.4.1 CompressedContainer -> bytes. Raises CompressionError on malformed input."""
-    out, _end, trouble = _unpacked(data, 0, limit)
-    if trouble:
-        raise CompressionError(trouble)
-    return out
-
-
-def _unpacked(data: bytes, pos: int, limit: int) -> tuple[bytes, int, str]:
-    """What is in the container that starts at a place, up to where it ends or is damaged; that place, and what is wrong."""
+def unpacked(data: bytes, pos: int = 0, limit: int = MAX_SOURCE) -> tuple[bytes, int, str]:
+    """What is in the container (MS-OVBA 2.4.1) that starts at a place, as far as it can be read, where
+    that is, and what is wrong there if it isn't the end."""
     out = bytearray()
     if data[pos:pos + 1] != b"\1":
         return b"", pos, "not a compressed container"
@@ -98,7 +87,7 @@ def _unpacked(data: bytes, pos: int, limit: int) -> tuple[bytes, int, str]:
 
 
 def module_offsets(dir_stream: bytes) -> dict:
-    """Module stream name -> offset of its compressed source, from the decompressed dir stream."""
+    """Module stream name in capitals -> offset of its compressed source, from the decompressed dir stream."""
     out, pos, name = {}, 0, None
     while pos + 6 <= len(dir_stream):
         rid, size = struct.unpack_from("<HI", dir_stream, pos)
@@ -112,7 +101,7 @@ def module_offsets(dir_stream: bytes) -> dict:
         elif rid == 0x0032 and name is not None:   # its Unicode twin, preferred
             name = body.decode("utf-16-le", "replace")
         elif rid == 0x0031 and name is not None and len(body) == 4:   # MODULEOFFSET
-            out[name] = struct.unpack("<I", body)[0]
+            out[name.upper()] = struct.unpack("<I", body)[0]
         elif rid == 0x002B:        # end of this module
             name = None
         elif rid == 0x0010:        # end of the dir stream
@@ -123,23 +112,25 @@ def module_offsets(dir_stream: bytes) -> dict:
 _ATTRIBUT = re.compile(rb"\x00Attribut")
 
 
-def _find_source(stream: bytes, limit: int) -> tuple[bytes, bool, int]:
+def _find_source(stream: bytes, filled: int, limit: int) -> tuple[bytes, bool, int]:
     """No usable dir stream: find the compressed source the way olevba does, by the chunk that
-    starts with 'Attribute VB_Name', which every module begins with. Returns the longest one if all
-    are damaged, whether it is whole, and how much of the limit is left."""
-    best, filled = b"", len(stream.rstrip(b"\0"))
+    starts with 'Attribute VB_Name', which every module begins with. If it looks as if there were
+    several, all of them, as nothing says which one counts. Also whether one of them is whole, and
+    how much of the limit is left."""
+    found, whole = [], False
     for m in _ATTRIBUT.finditer(stream):
         start = m.start() - 3       # container signature 0x01 and the 2-byte chunk header
         if start < 0 or stream[start] != 1:
             continue
-        source, end, trouble = _unpacked(stream, start, MAX_SOURCE)
-        limit -= max(len(source), end - start, 100)
-        if not trouble or end >= filled:
-            return source, True, limit
-        best = max(best, source, key=len)
         if limit <= 0:
+            whole = False
             break
-    return best, False, limit
+        source, end, trouble = unpacked(stream, start)
+        limit -= max(len(source), end - start, 100)
+        if source:
+            found.append(source)
+            whole = whole or not trouble or end >= filled
+    return b"\r\n".join(found), whole, limit
 
 
 @dataclass
@@ -161,10 +152,9 @@ def extract_vba(data: bytes) -> Macros:
         for vba in ole.root.walk():
             if vba.name.upper() != "VBA":
                 continue
-            try:
-                offsets = module_offsets(decompress(vba.stream("dir").read()))
-            except Exception:  # noqa: BLE001 - damaged dir stream: fall back to searching
-                offsets = {}
+            offsets = {}
+            if vba.stream("dir"):
+                offsets = module_offsets(unpacked(vba.stream("dir").read())[0])
             for module in vba.streams:
                 name = module.name
                 if name.lower() == "dir" or name.upper() == "_VBA_PROJECT" or name.startswith("__SRP_"):
@@ -176,16 +166,17 @@ def extract_vba(data: bytes) -> Macros:
                     found.notes.append(f"more than {MAX_ALL_SOURCE >> 20} MB of VBA source: the rest not checked")
                     return found
                 raw = module.read()
-                source, whole = b"", False
-                if name in offsets:
-                    source, end, trouble = _unpacked(raw, offsets[name], MAX_SOURCE)
-                    left -= max(len(source), end - offsets[name])
-                    whole = not trouble or not any(raw[end:])
+                filled = len(raw.rstrip(b"\0"))
+                source, whole, start = b"", False, offsets.get(name.upper())
+                if start is not None:
+                    source, end, trouble = unpacked(raw, start)
+                    left -= max(len(source), end - start)
+                    whole = bool(source) and (not trouble or end >= filled)
                 if not whole:
-                    other, whole, left = _find_source(raw, left)
+                    other, whole, left = _find_source(raw, filled, left)
                     source = max(source, other, key=len)
                 if not source:
-                    if name in offsets:
+                    if start is not None:
                         found.notes.append(f"VBA module {name}: source unreadable")
                     continue
                 if not whole:

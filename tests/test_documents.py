@@ -36,21 +36,29 @@ SPEC_IN = bytes.fromhex("012FB000236161616263646582660070616768696A01380861"
 SPEC_OUT = b"#aaabcdefaaaaghijaaaaaklaaamnopqaaaaaaaaaaaarstuvwxyzaaa"
 
 
-def test_decompress_spec_example_and_round_trip():
-    assert documents.decompress(SPEC_IN) == SPEC_OUT
+def test_unpacking_the_example_of_the_specification_and_a_round_trip():
+    assert documents.unpacked(SPEC_IN) == (SPEC_OUT, len(SPEC_IN), "")
     data = bytes(range(256)) * 40
-    assert documents.decompress(ovba_compress(data)) == data
+    packed = ovba_compress(data)
+    assert documents.unpacked(packed) == (data, len(packed), "")
+    assert documents.unpacked(b"123" + packed, 3) == (data, len(packed) + 3, "")
 
 
-@pytest.mark.parametrize("bad", [b"", b"\x02abc", b"\x01\x00\x00", b"\x01\xff\xbf\x01\xff\xff"])
-def test_decompress_refuses_garbage(bad):
-    with pytest.raises(documents.CompressionError):
-        documents.decompress(bad)
+@pytest.mark.parametrize("bad, out, end, trouble", [
+    (b"", b"", 0, "not a compressed container"),
+    (b"\x02abc", b"", 0, "not a compressed container"),
+    (b"\x01\x00\x00", b"", 1, "bad chunk signature"),
+    (b"\x01\xff\xbf\x01\xff\xff", b"", 6, "copy token points before the chunk"),
+    (b"\x01\x02\xb0\x02ab\x00", b"a", 5, "truncated copy token"),
+    (b"\x01\x02\xb0\x00ab\x02\xb0\x00cdef", b"abcd", 11, "bad chunk signature"),
+])
+def test_unpacking_garbage(bad, out, end, trouble):
+    """What is in front of the damage is kept."""
+    assert documents.unpacked(bad) == (out, end, trouble)
 
 
-def test_decompress_size_limit():
-    with pytest.raises(documents.CompressionError):
-        documents.decompress(ovba_compress(b"a" * 10000), limit=5000)
+def test_unpacking_stops_at_a_limit():
+    assert documents.unpacked(ovba_compress(b"a" * 10000), 0, 5000) == (b"a" * 5000, 1 + 2 * 4097, "expands past the size limit")
 
 
 def copied(units: int, length: int) -> bytes:
@@ -62,9 +70,9 @@ def copied(units: int, length: int) -> bytes:
 
 def test_copies_that_overlap_themselves():
     for length in (3, 17, 100, 4000):
-        assert documents.decompress(copied(3, length)) == (b"a" * (length + 1)) * 3
+        assert documents.unpacked(copied(3, length))[0] == (b"a" * (length + 1)) * 3
     twice = b"\x01" + struct.pack("<H", 0xB000 | (6 + 2 - 3)) + b"\x08abc" + struct.pack("<H", 2 << 12 | 5)      # "abc", then 8 bytes from 3 back
-    assert documents.decompress(twice) == b"abc" + b"abcabcab"
+    assert documents.unpacked(twice) == (b"abc" + b"abcabcab", len(twice), "")
 
 
 DROPPER = ('Sub AutoOpen()\r\n'
@@ -123,11 +131,51 @@ def test_a_module_that_is_damaged_further_on():
     assert documents.extract_vba(data[:at] + b"\xff\xff" + data[at + 2:]).modules == found.modules
 
 
-def test_the_longest_source_is_taken_when_none_is_whole():
+def test_several_damaged_sources():
     """A short piece in front must not stand for the macro behind it."""
-    decoy = ovba_compress(b"Attribute VB_Name = 1\r\n") + b"\xff" * 10
+    short = b"Attribute VB_Name = 1\r\n"
+    decoy = ovba_compress(short) + b"\xff" * 10
     found = documents.extract_vba(project(Module1=decoy + ovba_compress(LONG)[:THIRD] + b"\xff" * 10 + decoy))
-    assert [text for _name, text in found.modules] == [LONG[:2 * 3640]]
+    assert [text for _name, text in found.modules] == [b"\r\n".join([short, LONG[:2 * 3640], short])]
+
+
+def dir_stream(**offsets: int) -> bytes:
+    """What a project says about its modules: their streams, and where their source starts there."""
+    return ovba_compress(b"".join(struct.pack("<HI", 0x1A, len(n)) + n.encode() + struct.pack("<HIIHI", 0x31, 4, at, 0x2B, 0)
+                                  for n, at in offsets.items()))
+
+
+def stored(dir_: bytes, **modules: bytes) -> list[bytes]:
+    """The sources that are found in a document with that dir stream."""
+    return [text for _name, text in documents.extract_vba(build_cfb({"Macros": {"VBA": {"dir": dir_, **modules}}})).modules]
+
+
+def test_wrong_words_about_where_the_source_starts():
+    """The source is looked for then, wherever it is."""
+    source = vba_source(DROPPER)
+    data = b"cache" * 100 + ovba_compress(source)
+    assert stored(dir_stream(Module1=500), Module1=data) == [source]
+    for wrong in (0, 499, 501, len(data) - 1, len(data), len(data) + 1, 0xFFFFFFFF):
+        assert stored(dir_stream(Module1=wrong), Module1=data) == [source], wrong
+
+
+def test_the_right_source_of_several():
+    """The one that the project names. If it names none, all of them are of interest."""
+    source, decoy = vba_source(DROPPER), vba_source("' nothing here\r\n")
+    first = ovba_compress(decoy) + b"\xff" * 9
+    data = first + ovba_compress(source)
+    assert stored(dir_stream(Module1=len(first)), Module1=data) == [source]
+    assert stored(dir_stream(MODULE1=len(first)), module1=data) == [source]         # names ignore case
+    assert stored(dir_stream(Other=0), Module1=data) == [decoy + b"\r\n" + source]
+    assert stored(dir_stream(Module1=7), Module1=data + b"\xff" * 9 + ovba_compress(decoy)) == [
+        decoy + b"\r\n" + source + b"\r\n" + decoy]
+
+
+def test_a_damaged_list_of_the_modules():
+    """What is said before the damage still counts."""
+    source, decoy = vba_source(DROPPER), vba_source("' nothing here\r\n")
+    first = ovba_compress(decoy) + b"\xff" * 9
+    assert stored(dir_stream(Module1=len(first)) + b"\xff" * 9, Module1=first + ovba_compress(source)) == [source]
 
 
 EMPTY = b"\x00\xb0\x00"                                                  # a chunk with nothing in it
@@ -140,7 +188,8 @@ EMPTY = b"\x00\xb0\x00"                                                  # a chu
     b"".join(b"\x01" + struct.pack("<H", 0xB000 | (4092 - 12 * i - 1 - 3)) + b"\x00Attribut" for i in range(340)).ljust(4092)
     + EMPTY * 1_000_000,                                                # many beginnings, and all go on with the same
     b"\x01\x08\xb0\x00Attribut\xff" * 200_000 + b"\0" * 600_000 + b"x",  # ends, or zeros up to a last letter
-], ids=["ends", "one chunk", "stored", "one end", "zeros"])
+    b"\x01\x08\xb0\x00Attribut".ljust(120, b"\0") * 25_000,              # zeros up to the next
+], ids=["ends", "one chunk", "stored", "one end", "zeros", "zeros between"])
 def test_looking_for_macro_source_is_quick(stream):
     start = time.perf_counter()
     documents.extract_vba(project(Module1=stream))
@@ -151,17 +200,15 @@ def test_the_time_for_all_modules_together_is_limited(monkeypatch):
     monkeypatch.setattr(documents, "MAX_ALL_SOURCE", 100_000)
     many = b"\x01\x08\xb0\x00Attribut\xff" * 5000
     found = documents.extract_vba(project(**{f"M{i}": many for i in range(50)}, Z=ovba_compress(vba_source(DROPPER))))
-    assert found.modules == [("Macros/VBA/M0", b"Attribut")]
-    assert found.notes[-1] == "more than 0 MB of VBA source: the rest not checked"
+    assert found.modules == [("Macros/VBA/M0", b"\r\n".join([b"Attribut"] * 1000))]
+    assert found.notes == ["VBA module M0: only partly readable", "more than 0 MB of VBA source: the rest not checked"]
 
 
 def test_very_much_macro_source(monkeypatch):
     """Five hundred modules of 4 MB each fit in a small file. Only so much of them is unpacked."""
     monkeypatch.setattr(documents, "MAX_ALL_SOURCE", 3_000_000)
     modules = {f"M{i}": copied(250, 4000) for i in range(20)}
-    data = build_cfb({"Macros": {"VBA": {"dir": ovba_compress(b"".join(
-        struct.pack("<HI", 0x1A, len(n)) + n.encode() + struct.pack("<HII", 0x31, 4, 0) + struct.pack("<HI", 0x2B, 0) for n in modules)), **modules}}})
-    found = documents.extract_vba(data)
+    found = documents.extract_vba(build_cfb({"Macros": {"VBA": {"dir": dir_stream(**dict.fromkeys(modules, 0)), **modules}}}))
     assert 3_000_000 <= sum(len(text) for _name, text in found.modules) < 4_100_000 and len(found.modules) == 3
     assert found.notes == ["more than 2 MB of VBA source: the rest not checked"]
 
