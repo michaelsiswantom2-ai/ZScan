@@ -874,7 +874,8 @@ def _contents(files: list[File], archive_size: int, budget: Budget) -> Iterator[
             member = Member(f.name, stream=f.stream, encrypted=True, note="password-protected")
         yield member
     if waiting:
-        yield Member("", note=f"RAR archive: {waiting} compressed member(s) not scanned (libarchive not found)")
+        yield Member("", note=f"RAR archive: {waiting} compressed member(s) not scanned "
+                             f"({libarchive.why_not()})")
     if total >= lim.bomb_bytes and total / archive_size > lim.max_ratio:
         yield Member("", bomb=3, note=f"the whole archive expands to {gib(total)} ({total // archive_size}:1); only "
                                       "what fits the limits is read")
