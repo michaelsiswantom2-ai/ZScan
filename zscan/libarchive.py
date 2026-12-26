@@ -42,11 +42,31 @@ class ArchiveError(Exception):
 
 
 def available(kind: str | None = None) -> bool:
-    """libarchive was found and, if `kind` is given, can read that kind of file."""
+    """libarchive was found and, if `kind` is given, can read that kind of file by itself."""
     lib = _load()
-    if lib is None:
-        return False
-    return kind is None or all(hasattr(lib, name) for name in FORMATS[kind][0])
+    if lib is None or kind is None:
+        return lib is not None
+    archive = lib.archive_read_new()
+    try:
+        return bool(archive) and _switch_on(lib, archive, kind)
+    finally:
+        lib.archive_read_free(archive)
+
+
+def why_not() -> str:
+    """Why a kind of file isn't available."""
+    return "this copy of libarchive can't read it by itself" if _load() else "libarchive not found"
+
+
+def _switch_on(lib, archive, kind: str) -> bool:
+    """Whether libarchive can read that kind of file by itself. If it was built without Zstandard, it says so, and would
+    then start a program with the name zstd to unpack it: the first one that it finds, on Windows also in the current
+    folder. That may be the one that is scanned."""
+    required, optional = FORMATS[kind]
+    for name in optional:
+        if hasattr(lib, name):
+            getattr(lib, name)(archive)
+    return all(hasattr(lib, name) and getattr(lib, name)(archive) == _OK for name in required)
 
 
 def version() -> str:
@@ -135,12 +155,12 @@ class Reader:
         self._a = lib.archive_read_new()
         if not self._a:
             raise ArchiveError("out of memory")
-        required, optional = FORMATS[self._kind]
-        for name in required + optional:
-            if hasattr(lib, name):
-                getattr(lib, name)(self._a)
-        if lib.archive_read_open_memory(self._a, self._data, len(self._data)) != _OK:
-            raise ArchiveError(self._error())
+        wrong = "" if _switch_on(lib, self._a, self._kind) else why_not()
+        if not wrong and lib.archive_read_open_memory(self._a, self._data, len(self._data)) != _OK:
+            wrong = self._error()
+        if wrong:
+            self.__exit__()
+            raise ArchiveError(wrong)
         return self
 
     def __exit__(self, *exc) -> None:

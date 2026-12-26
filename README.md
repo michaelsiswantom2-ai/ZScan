@@ -1012,7 +1012,10 @@ archives. No report of an attack that uses them was found.
 These are unpacked by libarchive, through a small built-in binding. Windows 10 and 11 have it built
 in (`System32\archiveint.dll`, which Windows' own `tar.exe` and File Explorer use), Linux has it as
 the `libarchive13` package and macOS ships it. `ZSCAN_LIBARCHIVE` can point at another copy. As with
-zip and tar, everything happens in memory: nothing is written to disk and no program is started.
+zip and tar, everything happens in memory: nothing is written to disk and no program is started. For
+Zstandard, a copy of libarchive that was built without it would start a program named `zstd`: the first one
+that it finds, on Windows also in the current folder, which may be the one that is scanned. ZScan doesn't
+let it, and reports these files as not fully scanned.
 
 - In a solid archive a member can only be reached by unpacking everything before it, so ZScan stops
   once that would add up to more than 512 MiB (`Limits.max_work_bytes`), also in RAR files. 7-Zip archives

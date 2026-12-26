@@ -250,8 +250,9 @@ def _open_stream(data: bytes, file_type: str):
 
 def _stream_member(data: bytes, file_type: str, budget: Budget) -> Iterator[Member]:
     lim = budget.limits
-    if file_type in LABELS and not _libarchive_reads(file_type):
-        yield Member("", note=f"{LABELS[file_type]} file: contents not scanned (libarchive not found)")
+    from . import libarchive
+    if file_type in LABELS and not libarchive.available(file_type):
+        yield Member("", note=f"{LABELS[file_type]} file: contents not scanned ({libarchive.why_not()})")
         return
     cap = min(lim.max_member_bytes, lim.max_total_bytes - budget.used)
     if cap <= 0:
@@ -272,11 +273,6 @@ def _stream_member(data: bytes, file_type: str, budget: Budget) -> Iterator[Memb
     yield Member("(decompressed)", body)
 
 
-def _libarchive_reads(kind: str) -> bool:
-    from . import libarchive
-    return libarchive.available(kind)
-
-
 def too_large(member: Member, size: int, archive_size: int, budget: Budget) -> Member:
     """A member of this size (0: not known) that isn't read because of it, with a note that says so."""
     lim = budget.limits
@@ -295,7 +291,7 @@ def libarchive_members(data: bytes, kind: str, budget: Budget) -> Iterator[Membe
     from . import libarchive
     lim, label = budget.limits, LABELS[kind]
     if not libarchive.available(kind):
-        yield Member("", note=f"{label} archive: contents not scanned (libarchive not found)")
+        yield Member("", note=f"{label} archive: contents not scanned ({libarchive.why_not()})")
         return
     done, work, stopped = 0, 0, ""      # members dealt with, bytes unpacked for it, and what stopped that
     for _ in range(MAX_STARTS):

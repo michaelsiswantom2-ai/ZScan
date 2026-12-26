@@ -270,6 +270,18 @@ def test_zstd_is_never_read_past_the_limits(engine, tmp_path):
     assert rep.children == [] and any("decompresses to more than" in u for u in rep.unscanned)
 
 
+@needs_libarchive
+def test_a_libarchive_without_zstd_starts_no_program(engine, tmp_path, monkeypatch):
+    """It would start whichever program with the name zstd it finds first. On Windows it also looks in the folder that ZScan
+    was started in."""
+    monkeypatch.setattr(libarchive._load(), "archive_read_support_filter_zstd", lambda archive: -20, raising=False)
+    rep = scan(engine, tmp_path, "cache_entry", zstd_frame(EICAR))
+    assert rep.children == [] and rep.unscanned == [
+        "Zstandard file: contents not scanned (this copy of libarchive can't read it by itself)"]
+    with pytest.raises(libarchive.ArchiveError, match="by itself"):
+        libarchive.Reader(zstd_frame(EICAR), "zstd").__enter__()
+
+
 # ------------------------------------------------------------------ tricks in member names
 
 def test_name_tricks_count_once_per_trick(engine, tmp_path):
