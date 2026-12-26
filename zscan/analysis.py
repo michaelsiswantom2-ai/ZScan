@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 try:
     import pefile  # optional
+
+    from . import petables
 except ImportError:  # pragma: no cover
     pefile = None
 
@@ -93,6 +95,17 @@ class FileReport:
         return "clean"
 
 
+def limited(findings: list[Finding], most: int = 10) -> list[Finding]:
+    """Without what adds nothing but length: of those in a group only one counts, and thousands can say the same."""
+    seen: Counter = Counter()
+    out = []
+    for f in findings:
+        seen[f.group, f.severity] += 1
+        if seen[f.group, f.severity] <= most if f.group else f not in out:
+            out.append(f)
+    return out
+
+
 def score_of(findings) -> int:
     weights = {1: 0, 2: 5, 3: 15, 4: 35, 5: 100}
     total, strongest = 0, {}
@@ -139,6 +152,30 @@ def shannon_entropy(data: bytes) -> float:
         data = b"".join(data[at:at + ENTROPY_PIECE] for at in starts)
         n = len(data)
     return -sum((c / n) * math.log2(c / n) for c in Counter(data).values())
+
+
+class SectionEntropy:
+    """The entropy of parts of a program. A table of sections can name the same large part thousands of times, or parts
+    that overlap. So each is measured once, and no others once they add up to more than twice the file."""
+
+    def __init__(self, data: bytes):
+        self.data, self.left, self.over = data, 2 * len(data), False
+        self.known: dict[tuple[int, int], float] = {}
+
+    def __call__(self, start: int, size: int) -> float:
+        """0 for what isn't measured."""
+        size = max(0, min(size, len(self.data) - start))
+        if (start, size) not in self.known:
+            if size > self.left:
+                self.over = True
+                return 0.0
+            self.left -= size
+            self.known[start, size] = shannon_entropy(self.data[start:start + size])
+        return self.known[start, size]
+
+    def findings(self, source: str) -> list[Finding]:
+        return [Finding(source, "Sections that share the same data", 2, "in ordinary programs each has its own; not all "
+                        "of them were checked for packed code", group=PACKING)] if self.over else []
 
 
 MAGIC = [
@@ -494,15 +531,14 @@ def _pe_findings(data: bytes) -> list[Finding]:
         pe = pefile.PE(data=data, fast_load=True)
     except pefile.PEFormatError as e:
         return [Finding("pe", "Malformed PE header", 3, str(e))]
-    # Only the tables these checks read. A full load also parses relocations, resources and the
-    # exception table (one entry per function: a million in a big DLL) and counts every byte of the
-    # file, which took 43% of the scan time of real Windows DLLs and changed nothing found.
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
-                                           pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
+    # A full load would also parse relocations, resources and the exception table (one entry per
+    # function: a million in a big DLL) and count every byte of the file, which took 43% of the scan
+    # time of real Windows DLLs and changed nothing found. The two tables used here: petables.py.
 
     out: list[Finding] = []
 
     # Sections: entropy, W+X, packer names
+    entropy = SectionEntropy(data)
     for s in pe.sections:
         name = s.Name.rstrip(b"\x00").decode("latin-1", "replace")
         chars = s.Characteristics
@@ -513,7 +549,7 @@ def _pe_findings(data: bytes) -> list[Finding]:
         # Only code counts: compressed icons in .rsrc, packed data and the compressed debug
         # sections of MinGW and Go programs ("/19", "/32") are high-entropy in normal programs.
         if (s.SizeOfRawData > 1024 and (executable or chars & 0x20)
-                and (ent := shannon_entropy(s.get_data())) > 7.2):
+                and (ent := entropy(s.get_PointerToRawData_adj(), s.SizeOfRawData)) > 7.2):
             out.append(Finding("pe", f"High-entropy code section '{name}'", 3,
                                f"entropy {ent:.2f} (packed or encrypted code?)", group=PACKING))
         if writable and executable:
@@ -528,6 +564,8 @@ def _pe_findings(data: bytes) -> list[Finding]:
             out.append(Finding("pe", f"Empty-on-disk executable section '{name}'", 2,
                                "typical of unpack-at-runtime stubs", group=PACKING))
 
+    out = limited(out) + entropy.findings("pe")
+
     # Entry point outside any section, or in the last section
     ep = pe.OPTIONAL_HEADER.AddressOfEntryPoint
     ep_section = next((s for s in pe.sections if s.contains_rva(ep)), None)
@@ -539,11 +577,7 @@ def _pe_findings(data: bytes) -> list[Finding]:
                            "common in packed or infected binaries", group=PACKING))
 
     # Imports
-    imported = set()
-    for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
-        for imp in entry.imports:
-            if imp.name:
-                imported.add(imp.name.decode("latin-1", "replace"))
+    imported = petables.imported(pe, data)
     if not imported:
         out.append(Finding("pe", "No import table", 2, "may resolve APIs at runtime", group=PACKING))
     for behaviour, names in SUSPICIOUS_IMPORTS.items():
@@ -566,11 +600,7 @@ def _pe_findings(data: bytes) -> list[Finding]:
 
     # Office add-ins: a DLL that Excel loads and calls when the file is opened, so mailing one is a
     # way to run code with one double-click (and, before 2023, past the macro warnings).
-    exported = set()
-    if pe.FILE_HEADER.Characteristics & 0x2000:
-        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []:
-            if sym.name:
-                exported.add(sym.name.decode("latin-1", "replace"))
+    exported = petables.exported(pe, data) if pe.FILE_HEADER.Characteristics & 0x2000 else set()
     if exported & {"xlAutoOpen", "xlAutoClose", "xlAddInManagerInfo", "xlAddInManagerInfo12"}:
         out.append(Finding("pe", "Excel add-in (XLL): Excel runs its code when the file is opened", 3,
                            "exports " + ", ".join(sorted(e for e in exported if e.startswith("xl"))[:6])))

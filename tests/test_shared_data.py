@@ -13,8 +13,9 @@ from contextlib import contextmanager
 
 import pytest
 
-from samples import EICAR, benign_pe, bound, build_apk, build_axml, build_cpio, build_nsis, manifest
-from zscan import apk, macpkg, nsis
+from samples import (EICAR, benign_pe, bound, build_apk, build_axml, build_cpio, build_elf, build_macho, build_msi_tables,
+                     build_nsis, build_pe, manifest)
+from zscan import analysis, apk, elf, macho, macpkg, media, msc, msi
 from zscan.archives import Budget, Limits, iter_members
 from zscan.scanner import Scanner
 
@@ -259,3 +260,117 @@ def test_very_many_folders_with_the_same_scripts():
     with within(5, megabytes=100):
         found = macpkg.package_findings(data)
     assert "Install script downloads and runs code as root" in {f.title for f in found}
+
+
+# ---------------------------------------------------------------- programs
+
+PACKED = noise(3 << 20)
+SHARED = "Sections that share the same data"
+# Sections that all are the same part of the file, or each a little less of it.
+STEPS = pytest.mark.parametrize("step", [0, 16], ids=["the same", "shifted"])
+
+
+def elf_with(sections: list, data: bytes) -> bytes:
+    """An ELF file with these entries at the end of its section table, which has to be the last thing in the file."""
+    start, = struct.unpack_from("<Q", data, 40)
+    count = (len(data) - start) // 64
+    data = bytearray(data + b"".join(sections))
+    struct.pack_into("<H", data, 60, count + len(sections))
+    return bytes(data)
+
+
+def elf_section(data: bytes, n: int, by: int = 0) -> bytes:
+    """An entry of the section table, for one that starts later and ends there, too."""
+    start, = struct.unpack_from("<Q", data, 40)
+    entry = bytearray(data[start + 64 * n:start + 64 * n + 64])
+    offset, size = struct.unpack_from("<QQ", entry, 24)
+    struct.pack_into("<QQ", entry, 24, offset + by, size - by)
+    return bytes(entry)
+
+
+@STEPS
+def test_sections_of_a_linux_program(step):
+    data = build_elf(text=PACKED)
+    data = elf_with([elf_section(data, 1, step * n) for n in range(1000)], data)
+    with within(3):
+        found = [f.title for f in elf.elf_findings(data)]
+    assert "High-entropy code section '.text'" in found and (SHARED in found) == bool(step)
+    assert len(found) < 20
+
+
+@STEPS
+def test_tables_of_symbols_in_a_linux_program(step):
+    names = [f"f{n}" for n in range(3000)]
+    data = build_elf(imports=["ptrace", *names])
+    data = elf_with([elf_section(data, 2, 24 * (n if step else 0)) for n in range(1500)], data)
+    with within(3):
+        assert "Imports ptrace" in [f.title for f in elf.elf_findings(data)]
+        assert elf.parse(data).imports == {"ptrace", *names}
+
+
+@STEPS
+def test_sections_of_a_windows_program(step):
+    data = bytearray(build_pe([(b".text", b"\x90" * 64, 0x60000020)] + [(b".code", b"", 0x60000020)] * 1000, overlay=PACKED))
+    start, table = len(data) - len(PACKED), 0x40 + 4 + 20 + 224
+    for n in range(1, 1001):
+        struct.pack_into("<II", data, table + 40 * n + 16, len(PACKED) - 512 * n * bool(step), start + 512 * n * bool(step))
+    with within(4):
+        found = [f.title for f in analysis.pe_findings(bytes(data))]
+    assert "High-entropy code section '.code'" in found and (SHARED in found) == bool(step)
+    assert len(found) < 20
+
+
+@STEPS
+def test_sections_of_a_mac_program(step):
+    many, at = 20_000, 0x200000
+    sections = b"".join(struct.pack("<16s16sQQIIIIIIII", b"__text", b"__TEXT", 0, len(PACKED) - step * n, at + step * n, 0, 0, 0,
+                                    0x80000400, 0, 0, 0) for n in range(many))
+    segment = struct.pack("<16sQQQQiiII", b"__TEXT", 0, at + len(PACKED), 0, at + len(PACKED), 5, 5, many, 0) + sections
+    commands = struct.pack("<II", 0x19, 8 + len(segment)) + segment
+    data = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(commands), 0x85, 0) + commands
+    data = data.ljust(at, b"\0") + PACKED
+    with within(3):
+        found = [f.title for f in macho.findings(data)[0]]
+    assert "High-entropy code section '__text'" in found and (SHARED in found) == bool(step)
+    assert len(found) < 20
+
+
+def test_very_many_signatures_of_a_mac_program():
+    program = build_macho(imports=("_ptrace",), team="ABCDE12345", signer="Developer ID Application: Example (ABCDE12345)")
+    sig_off, sig_size = next(struct.unpack_from("<II", program, at + 8) for at in range(32, 4096, 8)
+                             if program[at:at + 8] == struct.pack("<II", 0x1D, 16))
+    blobs = program[sig_off:sig_off + sig_size]
+    count, = struct.unpack_from(">I", blobs, 8)
+    entries = [struct.unpack_from(">II", blobs, 12 + 8 * n) for n in range(count)]
+    # The same signature with 30,000 more places in front, which all are the whole of 8 MB.
+    more, shift = 30_000, 8 * 30_000
+    big = struct.pack(">II", 0xFADE0B01, 8 << 20) + bytes((8 << 20) - 8)
+    head = struct.pack(">III", 0xFADE0CC0, len(blobs) + shift + len(big), count + more)
+    places = b"".join(struct.pack(">II", 0x2000 + n, len(blobs) + shift) for n in range(more))
+    places += b"".join(struct.pack(">II", kind, off + shift) for kind, off in entries)
+    signature = head + places + blobs[12 + 8 * count:] + big
+    data = bytearray(program[:sig_off] + signature)
+    struct.pack_into("<II", data, program.index(struct.pack("<II", 0x1D, 16)) + 8, sig_off, len(signature))
+    with within(3):
+        sig = macho.parse(bytes(data)).signature
+    assert (sig.problem, sig.team, sig.signer) == ("", "ABCDE12345", "Developer ID Application: Example (ABCDE12345)")
+
+
+def test_a_mac_program_that_names_its_signature_very_often():
+    sig = struct.pack(">III", 0xFADE0CC0, 12 << 20, 1) + struct.pack(">II", 0, 20) + bytes((12 << 20) - 20)
+    commands = struct.pack("<IIII", 0x1D, 16, 0x20000, len(sig)) * 4000
+    data = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 4000, len(commands), 0x85, 0) + commands
+    with within(3):
+        assert macho.parse(data.ljust(0x20000, b"\0") + sig).signature.problem == "the signature has no code directory"
+
+
+# ---------------------------------------------------------------- fonts
+
+def test_fonts_of_a_collection_that_share_their_tables():
+    many, tables = 40_000, 500
+    head = b"ttcf" + struct.pack(">II", 0x10000, many)
+    font = b"\0\1\0\0" + struct.pack(">HHHH", tables, 0, 0, 0)
+    body = b"".join(struct.pack(">4sIII", b"a%03d" % n, 0, 0, 4) for n in range(tables))
+    data = head + struct.pack(">I", 12 + 4 * many) * many + font + body
+    with within(3):
+        media.Media(data + EICAR, "ttc")

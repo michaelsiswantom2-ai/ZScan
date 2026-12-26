@@ -20,11 +20,11 @@ EICAR = (b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$"
 
 
 def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, overlay=b"",
-             certificate=None, subsystem=2, exports=None, dll=False):
-    """Build a tiny, non-runnable PE32 image for parser tests.
+             certificate=None, subsystem=2, exports=None, dll=False, bits=32):
+    """Build a tiny, non-runnable PE32 (with bits=64: PE32+) image for parser tests.
 
     sections:    list of (name: bytes, data: bytes, characteristics: int)
-    imports:     {"KERNEL32.dll": ["FunctionName", ...]}, added as an .idata section
+    imports:     {"KERNEL32.dll": ["FunctionName", 17, ...]}, added as an .idata section
     overlay:     bytes appended after the last section
     certificate: bytes for a certificate table (where an Authenticode signature lives) at the
                  very end; only its place in the file is real, not the signature
@@ -36,7 +36,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
     import_dir = (0, 0)
     if imports:
         idata_va = sect_align * (len(sections) + 1)
-        idata = _idata(imports, idata_va)
+        idata = _idata(imports, idata_va, bits // 8)
         sections = list(sections) + [(b".idata", idata, 0xC0000040)]
         import_dir = (idata_va, len(idata))
     export_dir = (0, 0)
@@ -46,14 +46,16 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         sections = list(sections) + [(b".edata", edata, 0x40000040)]
         export_dir = (edata_va, len(edata))
     n = len(sections)
-    headers_size = 0x40 + 4 + 20 + 224 + 40 * n
+    opt_size = 224 if bits == 32 else 240
+    headers_size = 0x40 + 4 + 20 + opt_size + 40 * n
     headers_size = (headers_size + file_align - 1) // file_align * file_align
 
     dos = bytearray(0x40)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
 
-    file_hdr = struct.pack("<HHIIIHH", 0x14C, n, timestamp, 0, 0, 224, 0x0102 | (0x2000 if dll else 0))
+    file_hdr = struct.pack("<HHIIIHH", 0x14C if bits == 32 else 0x8664, n, timestamp, 0, 0, opt_size,
+                           0x0102 | (0x2000 if dll else 0))
 
     sect_hdrs, raw = b"", b""
     va, ptr = sect_align, headers_size
@@ -66,8 +68,9 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         va += sect_align
     size_of_image = va
 
-    opt = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
-                      0x10B, 14, 0, 0, 0, 0, entry_rva, 0x1000, 0, 0x400000,
+    opt = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII" if bits == 32 else "<HBBIIIIIQIIHHHHHHIIIIHHQQQQII",
+                      0x10B if bits == 32 else 0x20B, 14, 0, 0, 0, 0, entry_rva, 0x1000,
+                      *((0, 0x400000) if bits == 32 else (0x140000000,)),
                       sect_align, file_align, 6, 0, 0, 0, 6, 0, 0,
                       size_of_image, headers_size, 0, subsystem, 0,
                       0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
@@ -83,7 +86,7 @@ def build_pe(sections, entry_rva=0x1000, timestamp=0x5F000000, imports=None, ove
         offset = len(image)
         entry = struct.pack("<IHH", 8 + len(certificate), 0x0200, 0x0002) + certificate   # WIN_CERTIFICATE
         image += entry + b"\x00" * (-len(entry) % 8)
-        struct.pack_into("<II", image, 0x40 + 4 + 20 + 96 + 4 * 8, offset, len(image) - offset)
+        struct.pack_into("<II", image, 0x40 + 4 + 20 + opt_size - 128 + 4 * 8, offset, len(image) - offset)
     return bytes(image)
 
 
@@ -103,18 +106,22 @@ def _edata(names: list, va: int, target: int) -> bytes:
             + struct.pack(f"<{n}H", *range(n)) + bytes(strings))
 
 
-def _idata(imports: dict, va: int) -> bytes:
+def _idata(imports: dict, va: int, wide: int = 4) -> bytes:
     """An import directory laid out at RVA `va`: descriptors, then the lookup and address
-    tables (identical), then the hint/name entries and DLL names they point at."""
+    tables (identical), then the hint/name entries and DLL names they point at. A number
+    stands for a function that is imported by its ordinal; `wide` is the bytes per entry."""
     dlls = list(imports.items())
     desc_size = 20 * (len(dlls) + 1)
-    thunks_size = sum(4 * (len(funcs) + 1) for _, funcs in dlls)
+    thunks_size = sum(wide * (len(funcs) + 1) for _, funcs in dlls)
     names_at = desc_size + 2 * thunks_size
     names = bytearray()
     func_rvas, dll_rvas = [], []
     for _, funcs in dlls:
         rvas = []
         for f in funcs:
+            if isinstance(f, int):
+                rvas.append(1 << (8 * wide - 1) | f)
+                continue
             rvas.append(va + names_at + len(names))
             entry = b"\0\0" + f.encode() + b"\0"
             names += entry + (b"\0" if len(entry) % 2 else b"")
@@ -125,7 +132,7 @@ def _idata(imports: dict, va: int) -> bytes:
     desc, thunks, off = bytearray(), bytearray(), 0
     for rvas, dll_rva in zip(func_rvas, dll_rvas):
         desc += struct.pack("<IIIII", va + desc_size + off, 0, 0, dll_rva, va + desc_size + thunks_size + off)
-        arr = b"".join(struct.pack("<I", r) for r in rvas) + b"\0\0\0\0"
+        arr = b"".join(r.to_bytes(wide, "little") for r in (*rvas, 0))
         thunks += arr
         off += len(arr)
     desc += bytes(20)

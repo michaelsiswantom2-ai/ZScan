@@ -25,6 +25,7 @@ HIDING = "media-hiding"     # one group: a file hiding several programs counts o
 MIN_TAIL = 64               # bytes after the media's end worth a look
 MAX_CHAINED = 8             # pictures or videos appended to the first (a phone's gain map or motion photo)
 MAX_CARVED = 8              # programs taken out of one file, raw or decoded
+MAX_FONTS = 1000            # of one collection
 MIN_BASE64 = 128            # characters of base64 text worth a look
 SNIFF = 8192                # bytes decoded from base64 text to see what it holds
 MAX_TRIES = 10_000          # program headers or base64 texts looked at in one file
@@ -586,10 +587,11 @@ def _sfnt_end(data: bytes, base: int = 0) -> int | None:
 
 
 def _ttc_end(data: bytes) -> int | None:
+    """Real collections have up to a few dozen fonts. In others some can be in the same place, so each is read once."""
     count = _u32(data, 8)
     if 12 + 4 * count > len(data):
         return None
-    ends = [_sfnt_end(data, _u32(data, 12 + 4 * i)) for i in range(count)]
+    ends = [_sfnt_end(data, base) for base in sorted({_u32(data, 12 + 4 * i) for i in range(count)})[:MAX_FONTS]]
     return None if None in ends else max(ends)
 
 

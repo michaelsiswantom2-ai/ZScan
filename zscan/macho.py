@@ -24,7 +24,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 
-from .analysis import INJECTION, PACKING, Finding, shannon_entropy
+from .analysis import INJECTION, PACKING, Finding, SectionEntropy, limited
 
 FAT_MAGICS = (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 THIN = {b"\xce\xfa\xed\xfe": ("<", 32), b"\xcf\xfa\xed\xfe": ("<", 64),
@@ -32,6 +32,7 @@ THIN = {b"\xce\xfa\xed\xfe": ("<", 32), b"\xcf\xfa\xed\xfe": ("<", 64),
 MAX_ARCHES = 30          # Java class files start with CAFEBABE too, then a version of 45 or more
 MAX_COMMANDS = 4096
 MAX_SYMBOLS = 200_000
+MAX_SECTIONS = 20_000               # of all segments
 MAX_ENTITLEMENTS = 1 << 20
 ENTROPY_SAMPLE = 4 * 1024 * 1024    # bytes of a code section to measure
 
@@ -62,6 +63,8 @@ THREAD_PC = {(0x01000007, 4): (128, 8), (7, 1): (40, 4), (0x0100000C, 6): (256, 
 # The code signature: a "superblob" of blobs, all big-endian.
 CS_SUPERBLOB, CS_CODEDIRECTORY, CS_ENTITLEMENTS, CS_WRAPPER = 0xFADE0CC0, 0xFADE0C02, 0xFADE7171, 0xFADE0B01
 SLOT_CODEDIRECTORY, SLOT_ENTITLEMENTS, SLOT_ALTERNATES, SLOT_CMS = 0, 5, range(0x1000, 0x1005), 0x10000
+SLOTS = {SLOT_CODEDIRECTORY, SLOT_ENTITLEMENTS, *SLOT_ALTERNATES, SLOT_CMS}      # those read here
+MAX_CMS = 1 << 20           # bytes looked through for names; real ones have about 20 KB
 CS_ADHOC, CS_RUNTIME, CS_LINKER_SIGNED = 0x2, 0x10000, 0x20000
 HASHES = {1: ("sha1", 20), 2: ("sha256", 32), 3: ("sha256", 20), 4: ("sha384", 48)}
 
@@ -142,6 +145,7 @@ class MachO:
     encrypted: bool = False
     platform: str = ""
     damaged: str = ""                               # what made the reader stop early
+    signed: tuple | None = None                     # LC_CODE_SIGNATURE: where it is, and its size
     symtab: tuple | None = None                     # LC_SYMTAB: symoff, nsyms, stroff, strsize
     undefined: tuple | None = None                  # LC_DYSYMTAB: first undefined symbol, how many
 
@@ -225,8 +229,10 @@ def parse(data: bytes) -> MachO | None:
             m.commands.append(cmd)
             at += size
         _symbols(m, data, e)
-        if m.signature is not None and not m.signature.problem:
-            _check_pages(m.signature, data)
+        if m.signed is not None:
+            m.signature = _signature(data, *m.signed)
+            if not m.signature.problem:
+                _check_pages(m.signature, data)
     except (struct.error, IndexError, ValueError, OverflowError):
         m.damaged = m.damaged or "a load command could not be read"
     return m
@@ -240,7 +246,8 @@ def _command(m: MachO, data: bytes, e: str, cmd: int, at: int, size: int, pos: i
         name, vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects, _fl = struct.unpack_from(fmt, data, at + 8)
         seg = Segment(name.rstrip(b"\0").decode("latin-1"), vmaddr, vmsize, fileoff, filesize, initprot)
         sect_at, sect_len = at + 8 + struct.calcsize(fmt), (80 if wide else 68)
-        for j in range(min(nsects, (body_end - sect_at) // sect_len)):
+        room = MAX_SECTIONS - sum(len(s.sections) for s in m.segments)
+        for j in range(min(nsects, (body_end - sect_at) // sect_len, room)):
             s = sect_at + j * sect_len
             sname = data[s:s + 16].rstrip(b"\0").decode("latin-1")
             if wide:
@@ -285,9 +292,8 @@ def _command(m: MachO, data: bytes, e: str, cmd: int, at: int, size: int, pos: i
     elif cmd == LC_DYSYMTAB:
         m.undefined = struct.unpack_from(e + "II", data, at + 8 + 16)    # iundefsym, nundefsym
     elif cmd == LC_CODE_SIGNATURE:
-        dataoff, datasize = struct.unpack_from(e + "II", data, at + 8)
+        m.signed = struct.unpack_from(e + "II", data, at + 8)       # the last one counts
         m.signature_at = pos
-        m.signature = _signature(data, dataoff, datasize)
 
 
 def _symbols(m: MachO, data: bytes, e: str) -> None:
@@ -316,18 +322,18 @@ def _signature(data: bytes, offset: int, size: int) -> Signature:
     if size < 12 or offset + size > len(data):
         sig.problem = "the signature lies outside the file"
         return sig
-    blob = data[offset:offset + size]
+    blob = memoryview(data)[offset:offset + size]
     magic, length, count = struct.unpack_from(">III", blob, 0)
     if magic != CS_SUPERBLOB or length > size or 12 + count * 8 > length:
         sig.problem = "the signature is damaged"
         return sig
-    slots = {}
-    for i in range(count):
-        kind, off = struct.unpack_from(">II", blob, 12 + i * 8)
-        if 12 + count * 8 <= off and off + 8 <= length:
+    places = {}
+    for kind, off in struct.iter_unpack(">II", blob[12:12 + count * 8]):
+        if kind in SLOTS and 12 + count * 8 <= off and off + 8 <= length:
             blen = int.from_bytes(blob[off + 4:off + 8], "big")
             if 8 <= blen <= length - off:
-                slots[kind] = blob[off:off + blen]
+                places[kind] = off, blen
+    slots = {kind: bytes(blob[off:off + blen]) for kind, (off, blen) in places.items()}
     # The strongest of the code directories (a SHA-1 one is often kept for old systems).
     best = None
     for kind in (SLOT_CODEDIRECTORY, *SLOT_ALTERNATES):
@@ -354,7 +360,7 @@ def _signature(data: bytes, offset: int, size: int) -> Signature:
     cms = slots.get(SLOT_CMS)
     sig.has_certificate = cms is not None and len(cms) > 8 + 64      # an empty wrapper means ad-hoc
     if sig.has_certificate:
-        sig.signer = _signer(cms[8:])
+        sig.signer = _signer(cms[8:MAX_CMS])
     ent = slots.get(SLOT_ENTITLEMENTS)
     if ent is not None and int.from_bytes(ent[:4], "big") == CS_ENTITLEMENTS and len(ent) <= MAX_ENTITLEMENTS:
         try:
@@ -514,14 +520,16 @@ def slice_findings(m: MachO, data: bytes) -> list[Finding]:
     # ARM code is denser than x86 code: media and crypto libraries full of vector code reach 7.2
     # there. Packed or encrypted code is close to 8 either way.
     limit = 7.5 if m.arch.startswith("arm") else 7.2
+    part = SectionEntropy(data)
     for seg in code:
         for name, offset, size, flags in seg.sections:
             # Only machine code: __TEXT also holds strings and constant data, often compressed.
             if flags & S_ATTR_INSTRUCTIONS and size > 1024 and offset + size <= len(data) and not m.encrypted:
-                ent = shannon_entropy(data[offset:offset + min(size, ENTROPY_SAMPLE)])
+                ent = part(offset, min(size, ENTROPY_SAMPLE))
                 if ent > limit:
                     out.append(Finding("macho", f"High-entropy code section '{name}'", 3,
                                        f"entropy {ent:.2f} (packed or encrypted code?)", group=PACKING))
+    out = limited(out) + part.findings("macho")
 
     # ---- entitlements
     if sig is not None and sig.entitlements and (sig.adhoc or sig.team or not sig.has_certificate):

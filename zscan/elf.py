@@ -8,7 +8,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 
-from .analysis import PACKING, Finding, shannon_entropy
+from .analysis import PACKING, Finding, SectionEntropy, limited, shannon_entropy
 
 ET_EXEC, ET_DYN = 2, 3
 PT_LOAD = 1
@@ -16,7 +16,7 @@ PF_X, PF_W = 1, 2
 SHT_NOBITS, SHT_DYNSYM = 8, 11
 SHF_ALLOC, SHF_EXECINSTR, SHF_COMPRESSED = 2, 4, 0x800
 MAX_HEADERS = 4096
-MAX_SYMBOLS = 200_000
+MAX_SYMBOLS = 200_000               # of all tables
 ENTROPY_SAMPLE = 4 * 1024 * 1024    # bytes of a code section to measure
 
 
@@ -112,14 +112,17 @@ def parse(data: bytes) -> Elf | None:
         # ---- dynamic symbols: the undefined ones are what the program imports
         sym_fmt = e + ("IBBHQQ" if bits == 64 else "IIIBBH")
         sym_len = struct.calcsize(sym_fmt)
+        left, read = MAX_SYMBOLS, set()
         for sec in elf.sections:
             if sec.type != SHT_DYNSYM or sec.link >= len(elf.sections):
                 continue
             strtab = elf.sections[sec.link]
             str_end = min(size, strtab.offset + strtab.size)
-            count = min(sec.size // sym_len, MAX_SYMBOLS)
-            if sec.offset + count * sym_len > size:
+            count = min(sec.size // sym_len, left)
+            if sec.offset + count * sym_len > size or (sec.offset, strtab.offset) in read:
                 continue
+            read.add((sec.offset, strtab.offset))
+            left -= count
             for i in range(count):
                 f = struct.unpack_from(sym_fmt, data, sec.offset + i * sym_len)
                 st_name, shndx = (f[0], f[3]) if bits == 64 else (f[0], f[5])
@@ -179,13 +182,15 @@ def elf_findings(data: bytes) -> list[Finding]:
         out.append(Finding("elf", "Section header table lies outside the file", 2,
                            "truncated or tampered with"))
 
+    part = SectionEntropy(data)
     for sec in elf.sections:
         if sec.flags & SHF_EXECINSTR and sec.type != SHT_NOBITS and sec.size > 1024 \
                 and sec.offset + sec.size <= len(data):
-            ent = shannon_entropy(data[sec.offset:sec.offset + min(sec.size, ENTROPY_SAMPLE)])
+            ent = part(sec.offset, min(sec.size, ENTROPY_SAMPLE))
             if ent > 7.2:
                 out.append(Finding("elf", f"High-entropy code section '{sec.name}'", 3,
                                    f"entropy {ent:.2f} (packed or encrypted code?)", group=PACKING))
+    out = limited(out) + part.findings("elf")
 
     # Weak hints. Legitimate tools (ssh, nc, strace) import these too, so they
     # are LOW and only matter when combined with other findings.
