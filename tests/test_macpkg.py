@@ -9,12 +9,12 @@ import zlib
 import pytest
 
 from zscan import analysis, macpkg
-from zscan.archives import Budget, Limits, iter_members
+from zscan.archives import Budget, Limits, Work, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
 from samples import (EICAR, build_cpio, build_macho, build_pbzx, build_pkg, build_xar, certificate_standin,
-                     make_zip)
+                     make_zip, package_info)
 
 TOOL = "Applications/Tool.app/Contents/MacOS/Tool"
 INSTALLER = "Developer ID Installer: Example Ltd (ABCDE12345)"
@@ -58,9 +58,9 @@ def test_gzip_style_accepts_real_gzip_and_raw_deflate():
     """xar's "application/x-gzip" is a zlib stream, but other writers put real gzip or bare deflate there."""
     decode = macpkg._decoder("application/x-gzip")
     for packed in (zlib.compress(b"hello"), gzip.compress(b"hello"), zlib.compress(b"hello")[2:-4]):
-        assert decode(packed, 100) == b"hello"
+        assert decode(packed, 100, Work(100)) == b"hello"
     with pytest.raises(ValueError):
-        decode(b"not compressed at all", 100)
+        decode(b"not compressed at all", 100, Work(100))
 
 
 @pytest.mark.parametrize("compression", ["gzip", "pbzx", "none"])
@@ -133,22 +133,31 @@ def test_budget_is_shared_with_the_rest_of_the_scan():
     assert skipped and budget.used <= 10_000
 
 
-def test_doctype_is_refused():
+def test_doctype_is_passed_over():
+    """The Mac's own reader does that, too, and leaves out what stands for something else."""
     laughs = (b'<!DOCTYPE xar [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">'
               b'<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]>\n')
-    data = build_xar({"a": b"x"}, doctype=laughs)
-    assert names(data) == [("", "unreadable xar archive: table of contents declares a DTD")]
-    assert macpkg.package_findings(data) == []
+    assert names(build_xar({"a&c;": b"x"}, doctype=laughs)) == [("a", b"x")]
+    data = build_xar({"PackageInfo": package_info(scripts=["postinstall"])}, doctype=b"<!DOCTYPE xar SYSTEM 'x.dtd'>")
+    assert titles(data)["Mac installer package"].detail == "not signed; runs scripts as root while installing: postinstall"
 
 
 @pytest.mark.parametrize("damage, message", [
     (lambda d: d[:40], "the table of contents lies outside the file"),
     (lambda d: d[:28] + b"\0" * (len(d) - 28), "does not decompress"),
-    (lambda d: d[:4] + b"\0\x1c\0\x01" + b"\0" * 8 + b"\x7f" + b"\0" * 7 + d[24:], "table of contents claims"),
+    (lambda d: d[:4] + b"\0\x1c\0\x01" + b"\0" * 16 + d[24:], "not valid XML"),
 ])
 def test_damaged_table_of_contents(damage, message):
     got = names(damage(build_pkg()))
     assert len(got) == 1 and got[0][0] == "" and message in got[0][1]
+
+
+def test_contents_list_that_is_cut_off():
+    raw = b"<xar><toc><file><name>a</name></file><file><name>b</name></file><file><na"
+    packed = zlib.compress(raw)
+    data = b"xar!" + struct.pack(">HHQQI", 28, 1, len(packed), len(raw), 1) + packed
+    (_, note), *rest = names(data)
+    assert note.startswith("its table of contents is damaged (") and rest == [("a", b""), ("b", b"")]
 
 
 def test_member_data_past_the_end_and_unknown_methods():
@@ -201,15 +210,37 @@ def test_contents_list_made_of_small_pieces():
     # Each line end and each reference reaches the reader by itself, two million of them here.
     begun = time.process_time()
     (entry,) = macpkg.read_toc(xar_with("<file><name>" + "\n&#97;" * 1_000_000 + "</name></file>")).entries
-    assert entry.path == "\n".join("a" * 1_000_000)
+    assert entry.path == "\n".join("a" * 1_000_000)[-macpkg.MAX_NAME:]
     assert time.process_time() - begun < 10
 
 
 def test_contents_list_with_very_deep_elements():
     deep = "<a>" * 100_000 + "</a>" * 100_000
-    listing = f"<signature>{deep}</signature><file>{deep}<name>run.sh</name></file>" + "<file>" * 9999 + "</file>" * 9999
+    listing = f"<signature>{deep}</signature><file>{deep}<name>run.sh</name></file>"
+    listing += "<file>" * 9999 + "<name>b.sh</name>" + "</file>" * 9999
     found = macpkg.read_toc(xar_with(listing)).entries
-    assert found[0].path == "run.sh" and len(found) < 100
+    assert (found[0].path, found[-1].path, len(found)) == ("run.sh", "b.sh", 10_000)
+
+
+@pytest.mark.parametrize("junk", ["<a/>" * 3_000_000, "<file/>" * 2_100_000, "<b>" + " " * (17 << 20) + "</b>"],
+                         ids=["other elements", "files", "too long"])
+def test_contents_list_that_is_very_long(junk):
+    file = "<file><name>run.sh</name></file>"
+    begun = time.process_time()
+    data = xar_with(file + junk + file)
+    got = names(data, Limits(max_members=5))
+    assert ("run.sh", b"") in got
+    if junk == "<a/>" * 3_000_000:
+        assert got == [("run.sh", b"")] * 2
+    else:
+        assert got[0] == ("", "only the beginning of its table of contents was read")
+    assert time.process_time() - begun < 10
+
+
+def test_contents_list_that_claims_another_length():
+    data = bytearray(xar_with("<file><name>run.sh</name></file>"))
+    data[16:24] = struct.pack(">Q", 1 << 40)
+    assert names(bytes(data)) == [("run.sh", b"")]
 
 
 def test_xar_that_is_not_a_package():

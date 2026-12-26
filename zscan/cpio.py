@@ -204,10 +204,10 @@ class _Same:
 
 
 class _Reader:
-    def __init__(self, prefix: str, budget: Budget):
+    def __init__(self, prefix: str, budget: Budget, work: Work | None = None):
         self.prefix, self.budget, self.most = prefix, budget, budget.limits.max_members
         self.label = prefix + "/" if prefix else ""
-        self.work = Work(budget.limits.max_work_bytes)
+        self.work = work or Work(budget.limits.max_work_bytes)
         self.sure, self.ended = True, False     # nothing was odd so far, and up to the end
         self.odd: dict[str, None] = {}
         self.passed: list[str] = []             # what is only odd if there is something behind it
@@ -380,9 +380,10 @@ class _Reader:
                 yield Member(name, link=link)
 
 
-def members(source: Callable[[], BinaryIO], prefix: str, budget: Budget) -> Iterator[Member]:
-    """The files and links in an archive that can be read twice. They are named prefix/path."""
-    reader = _Reader(prefix, budget)
+def members(source: Callable[[], BinaryIO], prefix: str, budget: Budget, work: Work | None = None) -> Iterator[Member]:
+    """The files and links in an archive that can be read twice. They are named prefix/path. `work` is what may be done
+    for this one and others."""
+    reader = _Reader(prefix, budget, work)
     try:
         with source() as stream:
             yield from reader.read(stream, gnu=False)

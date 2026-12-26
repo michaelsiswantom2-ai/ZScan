@@ -24,7 +24,7 @@ import struct
 import zlib
 from typing import Iterator
 
-from .archives import Budget, Member
+from .archives import Budget, Member, Stream, Work, too_much_work
 
 SIG = b"\xef\xbe\xad\xdeNullsoftInst"
 FIRST_HEADER = struct.Struct("<I16sII")     # flags, signature, header size, size of all of it
@@ -33,6 +33,9 @@ EW_CREATEDIR, EW_EXTRACTFILE = 11, 20       # SetOutPath is CreateDir with its s
 ENTRY_SIZE = 28                             # which + 6 params
 NB_ENTRIES, NB_STRINGS = 2, 3
 MAX_HEADER = 64 << 20
+MAX_FILES = 200_000                         # of which the names are looked up
+MAX_NAME = 8192                             # characters read of one (NSIS itself: 1,024, or this in some builds)
+MAX_NAMES = 4 << 20                         # characters read of all
 # NSIS 3 variables by index, after $0-$9 and $R0-$R9.
 VARS = ["CMDLINE", "INSTDIR", "OUTDIR", "EXEDIR", "LANGUAGE", "TEMP", "PLUGINSDIR", "EXEPATH",
         "EXEFILE", "HWNDPARENT", "_CLICK", "_OUTDIR"]
@@ -79,49 +82,28 @@ def _lzma_filters(raw: bytes):
     return filters, skip + 5
 
 
-class Stream:
-    """Reads a compressed stream a piece at a time, never more than asked for."""
-
-    def __init__(self, raw: bytes, method: str):
+class _Stream(Stream):
+    def __init__(self, raw: bytes, method: str, work: Work):
         self.method = method
         if method == "lzma":
             setup = _lzma_filters(raw)
             if setup is None:
                 raise NsisError("not an LZMA stream")
-            filters, skip = setup
-            self.d = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
-            self.pending = raw[skip:]
+            filters, at = setup
+            super().__init__(lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters), raw, work, at)
         elif method == "zlib":
-            self.d = zlib.decompressobj(-15)
-            self.pending = raw
+            super().__init__(zlib.decompressobj(-15), raw, work)
         else:
             raise NsisError(f"{method} not supported")
-        self.buf = b""
 
     def read(self, n: int) -> bytes:
-        parts, have = [self.buf], len(self.buf)
-        while have < n:
-            want = n - have
-            try:
-                if self.method == "lzma":
-                    if self.d.eof:
-                        break
-                    out = self.d.decompress(self.pending, max_length=want)
-                    self.pending = b""
-                    if not out and self.d.needs_input:
-                        break
-                else:
-                    out = self.d.decompress(self.pending, want)
-                    self.pending = self.d.unconsumed_tail
-                    if not out:
-                        break
-            except (lzma.LZMAError, zlib.error) as e:
-                raise NsisError(f"damaged {self.method} data: {e}") from None
-            parts.append(out)
-            have += len(out)
-        data = b"".join(parts)
-        self.buf = data[n:]
-        return data[:n]
+        try:
+            data = super().read(n)
+        except (lzma.LZMAError, zlib.error) as e:
+            raise NsisError(f"damaged {self.method} data: {e}") from None
+        if self.work.over:
+            raise NsisError("not unpacked")
+        return data
 
 
 def _method(raw: bytes) -> str:
@@ -132,14 +114,15 @@ def _method(raw: bytes) -> str:
     return "zlib"
 
 
-def _inflate(raw: bytes, method: str, limit: int) -> bytes:
-    out = Stream(raw, method).read(limit + 1)
+def _inflate(raw: bytes, method: str, limit: int, work: Work) -> bytes:
+    out = _Stream(raw, method, work).read(limit + 1)
     if len(out) > limit:
         raise NsisError("larger than allowed")
     return out
 
 
-def blocks(data: bytes, inst: Installer, limit: int) -> tuple[bytes, Iterator[tuple[int, bytes | None, str]]]:
+def blocks(data: bytes, inst: Installer, limit: int, work: Work
+           ) -> tuple[bytes, Iterator[tuple[int, bytes | None, str]]]:
     """The script header and an iterator of (offset, bytes or None, note) for each data block.
     Offsets count from the end of the header block, as the script's instructions do."""
     body = data[inst.start + FIRST_HEADER.size:inst.end]
@@ -149,7 +132,7 @@ def blocks(data: bytes, inst: Installer, limit: int) -> tuple[bytes, Iterator[tu
         if method == "lzma" and _lzma_filters(body) is None:
             continue
         try:
-            s = Stream(body, method)
+            s = _Stream(body, method, work)
             if struct.unpack("<I", s.read(4).ljust(4, b"\0"))[0] == inst.header_size:
                 header = s.read(inst.header_size)
                 if len(header) == inst.header_size:
@@ -162,13 +145,13 @@ def blocks(data: bytes, inst: Installer, limit: int) -> tuple[bytes, Iterator[tu
     if n > len(body) - 4:
         raise NsisError("unrecognised layout")
     raw = body[4:4 + n]
-    header = _inflate(raw, _method(raw), MAX_HEADER) if first & COMPRESSED else raw
+    header = _inflate(raw, _method(raw), MAX_HEADER, work) if first & COMPRESSED else raw
     if len(header) != inst.header_size:
         raise NsisError("script header has the wrong size")
-    return header, _plain_blocks(body[4 + n:], limit)
+    return header, _plain_blocks(body[4 + n:], limit, work)
 
 
-def _solid_blocks(s: Stream, limit: int):
+def _solid_blocks(s: _Stream, limit: int):
     pos = 0
     while True:
         head = s.read(4)
@@ -186,9 +169,9 @@ def _solid_blocks(s: Stream, limit: int):
         pos += 4 + n
 
 
-def _plain_blocks(rest: bytes, limit: int):
+def _plain_blocks(rest: bytes, limit: int, work: Work):
     pos = 0
-    while pos + 4 <= len(rest):
+    while pos + 4 <= len(rest) and not work.over:
         word = struct.unpack_from("<I", rest, pos)[0]
         n = word & ~COMPRESSED
         raw = rest[pos + 4:pos + 4 + n]
@@ -198,7 +181,7 @@ def _plain_blocks(rest: bytes, limit: int):
             return
         if word & COMPRESSED:
             try:
-                yield pos, _inflate(raw, _method(raw), limit), ""
+                yield pos, _inflate(raw, _method(raw), limit, work), ""
             except NsisError as e:
                 yield pos, None, str(e)
         else:
@@ -218,42 +201,37 @@ class Strings:
         self.wide = sample[:2] == b"\0\0" and sample[1::2].count(0) > len(sample) // 3
         # NSIS 3 marks variables and the like with bytes 1-4; NSIS 2 used 252-255, which NSIS 3
         # gave back to ordinary text.
-        self.nsis3 = self.wide or any(b in self.table for b in (b"\x01", b"\x02", b"\x03", b"\x04"))
+        self.codes = NSIS3_CODES if self.wide or any(bytes([b]) in self.table for b in NSIS3_CODES) else NSIS2_CODES
+        self.step = 2 if self.wide else 1       # bytes of a character
+        self.known: dict[int, str] = {}
+        self.left = MAX_NAMES
+
+    def there(self, i: int) -> bool:
+        """Whether there is such a string, and it isn't empty."""
+        return i >= 0 and any(self.table[i * self.step:(i + 1) * self.step])
 
     def get(self, i: int) -> str:
-        if i < 0:
-            return ""
-        if self.wide:
-            return self._wide(i * 2)
-        return self._narrow(i)
+        if i not in self.known:
+            self.known[i] = self._read(i * self.step) if i >= 0 else ""
+        return self.known[i]
 
-    def _narrow(self, at: int) -> str:
-        out, t = [], self.table
-        while at < len(t) and t[at]:
-            c = t[at]
-            kind = (NSIS3_CODES.get(c) if self.nsis3 else NSIS2_CODES.get(c))
-            if kind is not None and at + 2 < len(t):
-                code = (t[at + 1] & 0x7F) | ((t[at + 2] & 0x7F) << 7)
-                out.append(_special(kind, code, t[at + 1], t[at + 2]))
-                at += 3
-                continue
-            out.append(chr(c))
-            at += 1
-        return "".join(out)
-
-    def _wide(self, at: int) -> str:
-        out, t = [], self.table
-        while at + 1 < len(t):
-            c = t[at] | t[at + 1] << 8
+    def _read(self, at: int) -> str:
+        """The string there, up to its end or as much of it as may still be read."""
+        out, t, begin = [], self.table, at
+        stop = min(len(t), at + self.step * min(MAX_NAME, self.left))
+        while at + self.step <= stop:
+            c = t[at] | t[at + 1] << 8 if self.wide else t[at]
             if not c:
                 break
-            if c in NSIS3_CODES and at + 3 < len(t):
-                lo, hi = t[at + 2], t[at + 3]
-                out.append(_special(NSIS3_CODES[c], (lo & 0x7F) | ((hi & 0x7F) << 7), lo, hi))
-                at += 4
+            at += self.step
+            kind = self.codes.get(c)
+            if kind is None or at + 1 >= len(t):
+                out.append(chr(c))
                 continue
-            out.append(chr(c))
+            lo, hi = t[at], t[at + 1]
+            out.append(_special(kind, (lo & 0x7F) | ((hi & 0x7F) << 7), lo, hi))
             at += 2
+        self.left -= max(at - begin, 0)
         return "".join(out)
 
 
@@ -281,40 +259,48 @@ def _special(kind: int, code: int, lo: int, hi: int) -> str:
     return ""
 
 
-def file_names(header: bytes) -> dict:
-    """Data block offset -> the path the script extracts it to (e.g. $INSTDIR\\sub\\a.dll)."""
-    off, num = struct.unpack_from("<II", header, 4 + 8 * NB_ENTRIES)
-    if off + num * ENTRY_SIZE > len(header):
-        return {}
-    strings = Strings(header)
-    names, outdir = {}, ""
-    for k in range(num):
-        which, *p = struct.unpack_from("<7i", header, off + k * ENTRY_SIZE)
-        if which == EW_CREATEDIR and p[1]:
-            outdir = strings.get(p[0])
-        elif which == EW_EXTRACTFILE:
-            name = strings.get(p[1])
-            if name:
-                full = name if (":" in name or name.startswith(("$", "\\"))) else f"{outdir}\\{name}"
-                names.setdefault(p[2], full.lstrip("\\"))
-    return names
+class FileNames:
+    """The path the script extracts each data block to (e.g. $INSTDIR\\sub\\a.dll), by the block's offset. They are put
+    together when asked for: a script can have a million instructions that all name the same long string."""
+
+    def __init__(self, header: bytes):
+        self.places: dict[int, tuple[int, int]] = {}        # offset -> numbers of the name and of the folder
+        off, num = struct.unpack_from("<II", header, 4 + 8 * NB_ENTRIES)
+        if off + num * ENTRY_SIZE > len(header):
+            return
+        self.strings, folder = Strings(header), -1
+        for which, first, second, place, *_ in struct.iter_unpack("<7i", header[off:off + num * ENTRY_SIZE]):
+            if which == EW_CREATEDIR and second:
+                folder = first
+            elif which == EW_EXTRACTFILE and place not in self.places and self.strings.there(second):
+                self.places[place] = second, folder
+                if len(self.places) == MAX_FILES:
+                    break
+
+    def get(self, offset: int) -> str:
+        """The path, or "" for a block that no instruction names, such as the uninstaller or an icon."""
+        if offset not in self.places:
+            return ""
+        name, folder = (self.strings.get(i) for i in self.places[offset])
+        full = name if ":" in name or name.startswith(("$", "\\")) else f"{folder}\\{name}"
+        return full.lstrip("\\")
 
 
 def members(data: bytes, inst: Installer, budget: Budget) -> Iterator[Member]:
-    lim = budget.limits
+    lim, work = budget.limits, Work(budget.limits.max_work_bytes)
     try:
-        header, it = blocks(data, inst, lim.max_member_bytes)
+        header, it = blocks(data, inst, lim.max_member_bytes, work)
     except (NsisError, struct.error) as e:
         yield Member("", note=f"NSIS installer not unpacked: {e}")
         return
     try:
-        names = file_names(header)
+        names = FileNames(header)
     except struct.error:
-        names = {}
+        names = None
     count = 0
     try:
         for pos, body, note in it:
-            name = names.get(pos, f"[installer data at {pos}]")   # uninstaller, icons, ...
+            name = names and names.get(pos) or f"[installer data at {pos}]"
             count += 1
             if count > lim.max_members:
                 yield Member("", note=f"only the first {lim.max_members} installer files scanned")
@@ -328,3 +314,5 @@ def members(data: bytes, inst: Installer, budget: Budget) -> Iterator[Member]:
             yield Member(name, data=body)
     except NsisError as e:
         yield Member("", note=f"NSIS installer partly unpacked: {e}")
+    if work.over:
+        yield Member("", note=too_much_work(lim))

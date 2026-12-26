@@ -28,11 +28,14 @@ from xml.parsers import expat
 
 from . import cpio, links, xmltags
 from .analysis import Finding
-from .archives import Budget, Member, gib
+from .archives import Budget, Member, Stream, Work, gib, too_much_work
 from .search import behind
 
 MAX_TOC = 16 << 20           # bytes of table of contents, uncompressed
-MAX_NODES = 2_000_000        # XML elements in it
+MAX_NODES = 1_000_000        # XML elements in it that say something here
+MAX_NAME, MAX_PATH = 1000, 4000     # characters kept of the name of a file, and of its path: a Mac allows 255 and 1,023
+MAX_PARTS = 1000             # files of a package that say what it does
+CUT = "only the beginning of its table of contents was read"
 PBZX = b"pbzx"
 
 
@@ -40,15 +43,31 @@ class XarError(Exception):
     """The table of contents could not be read."""
 
 
-@dataclass
+@dataclass(slots=True)
 class Entry:
-    path: str
+    name: str                # can also be a path
     kind: str                # "file", "directory", "symlink", ...
+    folder: Entry | None = None
     offset: int = -1         # in the heap; -1: no data
     length: int = 0          # stored bytes
     size: int = 0            # bytes once decoded
     encoding: str = ""
     target: str = ""         # of a symlink
+
+    @property
+    def base(self) -> str:
+        return self.name.rpartition("/")[2]
+
+    @property
+    def path(self) -> str:
+        """The end of it, if it is very long. It is only put together when asked for: a hundred thousand files can be in
+        the same folder with a long name."""
+        entry, parts, left = self, [], MAX_PATH
+        while entry is not None and left > 0:
+            parts.append(entry.name)
+            left -= len(entry.name) + 1
+            entry = entry.folder
+        return "/".join(filter(None, reversed(parts)))[-MAX_PATH:]
 
 
 @dataclass
@@ -56,15 +75,26 @@ class Toc:
     entries: list
     heap: int                                       # file offset where the heap starts
     certificates: list = field(default_factory=list)  # DER bytes, signing certificate first
+    note: str = ""                                  # why some of it was not read
 
 
-# ---------------------------------------------------------------- XML without a DTD
+# ---------------------------------------------------------------- the XML in it
+
+_TAGS = {"xar", "toc", "file", "name", "type", "link", "data", "offset", "length", "size", "encoding", "signature",
+         "x-signature", "KeyInfo", "X509Data", "X509Certificate"}
+
 
 class _Node:
     __slots__ = ("tag", "attrs", "children", "text")
 
-    def __init__(self, tag: str, attrs: dict):
-        self.tag, self.attrs, self.children, self.text = tag, attrs, [], ""
+    def __init__(self, tag: str, attrs: dict | None):
+        self.tag, self.attrs, self.children, self.text = tag, attrs, (), ""     # most have nothing in them
+
+    def add(self, node: _Node) -> None:
+        if self.children:
+            self.children.append(node)
+        else:
+            self.children = [node]
 
     def find(self, tag: str):
         return next((c for c in self.children if c.tag == tag), None)
@@ -74,41 +104,57 @@ class _Node:
         return node.text.strip() if node is not None else ""
 
 
-def _parse_xml(raw: bytes) -> _Node:
-    """A small element tree. Documents with a DTD are refused: a table of contents never has one,
-    and that keeps entity tricks (billion laughs, external entities) out."""
+class _Enough(Exception):
+    pass
+
+
+def _parse_xml(raw: bytes) -> tuple[_Node, str]:
+    """A tree of the elements that matter here, without what is in others, and what is wrong with the rest."""
     parser = expat.ParserCreate()
     parser.buffer_text = True           # fewer calls for a text of many lines and references
-    root = _Node("", {})
-    stack, count = [(root, [])], [0]    # the open elements, each with the pieces of its text
+    root = _Node("", None)
+    stack, count, passed = [(root, [])], 0, 0       # the open elements, each with the pieces of its text
 
     def start(tag, attrs):
-        count[0] += 1
-        if count[0] > MAX_NODES:
-            raise XarError("table of contents too large")
-        node = _Node(tag, attrs)
-        stack[-1][0].children.append(node)
+        nonlocal count, passed
+        name = tag.rpartition(":")[2]
+        if passed or name not in _TAGS:
+            passed += 1
+            return
+        count += 1
+        if count > MAX_NODES:
+            raise _Enough
+        node = _Node(name, attrs or None)
+        stack[-1][0].add(node)
         stack.append((node, []))
 
     def end(_tag):
+        nonlocal passed
+        if passed:
+            passed -= 1
+            return
         node, pieces = stack.pop()
         node.text = "".join(pieces)
 
     def text(data):
-        stack[-1][1].append(data)
-
-    def refuse(*_args):
-        raise XarError("table of contents declares a DTD")
+        if not passed:
+            stack[-1][1].append(data)
 
     parser.StartElementHandler, parser.EndElementHandler, parser.CharacterDataHandler = start, end, text
-    parser.StartDoctypeDeclHandler = parser.EntityDeclHandler = refuse
+    # With this one, what the document declares to stand for other text is left out, as the Mac's reader does it.
+    parser.DefaultHandler = lambda _data: None
+    trouble = ""
     try:
-        parser.Parse(raw, True)
+        parser.Parse(raw[:MAX_TOC], len(raw) <= MAX_TOC)
+    except _Enough:
+        trouble = CUT
     except expat.ExpatError as e:
-        raise XarError(f"table of contents is not valid XML ({e})") from None
+        trouble = f"its table of contents is damaged ({e})"
+        if not root.children:
+            raise XarError(f"table of contents is not valid XML ({e})") from None
     if not root.children:
         raise XarError("empty table of contents")
-    return root.children[0]
+    return root.children[0], trouble or CUT * (len(raw) > MAX_TOC)
 
 
 # ---------------------------------------------------------------- xar
@@ -120,36 +166,32 @@ def is_xar(data: bytes) -> bool:
 def read_toc(data: bytes) -> Toc:
     if not is_xar(data):
         raise XarError("not a xar archive")
-    hsize, _version, clen, ulen, _alg = struct.unpack_from(">HHQQI", data, 4)
+    hsize, _version, clen, _ulen, _alg = struct.unpack_from(">HHQQI", data, 4)
     if hsize < 28 or hsize + clen > len(data):
         raise XarError("the table of contents lies outside the file")
-    if ulen > MAX_TOC:
-        raise XarError(f"table of contents claims {ulen} bytes")
     d = zlib.decompressobj()
     try:
         raw = d.decompress(data[hsize:hsize + clen], MAX_TOC + 1)
     except zlib.error as e:
         raise XarError(f"table of contents does not decompress ({e})") from None
-    if len(raw) > MAX_TOC:
-        raise XarError("table of contents too large")
-    root = _parse_xml(raw)
+    root, note = _parse_xml(raw)
     toc = root.find("toc")
     if root.tag != "xar" or toc is None:
         raise XarError("no table of contents")
-    out = Toc(entries=[], heap=hsize + clen)
+    out = Toc(entries=[], heap=hsize + clen, note=note)
     for sig in ("signature", "x-signature"):
         node = toc.find(sig)
         if node is None:
             continue
         for cert in _walk(node):
-            if cert.tag.endswith("X509Certificate"):
+            if cert.tag == "X509Certificate":
                 try:
                     out.certificates.append(base64.b64decode("".join(cert.text.split()), validate=True))
                 except (ValueError, TypeError):
                     pass
         if out.certificates:
             break
-    _files(toc, "", out.entries, 0)
+    _files(toc, out.entries)
     return out
 
 
@@ -162,15 +204,14 @@ def _walk(node: _Node):
         todo += reversed(node.children)
 
 
-def _files(node: _Node, prefix: str, out: list, depth: int) -> None:
-    if depth > 64:
-        return
-    for f in node.children:
-        if f.tag != "file":
+def _files(toc: _Node, out: list) -> None:
+    todo: list[tuple[_Node, Entry | None]] = [(f, None) for f in reversed(toc.children) if f.tag == "file"]
+    while todo:
+        f, folder = todo.pop()
+        if not f.children:
             continue
         name = f.value("name").replace("\\", "/").strip("/")
-        path = f"{prefix}/{name}" if prefix else name
-        e = Entry(path=path, kind=f.value("type") or "file")
+        e = Entry(name=name[-MAX_NAME:], kind=f.value("type") or "file", folder=folder)
         if e.kind == "symlink":
             e.target = f.value("link")
         data = f.find("data")
@@ -182,30 +223,30 @@ def _files(node: _Node, prefix: str, out: list, depth: int) -> None:
             except ValueError:
                 e.offset = -1
             enc = data.find("encoding")
-            e.encoding = enc.attrs.get("style", "") if enc is not None else ""
+            e.encoding = enc.attrs.get("style", "") if enc is not None and enc.attrs else ""
         out.append(e)
-        _files(f, path, out, depth + 1)
+        todo += [(inner, e) for inner in reversed(f.children) if inner.tag == "file"]
 
 
 def _decoder(encoding: str):
     """A function that decodes up to `limit` bytes of a xar member's data."""
     enc = encoding.lower()
     if "gzip" in enc or "zlib" in enc:
-        def decode(raw: bytes, limit: int) -> bytes:
+        def decode(raw: bytes, limit: int, work: Work) -> bytes:
             # "application/x-gzip" in xar is a zlib stream; accept real gzip and raw deflate too.
             for wbits in (15, 31, -15):
                 try:
-                    return zlib.decompressobj(wbits).decompress(raw, limit + 1)
+                    return Stream(zlib.decompressobj(wbits), raw, work).read(limit + 1)
                 except zlib.error:
                     continue
             raise ValueError("not zlib, gzip or deflate data")
         return decode
     if "bzip2" in enc:
-        return lambda raw, limit: bz2.BZ2Decompressor().decompress(raw, limit + 1)
+        return lambda raw, limit, work: Stream(bz2.BZ2Decompressor(), raw, work).read(limit + 1)
     if "lzma" in enc or "xz" in enc:
-        return lambda raw, limit: lzma.LZMADecompressor().decompress(raw, limit + 1)
+        return lambda raw, limit, work: Stream(lzma.LZMADecompressor(), raw, work).read(limit + 1)
     if enc in ("", "application/octet-stream"):
-        return lambda raw, limit: raw
+        return lambda raw, limit, work: raw
     return None
 
 
@@ -215,51 +256,60 @@ def members(data: bytes, budget: Budget) -> Iterator[Member]:
     except (XarError, struct.error) as e:
         yield Member("", note=f"unreadable xar archive: {e}")
         return
-    lim = budget.limits
+    lim, work = budget.limits, Work(budget.limits.max_work_bytes)
     # 7-Zip makes a file of whatever has contents, but for a folder, and so also of a link that has some.
-    files = [e for e in toc.entries if e.kind == "file" or e.kind != "directory" and (e.offset >= 0 or e.target)]
+    files = [e for e in toc.entries if e.kind != "directory" and (e.offset >= 0 or e.target or e.kind == "file" and e.name)]
+    if toc.note:
+        yield Member("", note=toc.note)
     if len(files) > lim.max_members:
         yield Member("", note=f"only the first {lim.max_members} of {len(files)} files scanned")
         files = files[:lim.max_members]
     for e in files:
+        path = e.path
         if e.target:
-            yield Member(e.path, link=links.Link(e.path, e.target))
+            yield Member(path, link=links.Link(path, e.target))
         if e.offset < 0:
             if not e.target:
-                yield Member(e.path, b"")
+                yield Member(path, b"")
             continue
         start = toc.heap + e.offset
         if start + e.length > len(data):
-            yield Member(e.path, note="its data lies past the end of the file")
+            yield Member(path, note="its data lies past the end of the file")
             continue
         if e.size >= lim.bomb_bytes and e.size / max(e.length, 1) > lim.max_ratio:
-            yield Member(e.path, bomb=3, note=f"expands to {gib(e.size)}, not unpacked")
+            yield Member(path, bomb=3, note=f"expands to {gib(e.size)}, not unpacked")
             continue
         decode = _decoder(e.encoding)
         if decode is None:
-            yield Member(e.path, note=f"stored with an unknown method ({e.encoding}), not unpacked")
+            yield Member(path, note=f"stored with an unknown method ({e.encoding}), not unpacked")
             continue
+        if not work.spend(e.length):        # they can all have the same data
+            yield Member("", note=too_much_work(lim))
+            return
         raw = data[start:start + e.length]
-        unpack = e.path.rsplit("/", 1)[-1] in ("Payload", "Scripts")
+        unpack = e.base in ("Payload", "Scripts")
         if unpack and e.encoding.lower() in ("", "application/octet-stream") and _stream(raw) is not None:
             # Stored as it is (the usual case): its files are read straight from the stream, each
             # within the limits, however large the Payload is.
-            yield from cpio_members(raw, e.path, budget)
+            yield from cpio_members(raw, path, budget, work)
             continue
         cap = min(lim.max_member_bytes, lim.max_total_bytes - budget.used)
         try:
-            body = decode(raw, cap)
+            body = decode(raw, cap, work)
         except (ValueError, EOFError, OSError, lzma.LZMAError, zlib.error) as err:
-            yield Member(e.path, note=f"unreadable: {err}")
+            yield Member(path, note=f"unreadable: {err}")
             continue
+        if work.over:
+            yield Member("", note=too_much_work(lim))
+            return
         if len(body) > cap:
-            yield Member(e.path, note=f"larger than {_size(cap)} or the archive size budget, skipped")
+            yield Member(path, note=f"larger than {_size(cap)} or the archive size budget, skipped")
             continue
         if unpack and _stream(body) is not None:
-            yield from cpio_members(body, e.path, budget)
+            yield from cpio_members(body, path, budget, work)
             continue
         budget.take(len(body))
-        yield Member(e.path, data=body)
+        yield Member(path, data=body)
 
 
 def _size(n: int) -> str:
@@ -281,7 +331,9 @@ class _Pbzx(io.RawIOBase):
         return True
 
     def read(self, n: int = -1) -> bytes:
-        while self._more and (n < 0 or len(self._buf) - self._pos < n):
+        have = len(self._buf) - self._pos
+        parts = [self._buf[self._pos:]] if self._more and (n < 0 or have < n) else []
+        while self._more and (n < 0 or have < n):
             if self._at + 16 > len(self._raw):
                 self._more = False
                 break
@@ -292,8 +344,11 @@ class _Pbzx(io.RawIOBase):
                 raise ValueError("pbzx chunk runs past the end")
             if chunk[:6] == b"\xfd7zXZ\x00":
                 chunk = lzma.LZMADecompressor(format=lzma.FORMAT_XZ).decompress(chunk, 1 << 24)
-            self._buf, self._pos = self._buf[self._pos:] + chunk, 0
+            parts.append(chunk)
+            have += len(chunk)
             self._more = bool(flags & (1 << 24))
+        if parts:
+            self._buf, self._pos = b"".join(parts), 0
         if n < 0:
             n = len(self._buf) - self._pos
         out = self._buf[self._pos:self._pos + n]
@@ -317,12 +372,13 @@ def _stream(body: bytes):
     return None
 
 
-def cpio_members(body: bytes, prefix: str, budget: Budget) -> Iterator[Member]:
-    """The files and links in a (possibly compressed) cpio archive, named prefix/path."""
+def cpio_members(body: bytes, prefix: str, budget: Budget, work: Work | None = None) -> Iterator[Member]:
+    """The files and links in a (possibly compressed) cpio archive, named prefix/path. `work` is what may be done for
+    this one and others."""
     if _stream(body) is None:
         yield Member(prefix, note="not a cpio archive, not unpacked")
     else:
-        yield from cpio.members(lambda: _stream(body), prefix, budget)
+        yield from cpio.members(lambda: _stream(body), prefix, budget, work)
 
 
 # ---------------------------------------------------------------- warning signs
@@ -349,23 +405,20 @@ def package_findings(data: bytes) -> list[Finding]:
         toc = read_toc(data)
     except (XarError, struct.error):
         return []
-    files = {e.path: e for e in toc.entries if e.kind == "file"}
-    if not any(p.rsplit("/", 1)[-1] in ("PackageInfo", "Distribution", "Payload") for p in files):
+    parts = [e for e in toc.entries if e.kind == "file" and e.base in ("PackageInfo", "Distribution", "Payload", "Scripts")]
+    if all(e.base == "Scripts" for e in parts):
         return []        # a xar archive, but not an installer package
-    budget = Budget(_small_limits())
-    texts = {}
-    for name in [p for p in files if p.rsplit("/", 1)[-1] in ("Distribution", "PackageInfo")]:
-        m = _read_member(data, toc, files[name])
-        if m is not None:
-            texts[name] = m
-    scripts = {}
-    for path, e in files.items():
-        if path.rsplit("/", 1)[-1] == "Scripts":
-            raw = _read_member(data, toc, e)
-            if raw is not None:
-                for m in cpio_members(raw, path, budget):
-                    if m.data is not None:
-                        scripts[m.name] = m.data
+    # All of them can have the same data, which are read once then.
+    budget, reader = Budget(_small_limits()), _Reader(data, toc)
+    texts, scripts = {}, {}
+    for e in parts[:MAX_PARTS]:
+        if e.base != "Payload" and (raw := reader.read(e)) is not None:
+            if e.base != "Scripts":
+                texts[e.path] = raw
+                continue
+            for m in cpio_members(raw, e.path, budget, reader.work):
+                if m.data is not None:
+                    scripts[m.name] = m.data
     out = []
     signer = _cert_name(toc.certificates)
     detail = f"signed by {signer} (certificate not checked)" if signer else \
@@ -377,7 +430,7 @@ def package_findings(data: bytes) -> list[Finding]:
     entry_points = sorted(entry_points)
     if entry_points:
         detail += "; runs scripts as root while installing: " + ", ".join(entry_points)
-    payload = sum(1 for p in files if p.rsplit("/", 1)[-1] == "Payload")
+    payload = sum(e.base == "Payload" for e in parts)
     out.append(Finding("macpkg", "Mac installer package", 1,
                        detail + (f"; {payload} component package(s)" if payload > 1 else "")))
     for name, text in texts.items():
@@ -408,18 +461,25 @@ def _small_limits():
     return Limits(max_members=1000, max_member_bytes=4 << 20, max_total_bytes=32 << 20, max_work_bytes=64 << 20)
 
 
-def _read_member(data: bytes, toc: Toc, e: Entry, limit: int = 8 << 20) -> bytes | None:
-    start = toc.heap + e.offset
-    if e.offset < 0 or start + e.length > len(data):
-        return None
-    decode = _decoder(e.encoding)
-    if decode is None:
-        return None
-    try:
-        body = decode(data[start:start + e.length], limit)
-    except (ValueError, EOFError, OSError, lzma.LZMAError, zlib.error):
-        return None
-    return body if len(body) <= limit else None
+class _Reader:
+    """Reads files of a package, but the same data only once, and as long as there is work left."""
+
+    def __init__(self, data: bytes, toc: Toc):
+        self.data, self.heap, self.work = data, toc.heap, Work(_small_limits().max_work_bytes)
+        self.seen: set[tuple[int, int, str]] = set()
+
+    def read(self, e: Entry, limit: int = 8 << 20) -> bytes | None:
+        start, decode, what = self.heap + e.offset, _decoder(e.encoding), (e.offset, e.length, e.encoding)
+        if e.offset < 0 or start + e.length > len(self.data) or decode is None or what in self.seen:
+            return None
+        self.seen.add(what)
+        if not self.work.spend(e.length):
+            return None
+        try:
+            body = decode(self.data[start:start + e.length], limit, self.work)
+        except (ValueError, EOFError, OSError, lzma.LZMAError, zlib.error):
+            return None
+        return body if len(body) <= limit and not self.work.over else None
 
 
 _CN = re.compile(rb"\x06\x03\x55\x04\x03[\x0c\x13\x14\x16]([\x01-\x7f])")

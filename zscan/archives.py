@@ -101,6 +101,41 @@ class Work:
         return True
 
 
+class Stream:
+    """Unpacks bytes with a decompressor of zlib, bz2 or lzma, no more than asked for, or than there is work left. Many
+    streams in a file can be the same bytes, or unpack to much before they turn out to be damaged: all counts."""
+
+    PIECE = 1 << 16             # bytes given to it at once: zlib hands back what it had no use for each time
+
+    def __init__(self, decompressor, data: bytes, work: Work, at: int = 0):
+        self.d, self.data, self.work, self.at = decompressor, data, work, at
+
+    def read(self, n: int) -> bytes:
+        """The next n bytes. There are fewer at the end of the stream, or if the work got too much."""
+        parts = []
+        while n > 0 and (part := self._next(min(n, 1 << 20))) and self.work.spend(len(part)):
+            parts.append(part)
+            n -= len(part)
+        return b"".join(parts)
+
+    def _next(self, most: int) -> bytes:
+        d = self.d
+        while not d.eof:
+            piece = getattr(d, "unconsumed_tail", b"")
+            if not piece and getattr(d, "needs_input", True):
+                piece = self.data[self.at:self.at + self.PIECE]
+                self.at += len(piece)
+            out = d.decompress(piece, most)
+            if out or not piece:
+                return out
+        return b""
+
+
+def too_much_work(limits: Limits) -> str:
+    """What to say when the work is over."""
+    return f"reading on would mean unpacking more than {limits.max_work_bytes >> 20} MiB"
+
+
 def iter_members(data: bytes, file_type: str, budget: Budget) -> Iterator[Member]:
     try:
         if file_type == "zip":
@@ -326,7 +361,7 @@ def libarchive_members(data: bytes, kind: str, budget: Budget) -> Iterator[Membe
                 # In a cabinet each member is unpacked on the way to the next one, read or skipped.
                 work += entry.size or 0
                 if work > lim.max_work_bytes:
-                    stopped = f"reading on would mean unpacking more than {lim.max_work_bytes >> 20} MiB"
+                    stopped = too_much_work(lim)
                     break
                 done += 1
                 yield _libarchive_member(entry, len(data), budget)
