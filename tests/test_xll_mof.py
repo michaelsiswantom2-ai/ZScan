@@ -3,6 +3,7 @@ non-runnable DLL and the MOF commands only name a calculator or an example host.
 import pytest
 
 from samples import CODE_RX, build_pe
+from zscan import wmi
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -87,6 +88,17 @@ def test_script_consumer_is_scanned_as_a_member_utf16(scanner, tmp_path):
     assert [s for _, s in titles(rep, "wmi")] == [4]
     [child] = rep.children
     assert child.path.endswith("!wmi-consumer-1.vbs")
+
+
+def test_strings_in_a_consumer():
+    """MOF joins strings that follow each other, and a script's own "};" is no end."""
+    text = ('instance of ActiveScriptEventConsumer as $a { /* } ; "x" */ Name = "a}; b"; // it\'s "one\n'
+            'ScriptText = "function f() {};\\n" // more\n "\\"f\\"()" /* ; */ "\\\\"; ScriptingEngine="JScript" } ;'
+            "INSTANCE\nOF CommandLineEventConsumer{CommandLineTemplate = \"cmd\"\n\t\".exe\";};"
+            "instance of CommandLineEventConsumer { ExecutablePath = \"calc.exe\"")
+    assert wmi.consumers(text) == [
+        ("ActiveScriptEventConsumer", {"scripttext": 'function f() {};\n"f"()\\', "scriptingengine": "JScript"}),
+        ("CommandLineEventConsumer", {"commandlinetemplate": "cmd.exe"})]
 
 
 def test_unbound_consumer_is_med(scanner, tmp_path):

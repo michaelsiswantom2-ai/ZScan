@@ -18,6 +18,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import xmltags
 from .analysis import Finding, string_findings
 from .lnk import RISKY_ARGS, _INTERP
 
@@ -327,26 +328,25 @@ def _services(winreg) -> list:
     return out
 
 
-_EXEC = re.compile(r"<Exec>.*?<Command>(.*?)</Command>(?:\s*<Arguments>(.*?)</Arguments>)?", re.S | re.I)
-
-
 def _task_entries(path: str, root: str) -> list:
     try:
         raw = open(path, "rb").read(1 << 20)
     except OSError:
         return []
     text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+    actions: list[dict] = []
+    for tag, _, inner in xmltags.walk(text, "Exec|Command|Arguments"):
+        if tag == "exec":
+            actions.append({})
+        elif actions and not tag.startswith("/"):
+            actions[-1][tag] = inner.strip()
     out = []
-    for cmd, args in _EXEC.findall(text):
-        cmd = _unxml(cmd.strip())
-        line = f'"{cmd}" {_unxml(args.strip())}'.strip() if " " in cmd else f"{cmd} {_unxml(args.strip())}".strip()
-        out.append(Entry(f"Scheduled task: {os.path.relpath(path, root)}", line, source=path))
+    for action in actions:
+        cmd, args = action.get("command", ""), action.get("arguments", "")
+        if cmd:
+            line = f'"{cmd}" {args}'.strip() if " " in cmd else f"{cmd} {args}".strip()
+            out.append(Entry(f"Scheduled task: {os.path.relpath(path, root)}", line, source=path))
     return out
-
-
-def _unxml(s: str) -> str:
-    return (s.replace("&quot;", '"').replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&amp;", "&"))
 
 
 # ---------------------------------------------------------------- Linux
@@ -389,14 +389,14 @@ def _linux(home: str, root: str = "/") -> list:
             text = open(p, encoding="utf-8", errors="replace").read(1 << 20)
         except OSError:
             continue
-        for m in re.finditer(r"^\s*Exec(?:Start|StartPre|StartPost)\s*=\s*[-@+!:]*(.+)$", text, re.M):
+        for m in re.finditer(r"^[ \t]*Exec(?:Start|StartPre|StartPost)[ \t]*=[ \t]*[-@+!:]*(.+)$", text, re.M):
             out.append(Entry(f"systemd: {p}", m.group(1).strip(), source=p))
     for p in sorted(glob.glob(os.path.join(home, ".config/autostart/*.desktop")) + glob.glob(r("/etc/xdg/autostart/*.desktop"))):
         try:
             text = open(p, encoding="utf-8", errors="replace").read(1 << 20)
         except OSError:
             continue
-        for m in re.finditer(r"^Exec\s*=\s*(.+)$", text, re.M):
+        for m in re.finditer(r"^Exec[ \t]*=[ \t]*(.+)$", text, re.M):
             out.append(Entry(f"autostart: {p}", m.group(1).strip(), source=p))
     for name in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".bash_login", ".zprofile", ".zlogin",
                  ".config/fish/config.fish"):

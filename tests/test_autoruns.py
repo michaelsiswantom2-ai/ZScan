@@ -130,6 +130,16 @@ def test_scheduled_task_xml(tmp_path):
     assert entry.findings()[0].title == "Starts mshta with a risky command line"
 
 
+def test_scheduled_task_written_in_other_ways(tmp_path):
+    """Its actions can have a name, and their parts come in any order."""
+    task = tmp_path / "Task"
+    task.write_text("<Task><Actions><!-- <Exec><Command>a.exe</Command></Exec> --><Exec id='1'><Arguments>/c &#34;x&#34; "
+                    "<![CDATA[> y]]></Arguments><Command>\n cmd.exe </Command></Exec><Exec><Command>C:\\My Apps\\b.exe</Command>"
+                    "</Exec><Exec><Command></Command></Exec><ComHandler/><t:Exec><t:Command>c.exe</t:Command>")
+    assert [e.command for e in autoruns._task_entries(str(task), str(tmp_path))] == [
+        'cmd.exe /c "x" > y', '"C:\\My Apps\\b.exe"', "c.exe"]
+
+
 def test_autoruns_and_watch_conflict(tmp_path):
     with pytest.raises(SystemExit):
         main(["--autoruns", "--watch", str(tmp_path)])

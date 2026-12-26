@@ -88,6 +88,13 @@ def test_quiet_changes(scanner, tmp_path, body):
     assert found(scan(scanner, tmp_path, "a.reg", reg(body))) == []
 
 
+def test_continued_lines():
+    text = ("Windows Registry Editor Version 5.00\n[HKEY_CURRENT_USER\\Software\\A]\n"
+            '"One"=hex(2):25,\\  \n  00,\\\n\t41,00\n"Two"="b\\\\"\n"Three"=hex:01,\\\n"Four"="4\\')
+    assert [(name, value) for _, name, value in regfile.values(text)] == [
+        ("one", "%A"), ("two", "b\\"), ("three", 'hex:01,"Four"="4\\')]
+
+
 def test_not_a_registry_file(scanner, tmp_path):
     text = b"[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\n\"x\"=\"powershell -enc AAAA\"\n"
     assert regfile.findings(text) == []           # no header: regedit refuses it, so does this

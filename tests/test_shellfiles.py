@@ -85,6 +85,21 @@ def test_library_on_webdav_is_high(scanner, tmp_path):
     assert shell(rep) == [("Windows library file (.library-ms) shows a folder from another computer", 4)]
 
 
+@pytest.mark.parametrize("place", [
+    "<url>\n<!-- https://www.example.com/ -->\\\\files.example.net\\docs</url>",
+    "<x:url a='b'><![CDATA[\\\\files.example.net]]>&#92;docs</x:url >", "\\\\files.example.net\\docs"])
+def test_library_written_in_other_ways(scanner, tmp_path, place):
+    data = (LIBRARY % "").replace("<url></url>", place)
+    assert place in data
+    assert [s for _, s in shell(scan(scanner, tmp_path, "a.library-ms", data.encode()))] == [4]
+
+
+def test_library_with_a_remote_icon(scanner, tmp_path):
+    data = (LIBRARY % "").replace("<version>", "<iconReference>\n \\\\files.example.net\\a.ico </iconReference><version>")
+    [(title, sev)] = shell(scan(scanner, tmp_path, "a.library-ms", data.encode()))
+    assert sev == 3 and title.endswith("loads its icon from another computer")
+
+
 def test_search_connector_on_share_is_high(scanner, tmp_path):
     data = ('<?xml version="1.0" encoding="UTF-8"?><searchConnectorDescription xmlns="x">'
             '<simpleLocation><url>\\\\files.example.net\\docs</url></simpleLocation></searchConnectorDescription>')
@@ -178,6 +193,16 @@ def test_clickonce_manifest_from_a_server(scanner, tmp_path):
     [(title, sev)] = shell(rep)
     assert sev == 3 and title.startswith("ClickOnce deployment manifest")
     assert "not signed" in [f for f in rep.findings if f.source == "shellfile"][0].detail
+
+
+def test_clickonce_manifest_written_in_another_way(scanner, tmp_path):
+    text = APPLICATION.replace('<deploymentProvider codebase="%s" />', "<a:deploymentProvider\n x='>' codebase = '%s'/>")
+    assert "a:deploymentProvider" in text
+    for comment in ("", "<!-- <deploymentProvider codebase='file:///C:/Apps/Viewer.application'/> -->"):
+        data = (comment + text % "https&#58;//files.example.net/Viewer.application").encode()
+        assert [s for _, s in shell(scan(scanner, tmp_path, "Viewer.application", data))] == [3]
+    data = (text % "").replace("<a:deploymentProvider", "<!-- <deploymentProvider codebase='https://a.example/'/> --><a:b")
+    assert shell(scan(scanner, tmp_path, "Viewer.application", data.encode())) == []
 
 
 def test_clickonce_manifest_on_this_computer_is_quiet(scanner, tmp_path):

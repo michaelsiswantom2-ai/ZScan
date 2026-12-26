@@ -26,9 +26,10 @@ from dataclasses import dataclass, field
 from typing import Iterator
 from xml.parsers import expat
 
-from . import cpio, links
+from . import cpio, links, xmltags
 from .analysis import Finding
 from .archives import Budget, Member, gib
+from .search import behind
 
 MAX_TOC = 16 << 20           # bytes of table of contents, uncompressed
 MAX_NODES = 2_000_000        # XML elements in it
@@ -326,13 +327,14 @@ def cpio_members(body: bytes, prefix: str, budget: Budget) -> Iterator[Member]:
 # the JavaScript only to compare versions and disk space.
 _SYSTEM_RUN = re.compile(rb"system\s*\.\s*run(?:Once)?\s*\(([^)]{0,300})", re.S)
 _SHELL_WORK = re.compile(rb"/bin/(?:ba|z)?sh|curl|wget|osascript|python|perl|base64|launchctl", re.I)
-_SCRIPT_NAMES = re.compile(rb"<(preinstall|postinstall|preflight|postflight)\b[^>]*\bfile\s*=\s*[\"']([^\"']+)")
+_SCRIPT_TAGS = "preinstall|postinstall|preflight|postflight"
 # An install script that fetches code and runs it, or runs commands it carries encoded.
-_PIPE_TO_SHELL = re.compile(rb"\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:/bin/|/usr/bin/(?:env\s+)?)?(?:ba|z)?sh\b")
-_FETCH_TO_FILE = re.compile(rb"\b(?:curl|wget)\b[^\n;|]*?(?:\s-o\s*|\s--output[=\s]|\s-O\b|>\s*)")
-_MAKE_RUNNABLE = re.compile(rb"\bchmod\s+(?:-[a-z]+\s+)*(?:[ugoa]*\+[rw]*x|[0-7]?[0-7]*[1357][0-7]{0,2})\b", re.I)
-_ENCODED = re.compile(rb"\bbase64\s+(?:-d|-D|--decode)\b[^\n]*\|\s*(?:/bin/)?(?:ba|z)?sh\b|"
-                      rb"\becho\s+[\"']?[A-Za-z0-9+/=]{40,}[\"']?\s*\|\s*base64\s+(?:-d|-D|--decode)")
+_FETCH = re.compile(rb"\b(?:curl|wget)\b")
+_TO_SHELL = re.compile(rb"\|\s*(?:sudo\s+)?(?:/bin/|/usr/bin/(?:env\s+)?)?(?:ba|z)?sh\b")
+_TO_FILE = re.compile(rb"\s-o|\s--output[=\s]|\s-O\b|>")
+_MAKE_RUNNABLE = re.compile(rb"\bchmod\s+(?:-[a-z]+\s+){0,9}(?:[ugoa]*\+[rw]*x|[0-7]*[1357][0-7]{0,2})\b", re.I)
+_DECODE = re.compile(rb"\bbase64\s+(?:-d|-D|--decode)\b")
+_ENCODED = re.compile(rb"\becho\s+[\"']?[A-Za-z0-9+/=]{40,}[\"']?\s*\|\s*base64\s+(?:-d|-D|--decode)")
 
 
 def package_findings(data: bytes) -> list[Finding]:
@@ -364,8 +366,8 @@ def package_findings(data: bytes) -> list[Finding]:
     detail = f"signed by {signer} (certificate not checked)" if signer else \
         ("signed (certificate not checked)" if toc.certificates else "not signed")
     # The scripts PackageInfo names, and those the Installer runs by their name alone.
-    entry_points = {n.decode() for name, t in texts.items() if name.endswith("PackageInfo")
-                    for n, _ in _SCRIPT_NAMES.findall(t)}
+    entry_points = {tag for name, t in texts.items() if name.endswith("PackageInfo")
+                    for tag, attributes, _ in xmltags.walk(xmltags.decode(t), _SCRIPT_TAGS, "file") if attributes.get("file")}
     entry_points |= {n.rsplit("/", 1)[-1] for n in scripts if n.endswith(("Scripts/preinstall", "Scripts/postinstall"))}
     entry_points = sorted(entry_points)
     if entry_points:
@@ -384,11 +386,12 @@ def package_findings(data: bytes) -> list[Finding]:
                                f"system.run({shown}...); this happens before you agree to install"))
     for name, text in scripts.items():
         short = name.rsplit("/", 1)[-1]
-        if _PIPE_TO_SHELL.search(text) or (_FETCH_TO_FILE.search(text) and _MAKE_RUNNABLE.search(text)):
+        if behind(_FETCH, b"\n|;", _TO_SHELL, text) or (
+                _MAKE_RUNNABLE.search(text) and behind(_FETCH, b"\n|;", _TO_FILE, text)):
             out.append(Finding("macpkg", "Install script downloads and runs code as root", 3, short))
             break
     for name, text in scripts.items():
-        if _ENCODED.search(text):
+        if _ENCODED.search(text) or behind(_DECODE, b"\n", _TO_SHELL, text):
             out.append(Finding("macpkg", "Install script runs commands it carries encoded", 3,
                                name.rsplit("/", 1)[-1]))
             break

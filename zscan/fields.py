@@ -49,7 +49,7 @@ MAX_GROUPS = 10_000         # RTF groups followed
 _INTERPRETER = re.compile(r"(?:^|[\\/\s\"'])(" + "|".join(INTERPRETERS) + r")(?:\.exe)?(?=$|[\s\"'])", re.I)
 _PROGRAM_PATH = re.compile(r"[\\/]|\.(?:exe|com|bat|cmd|scr|pif)\b", re.I)
 _SWITCH = re.compile(r"\\[A-Za-z*@#!]")
-_TYPE = re.compile(r"\s*\"?\s*(\w+)")
+_TYPE = re.compile(r"\s*(?:\"\s*)?(\w+)")
 
 
 class Budget:
@@ -163,7 +163,7 @@ def arguments(instruction: str) -> list[str]:
 # ---------------------------------------------------------------- Word 2007+ and Word XML
 
 _XML = re.compile(xmltags.start("fldChar|instrText|fldSimple|t") + r"|<!\[CDATA\[|<!--")
-_XML_TEXT = re.compile(r"<!\[CDATA\[(.*?)\]\]>|<!--.*?-->|&#?\w{1,32};|<[^<>]*>", re.S)
+_XML_TEXT = re.compile(r"<!\[CDATA\[(.*?)(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|&#?\w{1,32};|<[^<>]*>", re.S)
 _WANTED = frozenset(("fldchartype", "dirty", "instr"))
 _UPDATE_FIELDS = xmltags.Tags("updateFields", "val")
 WORD_NAMESPACES = {"http://schemas.openxmlformats.org/wordprocessingml/2006/main",      # Office 2007 and later

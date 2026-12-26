@@ -22,19 +22,24 @@ import json
 import re
 
 from .analysis import Finding
+from .search import behind
 
 MAX_SIZE = 1 << 20
 GROUP = "package"
 INSTALL_HOOKS = ("preinstall", "install", "postinstall")
 
-_DOWNLOAD = re.compile(r"\b(curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|bitsadmin|certutil\b[^|&;]*"
-                       r"-urlcache|Start-BitsTransfer)\b|https?://", re.I)
+_DOWNLOAD = re.compile(r"\b(curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|bitsadmin|Start-BitsTransfer)\b|"
+                       r"https?://", re.I)
+_CERTUTIL, _URLCACHE = re.compile(r"\bcertutil\b", re.I), re.compile(r"-urlcache\b", re.I)
 _RUN_FETCHED = re.compile(r"\|\s*(sudo\s+)?(sh|bash|zsh|dash|node|python3?|perl|iex|Invoke-Expression)\b|"
                           r"\bchmod\s+\+?[0-7]*x|\b(iex|Invoke-Expression)\b|&&\s*\./|;\s*\./|"
                           r"\bstart(-process)?\b\s+\S+\.(exe|bat|cmd|ps1|vbs|js)\b", re.I)
-_ENCODED_PS = re.compile(r"\b(powershell|pwsh)(\.exe)?\b.*\s-e(nc(odedcommand)?)?\s+[A-Za-z0-9+/=]{16,}", re.I)
+_POWERSHELL = re.compile(r"\b(powershell|pwsh)\b", re.I)
+_ENCODED = re.compile(r"\s-e(nc(odedcommand)?)?\s+[A-Za-z0-9+/=]{16,}", re.I)
 _INLINE = re.compile(r"\b(node|nodejs)\s+(-e|--eval|-p|--print)\b|\bpython[0-9.]*\s+-c\b|"
-                     r"\b(base64\s+(-d|--decode)|atob\(|Buffer\.from\([^)]*base64|frombase64string)", re.I)
+                     r"\b(base64\s+(-d|--decode)|atob\(|frombase64string)", re.I)
+_BUFFER, _BASE64 = re.compile(r"\bBuffer\.from\(", re.I), re.compile("base64", re.I)
+_DECODE_BASE64, _TO_SHELL = re.compile(r"base64\s+(-d|--decode)", re.I), re.compile(r"\|\s*(sh|bash|node|python3?)\b", re.I)
 
 # Inline code that only requires a local file (core-js: node -e "try{require('./postinstall')}catch(e){}") is fine.
 _INLINE_RISKY = re.compile(r"\b(eval|Function)\s*\(|child_process|execSync|spawn\(|base64|fromCharCode|\\x[0-9a-f]{2}",
@@ -51,28 +56,59 @@ _PY_RUN = re.compile(r"\bsubprocess\b|\bos\.(system|popen|startfile|exec\w*|spaw
 
 def _hook_finding(hook: str, command: str) -> Finding | None:
     shown = f"{hook}: {command[:200]}"
-    if _ENCODED_PS.search(command) or (_DOWNLOAD.search(command) and _RUN_FETCHED.search(command)):
+    downloads = _DOWNLOAD.search(command) or behind(_CERTUTIL, "|&;", _URLCACHE, command)
+    inline = _INLINE.search(command) or behind(_BUFFER, ")", _BASE64, command)
+    if behind(_POWERSHELL, "\n", _ENCODED, command) or (downloads and _RUN_FETCHED.search(command)):
         return Finding("package", "npm package downloads and runs code when installed", 4, shown, group=GROUP)
-    decoded_run = re.search(r"base64\s+(-d|--decode)[^|]*\|\s*(sh|bash|node|python3?)\b", command, re.I)
-    if decoded_run:
+    if behind(_DECODE_BASE64, "|", _TO_SHELL, command):
         return Finding("package", "npm package runs hidden code when installed", 4, shown, group=GROUP)
-    if _INLINE.search(command) and _DOWNLOAD.search(command):
+    if inline and downloads:
         return Finding("package", "npm package downloads and runs code when installed", 4, shown, group=GROUP)
-    if _DOWNLOAD.search(command):
+    if downloads:
         return Finding("package", "npm package downloads something when installed", 3, shown, group=GROUP)
-    if _INLINE.search(command) and _INLINE_RISKY.search(command):
+    if inline and _INLINE_RISKY.search(command):
         return Finding("package", "npm package runs hidden inline code when installed", 3, shown, group=GROUP)
     return None
 
 
-def package_json_findings(data: bytes) -> list:
-    head = data[:4096]
-    if b"\"scripts\"" not in data[:MAX_SIZE] or not head.lstrip().startswith(b"{"):
-        return []
+_JSON_TOKEN = re.compile(r"[\[\]{}\"]")
+_JSON_IN_STRING = re.compile(r"\\.|\"", re.S)
+
+
+def _json(text: str) -> object:
+    """JSON as npm reads it: a number can have any number of digits, and lists can be nested in one another without end.
+    Python refuses more than 4,300 digits and some 1,000 levels."""
     try:
-        doc = json.loads(data.decode("utf-8-sig"))
-    except (ValueError, UnicodeDecodeError):
+        return json.loads(text, parse_int=float)
+    except RecursionError:
+        pass
+    except ValueError:
+        return None
+    out, level, begin, at = [], 0, 0, 0             # without what is nested more than ten levels deep
+    while m := _JSON_TOKEN.search(text, at):
+        at = m.end()
+        if m.group(0) == '"':
+            while (m := _JSON_IN_STRING.search(text, at)) and m.group(0) != '"':
+                at = m.end()
+            at = m.end() if m else len(text)
+        elif m.group(0) in "[{":
+            level += 1
+            if level == 11:
+                out.append(text[begin:m.start()] + "0")
+        else:
+            begin = at if level == 11 else begin
+            level -= 1
+    try:
+        return json.loads("".join(out) + text[begin:], parse_int=float)
+    except ValueError:
+        return None
+
+
+def package_json_findings(data: bytes) -> list:
+    text = data.decode("utf-8-sig", "replace")
+    if not text.lstrip().startswith("{"):
         return []
+    doc = _json(text)
     if not isinstance(doc, dict) or not isinstance(doc.get("scripts"), dict) or "name" not in doc:
         return []
     out = []

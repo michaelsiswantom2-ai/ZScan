@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 
+from . import xmltags
 from .analysis import Finding
 
 MAX_SIZE = 256 << 10
@@ -186,13 +187,13 @@ def _appref_findings(text: str) -> list:
 
 # ClickOnce deployment manifest (.application): where Windows downloads the app from.
 _DEPLOY = re.compile(r"<deployment\b", re.I)
-_CODEBASE = re.compile(r"<(deploymentProvider|dependentAssembly)\b[^>]*\bcodebase\s*=\s*\"([^\"]+)\"", re.I)
 
 
 def _application_findings(text: str) -> list:
     if not (_DEPLOY.search(text) and "urn:schemas-microsoft-com:asm" in text):
         return []
-    for _tag, url in _CODEBASE.findall(text):
+    for _tag, attributes, _ in xmltags.walk(text, "deploymentProvider|dependentAssembly", "codebase"):
+        url = attributes.get("codebase", "")
         host = remote_host(url)
         if not host and re.match(r"https?://", url, re.I):
             host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].lower()
@@ -205,8 +206,6 @@ def _application_findings(text: str) -> list:
 
 
 _XML_KIND = re.compile(r"<(libraryDescription|searchConnectorDescription)\b", re.I)
-_XML_URL = re.compile(r"<(url|simpleLocation)>\s*(?:<url>)?\s*([^<]+?)\s*<", re.I)
-_XML_ICON = re.compile(r"<iconReference>\s*([^<]+?)\s*<", re.I)
 XML_NAMES = {"librarydescription": "Windows library file (.library-ms)",
              "searchconnectordescription": "Search connector file (.searchConnector-ms)"}
 
@@ -217,7 +216,8 @@ def _xml_findings(text: str) -> list:
         return []
     kind = XML_NAMES[m.group(1).lower()]
     out = []
-    for _tag, url in _XML_URL.findall(text):
+    for _tag, _, url in xmltags.walk(text, "url|simpleLocation"):
+        url = url.strip()
         h = remote_host(url)
         if not h and re.match(r"https?://", url, re.I):
             h = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].split(":")[0].split("@")[0].lower()
@@ -228,7 +228,8 @@ def _xml_findings(text: str) -> list:
                                f"{url[:200]}: opening it lists files from {h} as if they were local, and "
                                "connects to it with the Windows sign-in hash", group=GROUP))
             break
-    for icon in _XML_ICON.findall(text):
+    for _tag, _, icon in xmltags.walk(text, "iconReference"):
+        icon = icon.strip()
         h = remote_host(icon)
         if h:
             out.append(_hash_leak(kind, "iconReference", icon, h))

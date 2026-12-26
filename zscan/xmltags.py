@@ -19,6 +19,10 @@ _XMLNS = re.compile(rf"\bxmlns:({_NAME}){_VALUE}")
 _SPACE = re.compile(r"\s*")
 _SECTION = re.compile(r"<(?:!--|!\[CDATA\[|\?)")
 _SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
+_LONG = re.compile(r"&#0*(\d{8})\d*")
+_BEGINNING = re.compile(r"[\s\ufeff]*(<\?|<!--|<!DOCTYPE|)")
+_IN_DTD = re.compile(r"<!--|<\?|[<>\"']")
+_ROOT = re.compile(rf"<(?:{_NAME}:)?({_NAME})(?=[\s/>])")
 IS_XML = re.compile(rb"[\s\0\xef\xbb\xbf\xff\xfe]*<")             # how the bytes of XML start, in UTF-8 or UTF-16
 
 
@@ -28,6 +32,12 @@ class _Any:
 
 
 ANY = _Any()        # every prefix
+
+
+def unescape(text: str) -> str:
+    """The text with its character references decoded. Unlike html.unescape, it doesn't fail on a number with more than
+    4,300 digits, which Python refuses to read; browsers and XML parsers ignore the zeros in front."""
+    return html.unescape(_LONG.sub(r"&#\1", text))
 
 
 def start(names: str) -> str:
@@ -49,7 +59,7 @@ def read(xml: str, pos: int, wanted: Container[str], prefixes: Container[str] = 
         prefix, name = m.group(1), m.group(2).lower()
         if name in wanted and (prefix is None or prefix in prefixes):
             value = m.group(3) if m.group(3) is not None else m.group(4)
-            (plain if prefix is None else named).setdefault(name, html.unescape(value))
+            (plain if prefix is None else named).setdefault(name, unescape(value))
     empty = xml.startswith("/>", pos)
     return {**plain, **named}, empty, pos + (2 if empty else xml.startswith(">", pos))
 
@@ -74,7 +84,7 @@ def text(xml: str, pos: int, limit: int) -> tuple[str, int]:
     while True:
         end = xml.find("<", pos)
         end = len(xml) if end < 0 else end
-        out.append(html.unescape(xml[pos:min(end, pos + max(0, limit - size))]))
+        out.append(unescape(xml[pos:min(end, pos + max(0, limit - size))]))
         size += end - pos
         section = xml.startswith("<![CDATA[", end)
         if not section and not xml.startswith("<!--", end):
@@ -89,9 +99,9 @@ def text(xml: str, pos: int, limit: int) -> tuple[str, int]:
         pos = end + 3
 
 
-def without_sections(xml: str) -> str:
+def without_sections(xml: str, keep_text: bool = False) -> str:
     """The XML without its comments, CDATA sections and processing instructions: what looks like a tag
-    in one is none."""
+    in one is none. The text of CDATA sections can be kept, written as ordinary text."""
     out, pos = [], 0
     while m := _SECTION.search(xml, pos):
         out.append(xml[pos:m.start()])
@@ -99,16 +109,77 @@ def without_sections(xml: str) -> str:
         pos = xml.find(end, m.end())
         if pos < 0:                                 # never closed: no program reads on
             return "".join(out)
+        if keep_text and end == "]]>":
+            out.append(html.escape(xml[m.end():pos], quote=False))
         pos += len(end)
     out.append(xml[pos:])
     return "".join(out)
+
+
+def _behind(xml: str, mark: str, pos: int) -> int:
+    """The place behind the next one of these marks, or the end if there is none."""
+    at = xml.find(mark, pos)
+    return at + len(mark) if at >= 0 else len(xml)
+
+
+def front(xml: str) -> int:
+    """Where the root element begins: behind the XML declaration, comments and the document type."""
+    pos = 0
+    while (m := _BEGINNING.match(xml, pos)).group(1):
+        pos = m.end()
+        if m.group(1) in _SECTION_ENDS:
+            pos = _behind(xml, _SECTION_ENDS[m.group(1)], pos)
+            continue
+        level = 1                                   # a document type can have declarations and comments in it
+        while level and (m := _IN_DTD.search(xml, pos)) is not None:
+            mark, pos = m.group(0), m.end()
+            if mark in ("<", ">"):
+                level += 1 if mark == "<" else -1
+            else:
+                pos = _behind(xml, _SECTION_ENDS.get(mark, mark), pos)
+        if level:
+            return len(xml)
+    return m.end()
+
+
+def root(data: bytes) -> str:
+    """The name of the root element in lower case, without its prefix, or "" if this isn't XML."""
+    if not IS_XML.match(data):
+        return ""
+    for size in sorted({min(4096, len(data)), len(data)}):
+        xml = decode(data[:size])
+        pos = front(xml)
+        m = _ROOT.match(xml, pos)
+        if m or pos < len(xml) - 256:               # else it may only be cut off
+            return m.group(1).lower() if m else ""
+    return ""
+
+
+def walk(xml: str, names: str, *wanted: str, limit: int = 1 << 16) -> Iterator[tuple[str, dict[str, str], str]]:
+    """Each tag of the elements named (by a pattern), with any prefix and in any letter case: its name in lower
+    case, with a slash in front if it ends the element, the attributes wanted, and the text up to the next tag."""
+    xml, pos = without_sections(xml[front(xml):], keep_text=True), 0
+    tags = re.compile(start(names), re.I)
+    while (m := tags.search(xml, pos)) is not None:
+        attributes, empty, pos = read(xml, m.end(), wanted, ANY)
+        if not empty and xml[pos - 1] != ">":       # there is something else than attributes in it
+            pos = xml.find(">", pos) + 1
+            if not pos:
+                return
+            empty = xml[pos - 2] == "/"
+        text = ""
+        if not empty:
+            end = xml.find("<", pos)
+            end = len(xml) if end < 0 else end
+            text, pos = unescape(xml[pos:min(end, pos + 8 * limit)])[:limit], end
+        yield m.group(1) + m.group(3).lower(), attributes, text
 
 
 def prefixes(xml: str, namespaces: Container[str]) -> Container[str]:
     """The prefixes the XML binds to one of the namespaces, or ANY when it declares none of them,
     as in a fragment."""
     found = {m.group(1) for m in _XMLNS.finditer(xml)
-             if html.unescape(m.group(2) if m.group(2) is not None else m.group(3)) in namespaces}
+             if unescape(m.group(2) if m.group(2) is not None else m.group(3)) in namespaces}
     return found or ANY
 
 

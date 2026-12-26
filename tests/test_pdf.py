@@ -562,6 +562,15 @@ def test_empty_attachment_does_nothing(scanner, tmp_path):
     assert rep.findings == [] and rep.verdict == "clean"
 
 
+def test_xfa_form_scripts_written_in_other_ways():
+    xfa = ("<x:template xmlns:x='a'><!-- <script>app.no()</script> --><x:script\n a='>'>app.<!-- -->one(1 &lt; &#%s50;)"
+           "</x:script ><script/><script>app.two(</script>" % ("0" * 5000))
+    for wide in (False, True):
+        raw = b"\xff\xfe" + xfa.encode("utf-16-le") if wide else xfa.encode()
+        js = script(pdf_document(catalog=b"/AcroForm << /XFA 5 0 R >>", objects=[pdf_stream(raw)]))
+        assert js.count(b"// XFA form script") == 2 and b"\napp.one(1 < 2)\n" in js and b"\napp.two(\n" in js
+
+
 def test_xfa_packets_are_not_attachments():
     objects = {5: pdf_stream(b"<template/>", b"/Type /EmbeddedFile"), 6: pdf_stream(b"<datasets/>", b"/Type /EmbeddedFile")}
     assert opened(pdf_document(catalog=b"/AcroForm << /XFA [(template) 5 0 R (datasets) 6 0 R] >>",

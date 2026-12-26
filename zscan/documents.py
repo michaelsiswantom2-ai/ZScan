@@ -191,7 +191,7 @@ RUN = re.compile(rb"\bshell\s*\(|wscript\.shell|shell\.application|\.run\b|\.exe
                  rb"executeexcel4macro|\bmacscript\b")
 MEMORY = re.compile(rb"virtualalloc|rtlmovememory|createthread|writeprocessmemory|"
                     rb"enumsystemcodepages|enumdatetimeformats")
-DROPS = re.compile(rb"savetofile|\bopen\s+.{1,80}\s+for\s+(binary|output)|\bkill\s|\.createtextfile")
+DROPS = re.compile(rb"savetofile|\bopen\s+(?=\S).{0,79}\S\s+for\s+(binary|output)|\bkill\s|\.createtextfile")
 OBFUSCATION = re.compile(rb"\bchrw?\$?\s*\(")
 
 

@@ -1,0 +1,27 @@
+"""Searching text that may be made to take long.
+
+A pattern such as <input[^>]*password goes on to the end of the text from each "<input" that it finds. A megabyte of
+nothing but "<input " has 150,000 of them, which takes hours. Here the text is gone through once.
+"""
+from __future__ import annotations
+
+import re
+from typing import AnyStr
+
+SHORT = 64          # characters: what is looked for in front of something else is shorter
+
+
+def behind(first: re.Pattern[AnyStr], stops: AnyStr, second: re.Pattern[AnyStr], text: AnyStr
+           ) -> re.Match[AnyStr] | None:
+    """The first match of `second` with one of `first` in front of it, and none of the characters `stops` between."""
+    begin, done, there = 0, 0, False    # behind the last stop, up to where the text is known, and if `first` is in that
+    for m in second.finditer(text):
+        at = m.start()
+        stop = max((text.rfind(mark, done, at) for mark in stops), default=-1)
+        if stop >= 0:
+            begin, there = stop + 1, False
+        there = there or first.search(text, max(begin, done - SHORT), at) is not None
+        done = at
+        if there:
+            return m
+    return None

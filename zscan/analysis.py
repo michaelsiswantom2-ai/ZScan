@@ -292,7 +292,7 @@ SUSPICIOUS_PATTERNS = [
     (rb"spctl\s+--(?:master|global)-disable", "Turns off Gatekeeper, the Mac's app check", 3, (b"spctl",)),
     # Also in instructions for opening unsigned open-source apps, so weak. (Build scripts clear all
     # attributes with "xattr -c" before signing; that is left alone.)
-    (rb"xattr\s+(?:-[a-z]+\s+)*-d\s+com\.apple\.quarantine", "Removes the Mac's download quarantine mark", 2,
+    (rb"xattr\s+(?:-[a-z]+\s+){0,9}-d\s+com\.apple\.quarantine", "Removes the Mac's download quarantine mark", 2,
      (b"com.apple.quarantine",)),
     (rb"/library/application support/com\.apple\.tcc/tcc\.db", "Reads or edits the Mac privacy database (TCC.db)", 2,
      (b"com.apple.tcc/tcc.db",)),

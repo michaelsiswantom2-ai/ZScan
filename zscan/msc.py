@@ -15,18 +15,15 @@ risky command line (download, hidden window, encoded command). Any other console
 """
 from __future__ import annotations
 
-import html
 import re
 
+from . import xmltags
 from .analysis import Finding
 
 MAX_SIZE = 16 << 20
 GROUP = "msc"
 _APDS = re.compile(r"res://apds\.dll/redirect\.html", re.I)
 _SCRIPT_URL = re.compile(r"(?:^|[>\"'=?&\s])(javascript|vbscript):", re.I)
-_TASK = re.compile(r"<Task\b[^>]*\bType\s*=\s*\"CommandLine\".*?</Task>", re.I | re.S)
-_COMMAND = re.compile(r"<CommandLine\b([^>]*)>(.*?)</CommandLine>|<CommandLine\b([^>]*)/>", re.I | re.S)
-_ATTR = re.compile(r"(\w+)\s*=\s*\"([^\"]*)\"")
 _INTERP = re.compile(r"(?:^|[\\/\s\"])(powershell|pwsh|cmd|mshta|wscript|cscript|rundll32|regsvr32|msiexec|"
                      r"bitsadmin|certutil|curl|conhost|forfiles|schtasks)(?:\.exe)?\b", re.I)
 
@@ -41,25 +38,19 @@ def decode(data: bytes) -> str | None:
 
 
 def is_msc(data: bytes) -> bool:
-    head = data[:8192]
-    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        head = head.decode("utf-16", "replace").encode("utf-8", "replace")
-    return b"<MMC_ConsoleFile" in head
+    return xmltags.root(data) == "mmc_consolefile"
 
 
 def tasks(text: str) -> list:
     """(command, parameters) of each command-line task in the console."""
-    out = []
-    for task in _TASK.findall(text):
-        task_attrs = {k.lower(): html.unescape(v) for k, v in _ATTR.findall(task[:task.index(">")])}
-        for m in _COMMAND.finditer(task):
-            attrs = {k.lower(): html.unescape(v) for k, v in _ATTR.findall(m.group(1) or m.group(3) or "")}
-            if "command" not in attrs and task_attrs.get("command"):
-                attrs["command"] = task_attrs["command"]
-            inner = html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", m.group(2) or "")).strip()
-            command = attrs.get("command") or inner
-            params = attrs.get("params") or attrs.get("parameters") or (inner if attrs.get("command") else "")
-            out.append((command, params))
+    out, task = [], {}
+    for tag, attributes, inner in xmltags.walk(text, "Task|CommandLine", "type", "command", "params", "parameters"):
+        if tag != "commandline":
+            task = attributes                       # none if it ends here
+        elif task.get("type", "").lower() == "commandline":
+            named, inner = attributes.get("command") or task.get("command"), inner.strip()
+            params = attributes.get("params") or attributes.get("parameters") or (inner if named else "")
+            out.append((named or inner, params))
     return out
 
 
@@ -71,7 +62,7 @@ def findings(data: bytes) -> list:
         return []
     from .lnk import RISKY_ARGS
     out = []
-    plain = html.unescape(text)
+    plain = xmltags.unescape(text)
     m = _APDS.search(plain)
     if m:
         out.append(Finding("msc", "Console file uses the apds.dll redirect to run script (GrimResource)", 4,

@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import math
 import os
 import re
 import sys
 from dataclasses import dataclass, field
+from typing import Iterator
 
 from .analysis import Finding
 
@@ -44,7 +46,8 @@ GCD_LIMIT = 50_000          # moduli kept for the shared-prime check
 KEY_SUFFIXES = (".pem", ".crt", ".cer", ".der", ".key", ".pub", ".csr", ".p7b", ".cert", ".ca-bundle")
 KEY_NAMES = ("authorized_keys", "authorized_keys2", "known_hosts", "ssh_known_hosts")
 
-_PEM = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----\r?\n(.*?)-----END \1-----", re.S)
+_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----\r?\n")
+_END = re.compile(rb"-----END ([A-Z0-9 ]+)(?=-----)")
 _SSH_LINE = re.compile(rb"(?:^|\s)(ssh-rsa|ssh-dss|ecdsa-sha2-nistp(?:256|384|521)|ssh-ed25519|ssh-ed448|"
                        rb"sk-ecdsa-sha2-nistp256@openssh\.com|sk-ssh-ed25519@openssh\.com|"
                        rb"ssh-rsa-cert-v01@openssh\.com)\s+(AAAA[A-Za-z0-9+/]+=*)")
@@ -350,6 +353,20 @@ def _check(k: Key) -> None:
             "plan a move to ML-KEM / ML-DSA (FIPS 203 / 204) or a hybrid; no fix is needed today")
 
 
+def pem_blocks(data: bytes) -> Iterator[tuple[bytes, bytes]]:
+    """The label and the contents of each PEM block. Many may begin that never end."""
+    ends: dict[bytes, list] = {}
+    for m in _END.finditer(data):
+        ends.setdefault(m.group(1), []).append(m.start())
+    at = 0
+    while m := _BEGIN.search(data, at):
+        at, places = m.end(), ends.get(m.group(1), [])
+        i = bisect.bisect_left(places, at)
+        if i < len(places):
+            yield m.group(1), data[at:places[i]]
+            at = places[i]
+
+
 def keys_in(data: bytes, path: str = "") -> list:
     """Every key and certificate found in one file's bytes."""
     found = []
@@ -359,9 +376,8 @@ def keys_in(data: bytes, path: str = "") -> list:
             k.where = where
             found.append(k)
 
-    pems = list(_PEM.finditer(data))
-    for i, m in enumerate(pems):
-        label, body = m.group(1), m.group(2)
+    pems = list(pem_blocks(data))
+    for i, (label, body) in enumerate(pems):
         if b"ENCRYPTED" in label or b"Proc-Type: 4,ENCRYPTED" in body:
             continue
         lines = [ln for ln in body.split(b"\n") if ln.strip() and b":" not in ln]

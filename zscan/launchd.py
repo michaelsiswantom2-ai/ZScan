@@ -16,14 +16,17 @@ import plistlib
 import re
 import shlex
 
+from . import xmltags
 from .analysis import Finding
+from .search import behind
 
 MAX_SIZE = 1 << 20
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"}
 INTERPRETERS = {"python", "python2", "python3", "perl", "ruby", "osascript", "node", "php"}
 # Downloading, decoding, or a shell wired to a network connection.
 _FETCH = re.compile(r"\b(?:curl|wget|nscurl)\b|\bbase64\s+(?:-d|-D|--decode)\b|\bb64decode\b|\bdecode_base64\b|"
-                    r"\bopenssl\s+(?:enc|base64)\b[^\n]*\s-d\b|\bxxd\s+-r\b|\burlopen\b|\burllib\b|/dev/tcp/", re.I)
+                    r"\bxxd\s+-r\b|\burlopen\b|\burllib\b|/dev/tcp/", re.I)
+_OPENSSL, _DECODES = re.compile(r"\bopenssl\s+(?:enc|base64)\b", re.I), re.compile(r"\s-d\b", re.I)
 # Where macOS and Apple's apps keep the programs their launch items start (/usr/local is not one).
 APPLE_PLACES = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/", "/Library/Application Support/Apple/",
                 "/Applications/", "/Library/Developer/", "/private/var/db/com.apple.")
@@ -40,12 +43,17 @@ def job(data: bytes) -> dict | None:
     """The job a launchd property list defines, or None if the data is not one."""
     if not data or len(data) > MAX_SIZE:
         return None
-    if not (data.startswith(b"bplist00") or b"<plist" in data[:4096]):
+    if not (data.startswith(b"bplist00") or xmltags.root(data) == "plist"):
         return None
     try:
         value = plistlib.loads(data)
-    except Exception:  # noqa: BLE001 - not a property list, or one plistlib refuses (entities, damage)
-        return None
+    except Exception:  # noqa: BLE001 - not a property list, or one plistlib refuses
+        # It refuses a comment in front, and a document type with declarations. macOS passes over them.
+        xml = xmltags.decode(data)
+        try:
+            value = plistlib.loads(xml[xmltags.front(xml):].encode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001 - damaged, or the entities declared are used
+            return None
     if not isinstance(value, dict) or not isinstance(value.get("Label"), str):
         return None
     if not isinstance(value.get("Program"), str) and not isinstance(value.get("ProgramArguments"), list):
@@ -64,7 +72,7 @@ def _name(program: str) -> str:
 
 
 def _is_interpreter(program: str) -> bool:
-    return _name(program) in SHELLS or re.sub(r"[0-9.]+$", "", _name(program)) in INTERPRETERS
+    return _name(program) in SHELLS or _name(program).rstrip("0123456789.") in INTERPRETERS
 
 
 def _inline(program: str, args: list) -> str:
@@ -134,7 +142,7 @@ def findings(data: bytes) -> list[Finding]:
             out.append(Finding("launchd", f"Launch item starts a program {why}", 3, f"{label}: {path[:200]}"))
             break
     if inline:
-        if _FETCH.search(inline):
+        if _FETCH.search(inline) or behind(_OPENSSL, "\n", _DECODES, inline):
             out.append(Finding("launchd", "Launch item runs a command that downloads or decodes code", 4,
                                f"{label}: {inline[:200]}"))
         else:

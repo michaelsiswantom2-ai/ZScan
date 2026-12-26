@@ -97,18 +97,21 @@ def _value(raw: str) -> str:
     return raw
 
 
+_LINE = re.compile(r'(@|"((?:[^"\\]|\\.){0,16400})")\s*=\s*(.*)$')        # Windows allows names of 16,383 characters
+
+
 def values(text: str) -> list:
     """(key, value name, data) for every value set; key and name lower-case, roots spelled out."""
     out, key = [], ""
     lines = text.splitlines()
     i = 0
     while i < len(lines):
-        line = lines[i]
-        while line.rstrip().endswith("\\") and i + 1 < len(lines):       # continued hex lines
+        parts = [lines[i]]
+        while (last := parts[-1].rstrip()).endswith("\\") and i + 1 < len(lines):       # continued hex lines
             i += 1
-            line = line.rstrip()[:-1] + lines[i].strip()
+            parts[-1:] = last[:-1], lines[i].strip()
         i += 1
-        s = line.strip()
+        s = "".join(parts).strip()
         if s.startswith("[") and s.endswith("]"):
             key = "" if s.startswith("[-") else s[1:-1].strip().lower()
             root, _, rest = key.partition("\\")
@@ -116,7 +119,7 @@ def values(text: str) -> list:
             continue
         if not key or not s or s.startswith(";"):
             continue
-        m = re.match(r'^(@|"((?:[^"\\]|\\.)*)")\s*=\s*(.*)$', s)
+        m = _LINE.match(s)
         if not m or m.group(3).strip() == "-":
             continue
         name = "" if m.group(1) == "@" else m.group(2).replace('\\"', '"').replace("\\\\", "\\").lower()

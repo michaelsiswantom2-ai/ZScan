@@ -11,9 +11,11 @@ from __future__ import annotations
 import re
 
 from .analysis import Finding
+from .search import behind
 
-_PASSWORD = re.compile(rb"""<input\b[^>]*\btype\s*=\s*["']?password""", re.I)
-_FORM_REMOTE = re.compile(rb"""<form\b[^>]*\baction\s*=\s*["']?\s*(https?:)?//[^"'\s>]+""", re.I)
+_INPUT, _PASSWORD = re.compile(rb"<input\b", re.I), re.compile(rb"""\btype\s*=\s*["']?password""", re.I)
+_FORM = re.compile(rb"<form\b", re.I)
+_REMOTE = re.compile(rb"""\baction\s*=\s*(?:["']\s*)?(https?:)?//[^"'\s>]+""", re.I)
 _SCRIPT_SEND = re.compile(rb"""(fetch|\$\.(ajax|post)|axios\.post|navigator\.sendBeacon)\s*\(\s*["'`]?(https?:)?//|"""
                           rb"""\.open\s*\(\s*["'](POST|GET)["']\s*,\s*["'`](https?:)?//""", re.I)
 _COLLECTORS = re.compile(rb"api\.telegram\.org/bot|discord(app)?\.com/api/webhooks|formspree\.io|"
@@ -29,10 +31,10 @@ def is_page(data: bytes) -> bool:
 
 
 def findings(data: bytes) -> list:
-    if not _PASSWORD.search(data):
+    if not behind(_INPUT, b">", _PASSWORD, data):
         return []
     collector = _COLLECTORS.search(data)
-    sends = _FORM_REMOTE.search(data) or _SCRIPT_SEND.search(data)
+    sends = behind(_FORM, b">", _REMOTE, data) or _SCRIPT_SEND.search(data)
     brand = _BRANDS.search(data)
     brand_note = f", looks like {brand.group(0).decode('latin-1')}" if brand else ""
     if collector:

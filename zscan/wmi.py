@@ -19,11 +19,13 @@ import re
 from .analysis import Finding
 
 MAX_SIZE = 8 << 20
-_CONSUMER = re.compile(r"instance\s+of\s+(CommandLineEventConsumer|ActiveScriptEventConsumer)\b[^{]*\{(.*?)\}\s*;",
-                       re.I | re.S)
+_CONSUMER = re.compile(r"instance\s+of\s+(CommandLineEventConsumer|ActiveScriptEventConsumer)"
+                       r"(?:\s+as\s+\$\w+)?\s*\{", re.I)
 _BINDING = re.compile(r"instance\s+of\s+__FilterToConsumerBinding\b", re.I)
-_PROP = re.compile(r"\b(CommandLineTemplate|ExecutablePath|ScriptText|ScriptingEngine)\s*=\s*\"((?:[^\"\\]|\\.)*)\"",
-                   re.I | re.S)
+_PROPERTIES = ("commandlinetemplate", "executablepath", "scripttext", "scriptingengine")
+_MARK = re.compile(r"\"|//|/\*")                # begins a string or a comment
+_IN_STRING = re.compile(r"\\.|\"", re.S)
+_BRACE = re.compile(r"[{}]")
 
 
 def decode(data: bytes) -> str | None:
@@ -43,11 +45,48 @@ def _unescape(s: str) -> str:
 
 def consumers(text: str) -> list:
     """(class, {property: value}) for each command-line or script consumer defined."""
-    out = []
-    for cls, body in _CONSUMER.findall(text):
-        props = {k.lower(): _unescape(v) for k, v in _PROP.findall(body)}
-        out.append((cls, props))
+    code, strings = _split(text)
+    out, at, passed = [], 0, 0          # passed: the strings in front of `at`
+    while m := _CONSUMER.search(code, at):
+        depth, end = 1, m.end()
+        while depth and (brace := _BRACE.search(code, end)):
+            depth += 1 if brace.group(0) == "{" else -1
+            end = brace.end()
+        if depth:                       # never closed: Windows refuses the file
+            break
+        passed += code.count("\0", at, m.end())
+        props = {}
+        for part in code[m.end():end - 1].split(";"):
+            name, _, value = part.partition("=")
+            first = passed + name.count("\0")
+            passed = first + value.count("\0")
+            if name.strip().lower() in _PROPERTIES and passed > first:
+                props[name.strip().lower()] = _unescape("".join(strings[first:passed]))     # they are one string
+        out.append((m.group(1), props))
+        at = end
     return out
+
+
+def _split(text: str) -> tuple[str, list[str]]:
+    """The text without comments and with a NUL for each string, and the strings."""
+    text = text.replace("\0", " ")
+    code, strings, at = [], [], 0
+    while m := _MARK.search(text, at):
+        code.append(text[at:m.start()])
+        start = at = m.end()
+        if m.group(0) == '"':
+            while (m := _IN_STRING.search(text, at)) and m.group(0) != '"':
+                at = m.end()
+            strings.append(text[start:m.start() if m else None])
+            code.append("\0")
+            at = m.end() if m else len(text)
+        else:
+            code.append(" ")
+            end = "\n" if m.group(0) == "//" else "*/"
+            at = text.find(end, at)
+            at = at + len(end) if at >= 0 else len(text)
+    code.append(text[at:])
+    return "".join(code), strings
 
 
 def analyse(data: bytes) -> tuple:

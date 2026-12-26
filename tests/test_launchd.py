@@ -55,6 +55,13 @@ def test_other_data_is_not_a_job(data):
     assert launchd.job(data) is None and launchd.findings(data) == []
 
 
+def test_list_with_a_document_type():
+    """Python's reader refuses one that declares entities; macOS passes over it."""
+    data = (b'<?xml version="1.0"?>\n<!-- ' + b"x" * 10000 + b' --><!DOCTYPE plist [<!ENTITY a ">">]>\n<plist version="1.0">'
+            b"<dict><key>Label</key><string>a</string><key>Program</key><string>/tmp/x</string></dict></plist>")
+    assert launchd.job(data) == {"Label": "a", "Program": "/tmp/x"}
+
+
 def test_large_lists_are_left_alone():
     data = item(["/tmp/x"], Comment="x" * launchd.MAX_SIZE)
     assert launchd.job(data) is None

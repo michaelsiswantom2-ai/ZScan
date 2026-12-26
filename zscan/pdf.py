@@ -20,13 +20,12 @@ from __future__ import annotations
 
 import base64
 import bisect
-import html
 import re
 import zlib
 from collections import namedtuple
 from typing import Iterator
 
-from . import ciphers, mail, pdfcrypt
+from . import ciphers, mail, pdfcrypt, xmltags
 from .analysis import HIDDEN_ARCHIVES, PROGRAM_EXT, PROGRAM_WORDS, Finding, detect_type
 from .archives import UNLOCKED, Budget, Member
 
@@ -535,8 +534,6 @@ _EXPLOITS = [
 ]
 _EXPORT = re.compile(r"exportDataObject\s*\(")
 _EXPORT_LAUNCH = re.compile(r"exportDataObject\s*\([^;]{0,400}?nLaunch\s*:\s*[12]", re.S)
-_XFA_SCRIPT = re.compile(rb"<(?:[\w-]+:)?script\b[^>]*>(.*?)</(?:[\w-]+:)?script\s*>", re.S | re.I)
-_CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
 _UNPRINTABLE = re.compile(r"[^\t\n\r\x20-\x7e]")
 _DOC_EVENTS = {"WC": "when the document closes", "WS": "before it is saved", "DS": "after it is saved",
                "WP": "before it is printed", "DP": "after it is printed"}
@@ -1258,10 +1255,8 @@ class Pdf:
             pieces = [self._work(p, MAX_SCRIPT) for p in parts]
             unreadable += pieces.count(None)
             xml = b"".join(x for x in pieces if x)
-            for m in _XFA_SCRIPT.finditer(xml[:MAX_SCRIPT]):
-                code = _text(m.group(1))
-                code = _CDATA.sub(r"\1", code) if "<![CDATA[" in code else html.unescape(code)
-                if code.strip():
+            for tag, _, code in xmltags.walk(xmltags.decode(xml[:MAX_SCRIPT]), "script", limit=MAX_SCRIPT):
+                if code.strip() and tag == "script":
                     texts.append(("XFA form script", code))
         if unreadable:
             why = self.locked or self._limit_reached()

@@ -130,6 +130,13 @@ def test_openssh_private_key_header_is_read():
     assert keys[0].label == "RSA-1024" and keys[0].kind.startswith("private key")
 
 
+def test_pem_blocks():
+    """Each ends at the first mark with its own label; one without an end is passed over."""
+    text = (b"-----BEGIN A-----\n1\n-----BEGIN B-----\r\n2-----END C----------END B-----\n-----BEGIN A B-----\n3"
+            b"-----END A B-----BEGIN B-----\n4\n-----END B-----\n-----BEGIN A B-----\n5")
+    assert list(cryptokeys.pem_blocks(text)) == [(b"B", b"2-----END C-----"), (b"A B", b"3"), (b"B", b"4\n")]
+
+
 def test_encrypted_keys_are_left_alone():
     assert cryptokeys.keys_in(pem("ENCRYPTED PRIVATE KEY", b"\x30\x03\x02\x01\x00")) == []
 

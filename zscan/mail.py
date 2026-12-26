@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import email
 import email.policy
-import html
 import io
 import re
 import struct
@@ -26,6 +25,7 @@ from dataclasses import dataclass
 from email.message import Message
 from typing import Iterator
 
+from . import xmltags
 from .analysis import Finding
 from .archives import ENCRYPTED, UNLOCKED, Budget, Member
 from .names import PROGRAMS, RUNS_CODE
@@ -316,7 +316,7 @@ class Mail:
 
     def _keep_text(self, text: str, html_body: bool = False) -> None:
         if html_body:
-            text = html.unescape(re.sub(r"<[^>]*>", " ", text[:MAX_TEXT * 4]))
+            text = xmltags.unescape(re.sub(r"<[^<>]*>", " ", text[:MAX_TEXT * 4]))
         if text.strip():
             self.texts.append(text[:MAX_TEXT])
 

@@ -2,6 +2,7 @@
 an example host or a calculator; nothing is registered or run."""
 import pytest
 
+from zscan import scriptlet
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -56,6 +57,23 @@ def test_vbscript_component_with_download(scanner, tmp_path):
 def test_plain_scriptlet_is_low(scanner, tmp_path):
     rep = scan(scanner, tmp_path, "math.sct", (SCT % "function add(a, b) { return a + b; }").encode())
     assert found(rep, "scriptlet") == [("Windows Script Component (scriptlet) with a registration script", 2)]
+
+
+@pytest.mark.parametrize("front", [
+    '<?xml version="1.0"?>\n<?component error="true" debug="true"?>', "<!-- a comment -->\n" * 1000,
+    "<!DOCTYPE scriptlet [<!ENTITY a '>'>]>"])
+def test_what_may_stand_in_front_of_a_scriptlet(scanner, tmp_path, front):
+    text = (SCT % 'new ActiveXObject("WScript.Shell").Run("calc.exe");').replace('<?XML version="1.0"?>', front)
+    assert "<?XML" not in text
+    assert [s for _, s in found(scan(scanner, tmp_path, "a.sct", text.encode()), "scriptlet")] == [4]
+
+
+def test_script_blocks():
+    """With text that looks like the end of one, not closed, or with references that need decoding."""
+    text = ('<scriptlet><script language="VBScript">\n<![CDATA[a = "</script>"]]>\n</script><script>if (a<b) c()</script >'
+            '<script src="x"/><x:SCRIPT>1 &lt; &#%s50;</x:SCRIPT><script>d' % ("0" * 5000))
+    assert [(lang, code.strip()) for lang, code in scriptlet.scripts(text.encode())] == [
+        ("vbscript", 'a = "</script>"'), ("jscript", "if (a<b) c()"), ("jscript", "1 < 2"), ("jscript", "d")]
 
 
 def test_html_page_is_not_a_scriptlet(scanner, tmp_path):

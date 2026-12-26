@@ -12,16 +12,16 @@ member, so the usual script checks and rules see it on its own.
 """
 from __future__ import annotations
 
-import html
 import re
 
+from . import xmltags
 from .analysis import Finding
 
 MAX_SIZE = 4 << 20
-# The file must start with the XML declaration or the root element (after comments), as scrobj.dll needs.
-_ROOT = re.compile(rb"\A(\xef\xbb\xbf)?\s*(<\?xml[^>]*\?>\s*)?(<!--.*?-->\s*)*<(scriptlet|component|package)\b",
-                   re.I | re.S)
-_SCRIPT = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.I | re.S)
+ROOTS = ("scriptlet", "component", "package")
+_SCRIPT = re.compile(r"<(?:[\w-]+:)?script(?=[\s/>])", re.I)
+_SCRIPT_END = re.compile(r"</(?:[\w-]+:)?script\s*>", re.I)
+_SECTION = re.compile(r"\s*<!\[CDATA\[")
 _LANG = re.compile(r"language\s*=\s*[\"']?(jscript|javascript|vbscript)", re.I)
 _RISKY = re.compile(r"wscript\.shell|shell\.application|\.(run|exec|shellexecute)\s*\(|msxml2\.(server)?xmlhttp|"
                     r"winhttp\.winhttprequest|adodb\.stream|powershell|cmd(\.exe)?\s*/c|scripting\.filesystemobject"
@@ -29,19 +29,32 @@ _RISKY = re.compile(r"wscript\.shell|shell\.application|\.(run|exec|shellexecute
 
 
 def is_scriptlet(data: bytes) -> bool:
-    head = data[:4096]
-    return bool(_ROOT.match(head)) and b"<script" in data[:MAX_SIZE].lower()
+    """The file must start with the XML declaration or the root element (after comments), as scrobj.dll needs."""
+    return b"<script" in data[:MAX_SIZE].lower() and xmltags.root(data) in ROOTS
 
 
 def scripts(data: bytes) -> list:
-    """(language, code) of each script block."""
+    """(language, code) of each script block. Without an XML declaration the code may hold "<" and "&" as they are, so
+    a block goes on to where it is closed, or to the end."""
     text = data.decode("utf-8", "replace")
-    out = []
-    for attrs, body in _SCRIPT.findall(text):
-        body = re.sub(r"^\s*<!\[CDATA\[|\]\]>\s*$", "", body.strip())
-        m = _LANG.search(attrs)
-        lang = "vbscript" if m and m.group(1).lower() == "vbscript" else "jscript"
-        out.append((lang, html.unescape(body) if "<![CDATA[" not in body else body))
+    out, at = [], 0
+    while (m := _SCRIPT.search(text, at)) and (at := text.find(">", m.end()) + 1):
+        attributes = text[m.end():at - 1]
+        if attributes.endswith("/"):
+            continue
+        section = _SECTION.match(text, at)
+        if section:
+            end = text.find("]]>", section.end())
+            code = text[section.end():end if end >= 0 else None]
+        else:
+            m = _SCRIPT_END.search(text, at)
+            end = m.start() if m else -1
+            code = xmltags.unescape(text[at:end if m else None])
+        lang = _LANG.search(attributes)
+        out.append(("vbscript" if lang and lang.group(1).lower() == "vbscript" else "jscript", code))
+        if end < 0:
+            break
+        at = end
     return out
 
 
