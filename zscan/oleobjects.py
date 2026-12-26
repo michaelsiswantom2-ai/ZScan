@@ -37,14 +37,9 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterator
 
-from . import names as file_names, olelinks
+from . import cfb, names as file_names, olelinks
 from .analysis import Finding, detect_type
 from .archives import Budget, Member
-
-try:
-    import olefile
-except ImportError:      # optional at import time; the scanner says when it is missing
-    olefile = None
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 EQUATION_CLSID = "0002CE02-0000-0000-C000-000000000046"     # Microsoft Equation 3.0
@@ -403,36 +398,29 @@ class Objects:
     # OLE files
 
     def _ole(self) -> Iterator[tuple[str, bytes, Packaged | None]]:
-        if olefile is None:
-            return
         try:
-            ole = olefile.OleFileIO(self.data)
-            streams = ole.listdir(streams=True, storages=False)
-        except Exception:  # noqa: BLE001 - damaged OLE files are reported by the document checks
+            ole = cfb.CompoundFile(self.data)
+        except cfb.CfbError:                # damaged OLE files are reported by the document checks
             return
-        for path in streams:
-            low = path[-1].lower()
+        for storage, stream in ((s, e) for s in ole.root.walk() for e in s.streams):
+            low = stream.name.lower()
             if low == "powerpoint document":
-                yield from self._ppt(ole, path)
+                yield from self._ppt(stream)
                 continue
             if low == "\x01ole":
-                self._link_stream(ole, path)
+                self._link_stream(stream)
                 continue
             if low not in _OBJECT_STREAMS or not self._more():
                 continue
-            parent, where = path[:-1], "/".join(path)
-            try:
-                clsid = (ole.getclsid(parent) if parent else ole.root.clsid).upper()
-            except Exception:  # noqa: BLE001
-                clsid = ""
+            where, clsid = stream.path, storage.clsid
             if low in ("package", "contents"):
                 # Other programs keep their own data in streams with these names: only an Office
                 # 2007+ document or a PDF is taken out.
-                head = self._read(ole, path, 1024)
+                head = self._read(stream, 1024)
                 if head is None or not (head[:4] == b"PK\x03\x04" if low == "package"
                                         else head.lstrip()[:5] == b"%PDF-"):
                     continue
-            raw = self._read(ole, path)
+            raw = self._read(stream)
             if raw is None:
                 continue
             if low == "equation native":
@@ -446,28 +434,28 @@ class Objects:
                 found = packaged(raw) if clsid in (PACKAGE_CLSID, "") or raw[4:6] == b"\x02\x00" else None
                 if found is not None:
                     name = found.names[0] if found.names else "packaged file"
-                    yield "/".join(parent + [name]), found.data, found
+                    yield f"{storage.path}/{name}" if storage.path else name, found.data, found
             else:
                 yield where, raw, None
 
-    def _read(self, ole, path: list, peek: int = 0) -> bytes | None:
+    def _read(self, stream: cfb.Entry, peek: int | None = None) -> bytes | None:
         """A stream's bytes (only the first peek of them, when given), or None when it is too large
         to take out or can't be read."""
+        if stream.size > self._limit:
+            if not peek:
+                self.notes.append(f"{stream.path}: embedded object too large, not checked")
+            return None
         try:
-            if ole.get_size(path) > self._limit:
-                if not peek:
-                    self.notes.append(f"{'/'.join(path)}: embedded object too large, not checked")
-                return None
-            stream = ole.openstream(path)
-            return stream.read(peek) if peek else stream.read()
-        except Exception:  # noqa: BLE001 - one broken stream must not stop the others
+            return stream.read(peek)
+        except cfb.CfbError as e:
+            self.notes.append(f"{stream.path}: embedded object not checked ({e})")
             return None
 
-    def _ppt(self, ole, path: list) -> Iterator[tuple[str, bytes, Packaged | None]]:
-        stream = self._read(ole, path)
-        if stream is None:
+    def _ppt(self, stream: cfb.Entry) -> Iterator[tuple[str, bytes, Packaged | None]]:
+        document = self._read(stream)
+        if document is None:
             return
-        for offset, blob in ppt_objects(stream, self._limit):
+        for offset, blob in ppt_objects(document, self._limit):
             if not self._more():
                 return
             if blob is None:
@@ -476,32 +464,28 @@ class Objects:
                 self._peek_links(blob, f"Object {self.count}")
                 yield f"Object {self.count}", blob, None
 
-    def _link_stream(self, ole, path: list, prefix: str = "") -> None:
+    def _link_stream(self, stream: cfb.Entry, prefix: str = "") -> None:
         """A linked object's sources, from its \\x01Ole stream (an embedded object's has 20 bytes)."""
-        try:
-            if ole.get_size(path) <= 20 or len(self.links) >= MAX_OBJECTS:
-                return
-        except Exception:  # noqa: BLE001
+        if stream.size <= 20 or len(self.links) >= MAX_OBJECTS:
             return
-        raw = self._read(ole, path)
+        raw = self._read(stream)
         chains = olelinks.ole_links(raw) if raw is not None else []
         if chains:
-            self.links.append(("/".join(([prefix] if prefix else []) + path[:-1]), chains))
+            self.links.append(("/".join(filter(None, (prefix, stream.above))), chains))
 
-    def _peek_links(self, cfb: bytes, prefix: str) -> None:
+    def _peek_links(self, data: bytes, prefix: str) -> None:
         """Links in an OLE file the document carries (a PowerPoint or RTF object): reported on the
         document, which fetches them when it opens, as well as on the object."""
         try:
-            ole = olefile.OleFileIO(cfb)
-            streams = ole.listdir(streams=True, storages=False)
-        except Exception:  # noqa: BLE001 - a damaged one: look for monikers by their class IDs
-            chains = olelinks.carve(cfb)
+            ole = cfb.CompoundFile(data)
+        except cfb.CfbError:                # a damaged one: look for monikers by their class IDs
+            chains = olelinks.carve(data)
             if chains:
                 self.links.append((prefix, chains))
             return
-        for path in streams:
-            if path[-1].lower() == "\x01ole":
-                self._link_stream(ole, path, prefix)
+        for storage in ole.root.walk():
+            if stream := storage.stream("\x01Ole"):
+                self._link_stream(stream, prefix)
 
     # RTF
 

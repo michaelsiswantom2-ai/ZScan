@@ -18,21 +18,15 @@ dde.py, which also reads the formulas in files that aren't zip or OLE.
 """
 from __future__ import annotations
 
-import io
 import itertools
 import re
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
-from . import dde, xmltags
+from . import cfb, dde, xmltags
 from .analysis import Finding
 from .officecrypt import filepass
-
-try:
-    import olefile
-except ImportError:      # optional at import time; the scanner says when it is missing
-    olefile = None
 
 MACRO = "macro"          # finding group: one document's macro traits count once, at their strongest
 PADDED = "Document is padded past what can be checked"
@@ -193,24 +187,21 @@ def biff_findings(streams: Iterable[bytes], decrypted: bool = False, whole: bool
 def xls_findings(data: bytes) -> list[Finding]:
     """The workbook in an OLE file, and those embedded in it. (One saved for Excel 95 and 97 at once has two
     streams.)"""
-    if olefile is None:
+    try:
+        ole = cfb.CompoundFile(data)
+    except cfb.CfbError:                    # damaged: the macro check notes it
         return []
     streams, left, whole = [], MAX_BOOK_BYTES, True
-    try:
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            for path in ole.listdir():
-                if path[-1].lower() not in ("workbook", "book"):
-                    continue
-                try:
-                    left -= ole.get_size(path)
-                    if left < 0 or len(streams) >= MAX_BOOKS:
-                        whole = False
-                        break
-                    streams.append(ole.openstream(path).read())
-                except Exception:  # noqa: BLE001 - damaged: there may be another
-                    continue
-    except Exception:  # noqa: BLE001 - damaged OLE: the macro check notes it
-        pass
+    for stream in (e for storage in ole.root.walk() for e in storage.streams if e.name.lower() in ("workbook", "book")):
+        left -= stream.size
+        if left < 0 or len(streams) >= MAX_BOOKS:
+            whole = False
+            break
+        try:
+            streams.append(stream.read())
+        except cfb.CfbError:
+            whole = False
+            break
     return biff_findings(streams, whole=whole)
 
 

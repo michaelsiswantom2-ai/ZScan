@@ -20,22 +20,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import re
 import struct
 from collections import deque
 from typing import Iterator
 from xml.parsers import expat
 
-from . import zips
+from . import cfb, zips
 from .analysis import Finding
 from .archives import UNLOCKED, Budget, Member
 from .ciphers import aes_cbc_decrypt, aes_ecb_decrypt, fast, rc4
-
-try:
-    import olefile
-except ImportError:  # pragma: no cover - a dependency; the document checks note its absence
-    olefile = None
 
 VELVET = "VelvetSweatshop"          # the password Excel tries by itself
 SOURCE = "document"
@@ -447,35 +441,30 @@ class Encrypted:
         self.notes: list[str] = []
         self.workbook: bytes | None = None      # the decrypted Workbook stream of an xls
         self._streams: dict[str, bytes] = {}
-        if olefile is None:
-            return
         try:
             self._inspect(data)
         except Exception:  # noqa: BLE001 - damaged OLE files are the document checks' business
             self.kind, self._streams = None, {}
 
     def _inspect(self, data: bytes) -> None:
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            if ole.exists("EncryptedPackage"):
-                if not ole.exists("EncryptionInfo"):
-                    self.kind = "irm"
-                    return
-                self.kind = "package"
-                for name in ("EncryptionInfo", "EncryptedPackage"):
-                    self._streams[name] = ole.openstream(name).read()
-            elif ole.exists("Workbook") or ole.exists("Book"):
-                stream = ole.openstream("Workbook" if ole.exists("Workbook") else "Book").read()
-                if filepass(stream) is not None:
-                    self.kind = "xls"
-                    self._streams["Workbook"] = stream
-            elif ole.exists("WordDocument"):
-                fib = ole.openstream("WordDocument").read(12)
-                if len(fib) == 12 and fib[:2] == b"\xec\xa5" and struct.unpack_from("<H", fib, 10)[0] & 0x0100:
-                    self.kind = "doc"                       # FibBase.fEncrypted
-            elif ole.exists("PowerPoint Document") and ole.exists("Current User"):
-                user = ole.openstream("Current User").read(16)
-                if ole.exists("EncryptedSummary") or user[12:16] == b"\xdf\xc4\xd1\xf3":
-                    self.kind = "ppt"                       # CurrentUserAtom.headerToken of encrypted files
+        find = cfb.CompoundFile(data).root.stream
+        if package := find("EncryptedPackage"):
+            info = find("EncryptionInfo")
+            self.kind = "package" if info else "irm"
+            if info:
+                self._streams = {"EncryptionInfo": info.read(), "EncryptedPackage": package.read()}
+        elif book := find("Workbook") or find("Book"):
+            stream = book.read()
+            if filepass(stream) is not None:
+                self.kind = "xls"
+                self._streams["Workbook"] = stream
+        elif document := find("WordDocument"):
+            fib = document.read(12)
+            if len(fib) == 12 and fib[:2] == b"\xec\xa5" and struct.unpack_from("<H", fib, 10)[0] & 0x0100:
+                self.kind = "doc"                       # FibBase.fEncrypted
+        elif find("PowerPoint Document") and (user := find("Current User")):
+            if find("EncryptedSummary") or user.read(16)[12:] == b"\xdf\xc4\xd1\xf3":
+                self.kind = "ppt"                       # CurrentUserAtom.headerToken of encrypted files
 
     def members(self, budget: Budget) -> Iterator[Member]:
         """The decrypted package of an Office 2007+ document, as a member; for an xls, its decrypted

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import email
 import email.policy
-import io
 import re
 import struct
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ from email.message import Message
 from functools import lru_cache
 from typing import Iterator
 
-from . import xmltags
+from . import cfb, xmltags
 from .analysis import Finding
 from .archives import ENCRYPTED, UNLOCKED, Budget, Member
 from .names import PROGRAMS, RUNS_CODE
@@ -109,7 +108,8 @@ ANCHORS = {b"received", b"message-id", b"mime-version", b"return-path", b"delive
 MAIL_FIELDS = {b"from", b"to", b"cc", b"subject", b"date", b"sender", b"reply-to", b"content-type"}
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 MSG_CLSID = bytes.fromhex("0b0d020000000000c000000000000046")      # {00020D0B-0000-0000-C000-000000000046}
-_PROPS = "__properties_version1.0".encode("utf-16-le")
+_PROPERTIES = "__properties_version1.0"                             # a stream that every Outlook item has
+_PROPS = _PROPERTIES.encode("utf-16-le")
 _SUBSTG = "__substg1.0_".encode("utf-16-le")
 TNEF_MAGIC = b"\x78\x9f\x3e\x22"
 
@@ -162,12 +162,10 @@ def is_msg(data: bytes) -> bool:
     if _root_clsid(data) != MSG_CLSID and not (_PROPS in data and _SUBSTG in data):
         return False
     try:
-        import olefile
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            names = {e[0] for e in ole.listdir(streams=True, storages=True) if len(e) == 1}
-    except Exception:  # noqa: BLE001 - olefile missing, or a damaged file
+        root = cfb.CompoundFile(data).root
+    except cfb.CfbError:                    # a damaged file
         return False
-    return "__properties_version1.0" in names and any(n.startswith("__substg1.0_") for n in names)
+    return root.stream(_PROPERTIES) is not None and any(e.name.startswith("__substg1.0_") for e in root.streams)
 
 
 def _root_clsid(data: bytes) -> bytes:
@@ -329,49 +327,47 @@ class Mail:
         yield from self._msg_parts(self.data, "", 0, top=True)
 
     def _msg_parts(self, data: bytes, prefix: str, depth: int, top: bool = False) -> Iterator[_Part]:
-        import olefile
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            yield from self._msg_storage(ole, [], prefix, depth, top)
+        yield from self._msg_storage(cfb.CompoundFile(data).root, prefix, depth, top)
 
-    def _msg_storage(self, ole, base: list, prefix: str, depth: int, top: bool) -> Iterator[_Part]:
+    def _msg_storage(self, item: cfb.Entry, prefix: str, depth: int, top: bool) -> Iterator[_Part]:
         if top:
-            self.subject = _msg_text(ole, base, "0037")
-            name = _msg_text(ole, base, "0C1A")
-            address = _msg_text(ole, base, "5D01") or _msg_text(ole, base, "0C1F")
+            self.subject = _msg_text(item, "0037")
+            name = _msg_text(item, "0C1A")
+            address = _msg_text(item, "5D01") or _msg_text(item, "0C1F")
             self.sender = (f"{name} <{address}>" if name and name != address and "@" in address
                            else name or address)
-        plain = _msg_text(ole, base, "1000", self.max_bytes)
+        plain = _msg_text(item, "1000", self.max_bytes)
         if plain:
             self._keep_text(plain)
             yield _Part(prefix + "body.txt", plain.encode("utf-8"), role="body")
-        page = _msg_binary(ole, base, "1013", self.max_bytes) or _msg_text(ole, base, "1013", self.max_bytes).encode()
+        page = _msg_binary(item, "1013", self.max_bytes) or _msg_text(item, "1013", self.max_bytes).encode()
         if page:
             self._keep_text(_decode(page, None), html_body=True)
             yield _Part(prefix + "body.html", page, role="body")
-        packed = _msg_binary(ole, base, "1009", self.max_bytes)
+        packed = _msg_binary(item, "1009", self.max_bytes)
         rtf = decompress_rtf(packed) if packed else None
         if rtf:
             yield _Part(prefix + "body.rtf", rtf, role="body")
-        for n, a in enumerate(_msg_attachments(ole, base), 1):
-            display = _msg_text(ole, a, "3001")
-            label = _clean(_msg_text(ole, a, "3707") or _msg_text(ole, a, "3704") or display) or f"attachment-{n}"
-            stream = _msg_stream(ole, a + ["__substg1.0_37010102"])
-            inner = a + ["__substg1.0_3701000D"]
+        for n, a in enumerate((s for s in item.storages if s.name.lower().startswith("__attach_version1.0_#")), 1):
+            display = _msg_text(a, "3001")
+            label = _clean(_msg_text(a, "3707") or _msg_text(a, "3704") or display) or f"attachment-{n}"
+            stream = a.stream("__substg1.0_37010102")
+            inner = a.storage("__substg1.0_3701000D")
             if stream is not None:
-                if ole.get_size(stream) > self.max_bytes:
+                if stream.size > self.max_bytes:
                     yield _Part(prefix + label, note="too large, skipped")
                 else:
-                    yield from self._attachment(prefix + label, ole.openstream(stream).read(), depth)
-            elif ole.exists(inner + ["__properties_version1.0"]):
+                    yield from self._attachment(prefix + label, stream.read(), depth)
+            elif inner and inner.stream(_PROPERTIES):
                 # An Outlook item attached to this one ("attach as item"), named after its subject.
-                label = _message_label(display or _msg_text(ole, inner, "0037"), n, ".msg")
+                label = _message_label(display or _msg_text(inner, "0037"), n, ".msg")
                 if depth >= MAX_NESTING:
                     yield _Part(prefix + label, note="messages nested too deep, not opened", role="other")
                     continue
                 self.messages += 1
-                yield from self._msg_storage(ole, inner, f"{prefix}{label}/", depth + 1, False)
-            elif ole.exists(inner):
-                native = _ole10_native(ole, inner)      # a file dragged into the message: its own name
+                yield from self._msg_storage(inner, f"{prefix}{label}/", depth + 1, False)
+            elif inner:
+                native = _ole10_native(inner)           # a file dragged into the message: its own name
                 if native is None:
                     yield _Part(prefix + label, note="an embedded object of another kind, not scanned")
                 else:
@@ -682,40 +678,23 @@ def _unique(name: str, seen: dict) -> str:
 
 # ---------------------------------------------------------------- Outlook .msg helpers
 
-def _msg_stream(ole, path: list):
-    import olefile
-    return path if ole.exists(path) and ole.get_type(path) == olefile.STGTY_STREAM else None
-
-
-def _msg_attachments(ole, base: list) -> list[list[str]]:
-    """The attachment storages of the message stored at base."""
-    n = len(base)
-    found = {tuple(e[:n + 1]) for e in ole.listdir(streams=True, storages=True)
-             if len(e) > n and e[:n] == base and e[n].lower().startswith("__attach_version1.0_#")}
-    return [list(p) for p in sorted(found)]
-
-
-def _msg_text(ole, base: list, prop: str, limit: int = 4 << 20) -> str:
+def _msg_text(item: cfb.Entry, prop: str, limit: int = 4 << 20) -> str:
     for suffix, encoding in (("001F", "utf-16-le"), ("001E", "cp1252")):
-        p = _msg_stream(ole, base + [f"__substg1.0_{prop}{suffix}"])
-        if p is not None and ole.get_size(p) <= limit:
-            return ole.openstream(p).read().decode(encoding, "replace").split("\0", 1)[0]
+        stream = item.stream(f"__substg1.0_{prop}{suffix}")
+        if stream is not None and stream.size <= limit:
+            return stream.read().decode(encoding, "replace").split("\0", 1)[0]
     return ""
 
 
-def _msg_binary(ole, base: list, prop: str, limit: int) -> bytes | None:
-    p = _msg_stream(ole, base + [f"__substg1.0_{prop}0102"])
-    if p is None or ole.get_size(p) > limit:
-        return None
-    return ole.openstream(p).read()
+def _msg_binary(item: cfb.Entry, prop: str, limit: int) -> bytes | None:
+    stream = item.stream(f"__substg1.0_{prop}0102")
+    return stream.read() if stream is not None and stream.size <= limit else None
 
 
-def _ole10_native(ole, base: list) -> tuple[str, bytes] | None:
+def _ole10_native(storage: cfb.Entry) -> tuple[str, bytes] | None:
     """The name and bytes of the file in an OLE Package object (an "\\x01Ole10Native" stream)."""
-    p = _msg_stream(ole, base + ["\x01Ole10Native"])
-    if p is None or ole.get_size(p) > 64 << 20:
-        return None
-    found = packaged(ole.openstream(p).read())
+    stream = storage.stream("\x01Ole10Native")
+    found = packaged(stream.read()) if stream is not None else None
     return None if found is None else (found.label, found.data)
 
 

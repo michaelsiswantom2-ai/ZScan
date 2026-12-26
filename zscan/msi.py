@@ -11,16 +11,11 @@ per UTF-16 code unit), which is decoded for display, as in Wine's msi/table.c.
 """
 from __future__ import annotations
 
-import io
 import struct
 from typing import Iterator
 
+from . import cfb
 from .archives import Budget, Member
-
-try:
-    import olefile
-except ImportError:  # pragma: no cover - olefile is a dependency, but the scan must not need it
-    olefile = None
 
 # Root storage class ids: installer package, patch, transform.
 CLSIDS = {"000C1084-0000-0000-C000-000000000046", "000C1086-0000-0000-C000-000000000046",
@@ -45,51 +40,42 @@ def decode_name(name: str) -> str:
 
 
 def is_msi(data: bytes) -> bool:
-    if olefile is None:
-        return False
     try:
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            return (ole.root.clsid or "").upper() in CLSIDS
-    except Exception:  # noqa: BLE001 - damaged OLE file: the document checks report it
+        return cfb.CompoundFile(data).root.clsid in CLSIDS
+    except cfb.CfbError:                    # a damaged file: the document checks report it
         return False
 
 
 def members(data: bytes, budget: Budget) -> Iterator[Member]:
     lim = budget.limits
     try:
-        ole = olefile.OleFileIO(io.BytesIO(data))
-    except Exception as e:  # noqa: BLE001
-        yield Member("", note=f"installer package unreadable ({type(e).__name__})")
+        ole = cfb.CompoundFile(data)
+    except cfb.CfbError as e:
+        yield Member("", note=f"installer package unreadable ({e})")
         return
-    with ole:
-        streams = [p for p in ole.listdir(streams=True, storages=False)]
-        count = 0
-        for path in streams:
-            shown = "/".join(decode_name(p) for p in path)
-            if shown.startswith(("!", "\x05")) or shown == "[5]SummaryInformation":
-                continue        # database tables and property sets: no files
-            count += 1
-            if count > lim.max_members:
-                yield Member("", note=f"only the first {lim.max_members} streams scanned")
-                return
-            try:
-                size = ole.get_size(path)
-            except Exception:  # noqa: BLE001
-                size = 0
-            if size > lim.max_member_bytes:
-                yield Member(shown, note=f"larger than {lim.max_member_bytes // 2**20} MiB, skipped")
-                continue
-            if not budget.take(size):
-                yield Member(shown, note="archive size budget used up, skipped")
-                return
-            try:
-                body = ole.openstream(path).read()
-            except Exception as e:  # noqa: BLE001
-                yield Member(shown, note=f"unreadable stream ({type(e).__name__})")
-                continue
-            yield Member(shown, data=body)
-        for name, script in action_scripts(custom_actions(data)):
-            yield Member(name, data=script)
+    count = 0
+    for stream in (e for storage in ole.root.walk() for e in storage.streams):
+        shown = decode_name(stream.path)
+        if shown.startswith(("!", "\x05")) or shown == "[5]SummaryInformation":
+            continue        # database tables and property sets: no files
+        count += 1
+        if count > lim.max_members:
+            yield Member("", note=f"only the first {lim.max_members} streams scanned")
+            return
+        if stream.size > lim.max_member_bytes:
+            yield Member(shown, note=f"larger than {lim.max_member_bytes // 2**20} MiB, skipped")
+            continue
+        if not budget.take(stream.size):
+            yield Member(shown, note="archive size budget used up, skipped")
+            return
+        try:
+            body = stream.read()
+        except cfb.CfbError as e:
+            yield Member(shown, note=f"unreadable from here on ({e})")
+            return
+        yield Member(shown, data=body)
+    for name, script in action_scripts(custom_actions(data)):
+        yield Member(name, data=script)
 
 
 # ---------------------------------------------------------------- custom actions
@@ -104,9 +90,8 @@ COMMAND_KINDS = {2: "a program stored in the package", 18: "an installed file",
 class Database:
     """Just enough of the MSI database format to read a table's rows (Wine's msi/table.c)."""
 
-    def __init__(self, ole):
-        self.ole = ole
-        self.streams = {decode_name(p[0]): p for p in ole.listdir(streams=True, storages=False) if len(p) == 1}
+    def __init__(self, ole: cfb.CompoundFile):
+        self.streams = {decode_name(e.name): e for e in ole.root.streams}
         pool = self._read("!_StringPool")
         text = self._read("!_StringData")
         if len(pool) < 4:
@@ -124,8 +109,8 @@ class Database:
             pos += n
 
     def _read(self, name: str) -> bytes:
-        p = self.streams.get(name)
-        return self.ole.openstream(p).read() if p else b""
+        stream = self.streams.get(name)
+        return stream.read() if stream else b""
 
     def string(self, i: int) -> str:
         return self.strings[i] if 0 <= i < len(self.strings) else ""
@@ -160,8 +145,7 @@ class Database:
 def custom_actions(data: bytes) -> list:
     """(name, type, source, target) of each custom action; [] if the tables can't be read."""
     try:
-        with olefile.OleFileIO(io.BytesIO(data)) as ole:
-            return [tuple(r[:4]) for r in Database(ole).table("CustomAction") if len(r) >= 4 and r[0]]
+        return [tuple(r[:4]) for r in Database(cfb.CompoundFile(data)).table("CustomAction") if len(r) >= 4 and r[0]]
     except Exception:  # noqa: BLE001 - damaged tables: the streams are still scanned
         return []
 

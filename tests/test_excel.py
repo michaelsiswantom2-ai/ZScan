@@ -303,8 +303,8 @@ def test_both_streams_and_embedded_workbooks():
     assert set(got) == {SHEETS, HIDDEN, RUNS}
     inside = {"WordDocument": bytes(4096), "ObjectPool": {"_1": {"WORKBOOK": new.ljust(4096, b"\0")}}}
     assert set(found(build_cfb(inside))) == {SHEETS, HIDDEN}
-    broken = {"_1": {"WORKBOOK": {"a": b"a"}, "Workbook": new}, "_2": {"Workbook": old}}    # a folder in place of the stream
-    assert set(found(build_cfb(broken))) == {RUNS}
+    beside = {"_1": {"WORKBOOK": {"a": b"a"}, "Workbook": new}, "_2": {"Workbook": old}}    # and a folder with the same name
+    assert set(found(build_cfb(beside))) == {SHEETS, HIDDEN, RUNS}
 
 
 def test_an_encrypted_workbook_is_read_once_decrypted(scanner, tmp_path):

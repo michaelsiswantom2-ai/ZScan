@@ -343,12 +343,12 @@ class Storage(dict):
         self.clsid = clsid
 
 
-def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
-    """A minimal OLE compound file. tree maps names to bytes (streams) or dicts (storages; a Storage
-    gives its class id). Streams under 4096 bytes go in the mini stream (64-byte sectors), as in
-    real files."""
-    SECT, MINI, CUTOFF = 512, 64, 4096
-    END, FREE, FATSECT, NONE = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFF
+def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16, sector: int = 512) -> bytes:
+    """An OLE compound file. tree maps names to bytes (streams) or dicts (storages; a Storage gives its class id).
+    Streams under 4096 bytes go in the mini stream (64-byte sectors), as in real files. The entries of a storage form
+    a list, not a balanced tree: each one points to the next. sector: 512 (version 3) or 4096 (version 4)."""
+    MINI, CUTOFF, PER = 64, 4096, sector // 4
+    END, FREE, FATSECT, DIFSECT, NONE = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFC, 0xFFFFFFFF
     entries = []        # [name, type, data, children, class id]
 
     def add(name, value):
@@ -366,59 +366,61 @@ def build_cfb(tree: dict, root_clsid: bytes = b"\0" * 16) -> bytes:
     sectors, fat, starts = [], [], {}
 
     def chain(data: bytes) -> int:
-        data += b"\0" * (-len(data) % SECT)
+        data += b"\0" * (-len(data) % sector)
         first = len(sectors)
-        n = len(data) // SECT
+        n = len(data) // sector
         for j in range(n):
-            sectors.append(data[j * SECT:(j + 1) * SECT])
+            sectors.append(data[j * sector:(j + 1) * sector])
             fat.append(first + j + 1 if j < n - 1 else END)
         return first
     for i, e in enumerate(entries):
         if e[1] == 2 and len(e[2]) >= CUTOFF:
             starts[i] = chain(e[2])
-    mini, mini_fat = b"", []
+    mini, mini_fat = [], []
     for i, e in enumerate(entries):
         if e[1] == 2 and 0 < len(e[2]) < CUTOFF:
             data = e[2] + b"\0" * (-len(e[2]) % MINI)
-            first = len(mini) // MINI
+            first = len(mini_fat)
             n = len(data) // MINI
-            mini += data
+            mini.append(data)
             mini_fat += [first + j + 1 if j < n - 1 else END for j in range(n)]
             starts[i] = first
+    mini = b"".join(mini)
     if mini:
         starts[0] = chain(mini)
-        mini_fat += [FREE] * (-len(mini_fat) % 128)
+        mini_fat += [FREE] * (-len(mini_fat) % PER)
         mini_fat_start = chain(struct.pack(f"<{len(mini_fat)}I", *mini_fat))
-    dirs = b""
+    dirs, after = [], {}
+    for e in entries:
+        after.update(zip(e[3], e[3][1:]))
     for i, (name, typ, data, kids, clsid) in enumerate(entries):
         raw = (name.encode("utf-16-le") + b"\0\0").ljust(64, b"\0")
-        child = kids[0] if kids else NONE
-        right = NONE
-        for e2 in entries:
-            if i in e2[3]:
-                sib = e2[3]
-                k = sib.index(i)
-                right = sib[k + 1] if k + 1 < len(sib) else NONE
-        start = starts.get(i, END)
         size = len(mini) if i == 0 else len(data) if data else 0
-        dirs += raw + struct.pack("<HBBIII", 2 * len(name) + 2, typ, 1, NONE, right, child)
-        dirs += clsid + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", start, size)
-    dir_start = chain(dirs)
-    nfat = 1
-    while (len(sectors) + nfat) > nfat * 128:
+        dirs.append(raw + struct.pack("<HBBIII", len(name.encode("utf-16-le")) + 2, typ, 1, NONE, after.get(i, NONE),
+                                      kids[0] if kids else NONE)
+                    + clsid + b"\0" * 4 + b"\0" * 16 + struct.pack("<IQ", starts.get(i, END), size))
+    first = len(sectors)
+    dir_start = chain(b"".join(dirs))
+    ndir = len(sectors) - first if sector == 4096 else 0
+    nfat = ndif = 0
+    while len(sectors) + nfat + ndif > nfat * PER:
         nfat += 1
-    fat_start = len(sectors)
-    fat += [FATSECT] * nfat
-    fat += [FREE] * (nfat * 128 - len(fat))
-    fat_bytes = struct.pack(f"<{len(fat)}I", *fat)
+        ndif = max(0, -(-(nfat - 109) // (PER - 1)))
+    fat_start, dif_start = len(sectors), len(sectors) + nfat
+    fat += [FATSECT] * nfat + [DIFSECT] * ndif
+    fat += [FREE] * (nfat * PER - len(fat))
     for j in range(nfat):
-        sectors.append(fat_bytes[j * SECT:(j + 1) * SECT])
-    difat = [fat_start + j for j in range(nfat)] + [FREE] * (109 - nfat)
-    mini_fields = (mini_fat_start, len(mini_fat) // 128) if mini else (END, 0)
-    header = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16 + struct.pack("<HHHHH", 0x3E, 3, 0xFFFE, 9, 6)
-              + b"\0" * 6 + struct.pack("<IIIIIIIII", 0, nfat, dir_start, 0, CUTOFF, *mini_fields, END, 0)
-              + struct.pack("<109I", *difat))
-    return header + b"".join(sectors)
+        sectors.append(struct.pack(f"<{PER}I", *fat[j * PER:(j + 1) * PER]))
+    difat = [fat_start + j for j in range(nfat)] + [FREE] * (109 + ndif * (PER - 1) - nfat)
+    for j in range(ndif):
+        part = difat[109 + j * (PER - 1):109 + (j + 1) * (PER - 1)]
+        sectors.append(struct.pack(f"<{PER}I", *part, dif_start + j + 1 if j < ndif - 1 else END))
+    mini_fields = (mini_fat_start, len(mini_fat) // PER) if mini else (END, 0)
+    header = (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16
+              + struct.pack("<HHHHH", 0x3E, 4 if sector == 4096 else 3, 0xFFFE, sector.bit_length() - 1, 6)
+              + b"\0" * 6 + struct.pack("<IIIIIIIII", ndir, nfat, dir_start, 0, CUTOFF, *mini_fields, dif_start if ndif else END, ndif)
+              + struct.pack("<109I", *difat[:109]))
+    return header.ljust(sector, b"\0") + b"".join(sectors)
 
 
 def _dir_record(rid: int, body: bytes) -> bytes:

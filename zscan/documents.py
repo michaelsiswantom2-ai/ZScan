@@ -18,21 +18,15 @@ Word fields that run commands through DDE are read in fields.py, Excel workbooks
 from __future__ import annotations
 
 import functools
-import io
 import posixpath
 import re
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from . import excel, fields, xmltags, zips
+from . import cfb, excel, fields, xmltags, zips
 from .analysis import Finding
 from .excel import MACRO, PADDED
-
-try:
-    import olefile
-except ImportError:      # optional at import time; the scanner says when it is missing
-    olefile = None
 
 MAX_SOURCE = 4 << 20     # decompressed source per module
 MAX_MODULES = 500
@@ -135,30 +129,27 @@ class Macros:
 def extract_vba(data: bytes) -> Macros:
     """VBA module sources from an OLE file. Hostile files produce notes, never exceptions."""
     found = Macros()
-    if olefile is None:
-        found.notes.append("olefile not installed: VBA macros not extracted")
+    try:
+        ole = cfb.CompoundFile(data)
+    except cfb.CfbError as e:
+        found.notes.append(f"OLE structure unreadable ({e}): macros not checked")
         return found
     try:
-        ole = olefile.OleFileIO(io.BytesIO(data))
-    except Exception as e:  # noqa: BLE001 - not an OLE file after all, or a broken one
-        found.notes.append(f"OLE structure unreadable ({type(e).__name__}): macros not checked")
-        return found
-    try:
-        streams = ole.listdir(streams=True, storages=False)
-        projects = {tuple(p[:-1]) for p in streams if len(p) >= 2 and p[-2].upper() == "VBA"}
-        for vba in sorted(projects):
+        for vba in ole.root.walk():
+            if vba.name.upper() != "VBA":
+                continue
             try:
-                offsets = module_offsets(decompress(ole.openstream(list(vba) + ["dir"]).read()))
+                offsets = module_offsets(decompress(vba.stream("dir").read()))
             except Exception:  # noqa: BLE001 - damaged dir stream: fall back to searching
                 offsets = {}
-            names = {p[len(vba)] for p in streams if len(p) == len(vba) + 1 and tuple(p[:-1]) == vba}
-            for name in sorted(names):
+            for module in vba.streams:
+                name = module.name
                 if name.lower() == "dir" or name.upper() == "_VBA_PROJECT" or name.startswith("__SRP_"):
                     continue
                 if len(found.modules) >= MAX_MODULES:
                     found.notes.append(f"more than {MAX_MODULES} VBA modules: the rest not checked")
                     return found
-                raw = ole.openstream(list(vba) + [name]).read()
+                raw = module.read()
                 source = None
                 if name in offsets:
                     try:
@@ -171,11 +162,11 @@ def extract_vba(data: bytes) -> Macros:
                     if name in offsets:
                         found.notes.append(f"VBA module {name}: source unreadable")
                     continue
-                found.modules.append(("/".join(list(vba) + [name]), source))
+                found.modules.append((module.path, source))
     except Exception as e:  # noqa: BLE001
         found.notes.append(f"VBA macros only partly read ({type(e).__name__}: {e})")
-    finally:
-        ole.close()
+    if ole.damaged:
+        found.notes.append("OLE structure damaged: parts of the file are missing")
     return found
 
 

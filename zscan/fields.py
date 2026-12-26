@@ -25,15 +25,10 @@ import struct
 from collections.abc import Iterable
 from dataclasses import dataclass, field as dfield
 
-from . import xmltags
+from . import cfb, xmltags
 from .analysis import Finding
 from .dde import GROUP, OFFICE_LINK, OFFICE_SERVICES, RUNS_COMMAND, STARTS_PROGRAM, shown
 from .lnk import INTERPRETERS
-
-try:
-    import olefile
-except ImportError:      # optional at import time; the scanner says when it is missing
-    olefile = None
 
 TOO_COMPLEX = "Document has fields too complex to read"
 
@@ -286,11 +281,11 @@ def word_xml_findings(data: bytes) -> list[Finding]:
 
 # ---------------------------------------------------------------- Word 97-2003
 
-def doc_text(ole) -> str | None:
+def doc_text(ole: cfb.CompoundFile) -> str | None:
     """A Word 97-2003 document's text (main text, footnotes, headers, comments, text boxes), in the
     order of its piece table (MS-DOC 2.4.1). None when it can't be read, or is encrypted."""
     try:
-        wd = ole.openstream("WordDocument").read()
+        wd = ole.root.stream("WordDocument").read()
         ident, nfib = struct.unpack_from("<HH", wd, 0)
         flags, = struct.unpack_from("<H", wd, 0x0A)
         if ident != 0xA5EC or nfib < 0xC1 or flags & 0x0100:     # Word 97 and later, not encrypted
@@ -304,10 +299,8 @@ def doc_text(ole) -> str | None:
         if pairs <= 33:
             return None
         fc_clx, lcb_clx = struct.unpack_from("<II", wd, pos + 2 + 33 * 8)      # FibRgFcLcb97.fcClx
-        table = "1Table" if flags & 0x0200 else "0Table"
-        if not ole.exists(table):
-            return None
-        clx = ole.openstream(table).read()[fc_clx:fc_clx + lcb_clx]
+        table = ole.root.stream("1Table" if flags & 0x0200 else "0Table")
+        clx = table.read()[fc_clx:fc_clx + lcb_clx]
     except Exception:  # noqa: BLE001 - a damaged document: the other checks report it
         return None
     at = 0
@@ -357,15 +350,11 @@ def text_fields(text: str) -> list[Field]:
 
 
 def doc_findings(data: bytes) -> list[Finding]:
-    if olefile is None:
-        return []
     try:
-        ole = olefile.OleFileIO(data)
-        if not ole.exists("WordDocument"):
-            return []
-    except Exception:  # noqa: BLE001
+        ole = cfb.CompoundFile(data)
+    except cfb.CfbError:
         return []
-    text = doc_text(ole)
+    text = doc_text(ole) if ole.root.stream("WordDocument") else None
     return rate(text_fields(text)) if text and "\x13" in text else []
 
 
