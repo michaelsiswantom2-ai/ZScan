@@ -239,7 +239,7 @@ def _central(data: bytes, at: int, moved: int) -> list[zipfile.ZipInfo]:
             values = iter(struct.unpack(f"<{len(big) // 8}Q", big[:len(big) // 8 * 8]))
             size, packed, offset = (next(values, v) if v == 0xFFFFFFFF else v for v in (size, packed, offset))
         out.append(_info(data[at + 46:at + 46 + n], flags, method, crc, packed, size, offset + moved, extra))
-        out[-1].external_attr = attributes
+        out[-1].external_attr, out[-1].create_system = attributes, data[at + 5]
         at += 46 + n + x + c
     return out
 

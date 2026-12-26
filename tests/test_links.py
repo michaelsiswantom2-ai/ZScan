@@ -480,9 +480,10 @@ def test_a_link_whose_contents_cannot_be_read():
 
 def test_links_in_a_damaged_zip():
     """Python's zipfile doesn't open these, and 7-Zip does."""
-    data = zipped(("x", b"/etc", UNIX), ("x/a", TEXT))
-    at = data.rfind(b"PK\5\6")
-    assert given(data[:at + 12] + struct.pack("<I", 1) + data[at + 16:]) == [("x", "/etc")]
+    for system, more in (3, ()), (0, ("file",)):
+        data = zipped(("x", b"/etc", UNIX, system), ("x/a", TEXT))
+        at = data.rfind(b"PK\5\6")
+        assert given(data[:at + 12] + struct.pack("<I", 1) + data[at + 16:]) == [("x", "/etc", *more)]
 
 
 def test_a_zip_with_a_link_out_of_the_folder(scanner, tmp_path):
