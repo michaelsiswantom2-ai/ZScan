@@ -9,7 +9,7 @@ from email.message import EmailMessage
 import pytest
 
 from zscan import libarchive, rar
-from zscan.archives import Budget, Limits, iter_members
+from zscan.archives import Budget, Limits, Work, iter_members
 from zscan.scanner import Scanner
 from zscan.yara_engine import YaraEngine
 
@@ -641,7 +641,7 @@ def test_what_libarchive_is_given(opened):
                 lines5("i", 512, info=large), lines5("j", 512, info=NORMAL | SOLID))
     times = {"a": 512, "b": 1, "c": 1, "d": 512, "e": 512, "f": 1, "g": 1, "h": 129, "i": 512, "j": 512}
     assert read(data) == [(name, LINES * n) for name, n in times.items()]
-    given = [rar._Walk(memoryview(plain), 0, rar._Work(1 << 20)).go() for plain in opened]
+    given = [rar._Walk(memoryview(plain), 0, Work(1 << 20)).go() for plain in opened]
     assert [(walk.solid, [(f.name, f.window, f.solid) for f in walk.files]) for walk in given] == [
         (True, [("0", 2, False), ("1", 2, True), ("2", 2, True)]),
         *((False, [("0", n, False)]) for n in (1, 3, 0, 9, 2)), (True, [("0", 4, False), ("1", 4, True)])]

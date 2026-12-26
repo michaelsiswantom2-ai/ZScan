@@ -10,7 +10,7 @@ import zlib
 
 import pytest
 
-from zscan import analysis, tar
+from zscan import analysis, npm, pytar, tar
 from zscan.archives import Budget, Limits, iter_members
 from zscan.names import split
 from zscan.scanner import Scanner
@@ -1577,6 +1577,92 @@ def test_other_files_are_no_tar_archives():
     assert not tar.starts(A[:400]) and not tar.starts(entry("a", TEXT, put={124: b"\xff" * 12}))
 
 
+# ---------------------------------------------------------------- links
+
+LINK = entry("x", kind="2", link="one")
+
+
+def links(data: bytes, **limits) -> set:
+    """The links that programs make: their names and targets, and "hard" for those that are another name of a file."""
+    return {(m.link.name, m.link.target, *["hard"] * m.link.hard) for m in members(data, **limits) if m.link}
+
+
+@pytest.mark.parametrize("form", [tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT, tarfile.PAX_FORMAT])
+def test_links(form):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=form) as t:
+        for name, kind, target in [("d", tarfile.DIRTYPE, ""), ("d/a", tarfile.SYMTYPE, "../b"), ("p", tarfile.FIFOTYPE, ""),
+                                   ("d/b", tarfile.LNKTYPE, "d/c"), ("e", tarfile.SYMTYPE, "/etc/\u00fc")]:
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, target
+            t.addfile(info)
+    assert links(buf.getvalue()) == {("d/a", "../b"), ("d/b", "d/c", "hard"), ("e", "/etc/\u00fc")}
+    assert all(m.link and m.name == m.link.name and m.data is m.note is None for m in members(buf.getvalue()))
+
+
+@pytest.mark.parametrize("data, targets", [
+    (LINK, "one"), (long("two", "K") + LINK, "two"), (long("two", "K") + long("three", "K") + LINK, "two three"),
+    (entry("K", b"two-and-more", "K", size=3, magic=GNU) + LINK, "two two-and-more"), (long("", "K") + LINK, "one"),
+    (pax({"linkpath": "two"}) + LINK, "two"), (pax({"linkpath": "two"}) + pax({"linkpath": "three"}) + LINK, "two three"),
+    (pax(record("linkpath", "two") + record("linkpath", "three")) + LINK, "three"),
+    (pax(record("linkpath", "two") + b"99 nonsense") + LINK, "one two"), (pax({"linkpath": b"two\0more"}) + LINK, "one two"),
+    (pax(record("linkpath", "two") + b"\0") + LINK, "one two"),
+    (long("t" * 16383, "K") + LINK, "t" * 16383), (long("t" * 16384, "K") + LINK, "one " + "t" * 16384),
+    (pax({"linkpath": "two"}, "g") + LINK, "one two"),
+    (pax({"linkpath": "two"}, "g") + pax({"path": "x"}) + LINK, "one two"),
+    (pax({"linkpath": "two"}, "g") + pax({"linkpath": "three"}) + LINK, "two three"),
+    (long("two", "K") + pax({"linkpath": "three"}) + LINK, "two three"),
+    (pax({"linkpath": "three"}) + long("two", "K") + LINK, "two three"),
+    (long("two", "K") + entry("x", kind="2"), "two"), (entry("x", kind="2"), "")],
+    ids=["header", "K", "two K", "size", "empty", "pax", "two pax", "twice", "damaged", "zero", "zero behind it",
+         "long", "too long for 7-Zip", "all", "all and path",
+         "all and one", "K and pax", "pax and K", "K alone", "none"])
+def test_the_target_of_a_link(data, targets):
+    """GNU tar and Python read a long one up to the end of its block. Of several, Python takes the first one, and others the
+    last one. npm takes that for all files even if there is one for the link. 7-Zip and libarchive go by the link's own
+    header if there is something odd about the other one, or if that is for all files."""
+    assert links(join(A, data, B)) == {("x", target) for target in targets.split()}
+    data = data.replace(entry("x", kind="2"), entry("x", kind="1")).replace(LINK, entry("x", kind="1", link="one"))
+    assert links(join(A, data, B)) == {("x", target, "hard") for target in targets.split()}
+
+
+def test_the_names_of_a_link():
+    assert links(join(long("long") + LINK, pax({"path": "p"}) + LINK, entry("x", kind="2", link="one", prefix="d"))) == {
+        ("long", "one"), ("p", "one"), ("d/x", "one")}
+    assert links(join(long("long") + pax({"path": "p"}) + long("two", "K") + entry("x", kind="2"))) == {
+        ("long", "two"), ("p", "two")}
+
+
+def test_the_contents_of_a_link():
+    """7-Zip takes them for the target if they are less than 4,096 bytes, and the next header if there are none."""
+    for body, more in (b"two", {"two"}), (b"two\0x", {"two"}), (b"t" * 4095, {"t" * 4095}), (b"t" * 4096, set()):
+        assert links(join(A, entry("x", body, "2", link="one"), B)) == {("x", target) for target in {"one", *more}}
+        assert links(join(A, entry("x", body, "1", link="one"), B)) == {("x", "one", "hard")}
+    assert links(join(A, head("x", 3, "2", link="one"), B)) == {("x", "one"), ("x", "b.t")}
+
+
+@pytest.mark.parametrize("kind", "056Z")
+def test_the_target_of_what_is_no_link(kind):
+    """For libarchive (bsdtar, and Windows' own tar) this is a hard link then, and it writes the contents into its target."""
+    for front in long("run.bat", "K"), pax({"linkpath": "run.bat"}):
+        data = join(A, front + entry("x", TEXT + X if kind in "0Z" else b"", kind), B)
+        assert links(data) == {("x", "run.bat", "hard")}
+        assert not kind in "0Z" or {("x", TEXT + X), ("run.bat", TEXT + X)} <= {*read(data)}
+    assert links(join(A, entry("x", TEXT, kind, link="run.bat"), B)) == set()                   # but not with these
+    assert links(join(A, pax({"linkpath": "run.bat"}, "g") + entry("x", TEXT, kind), B)) == set()
+
+
+def test_links_that_only_npm_or_python_find():
+    """As with files that only these find."""
+    for target in "/etc", "t" * 100:                                    # as long as it can be in a header
+        link = entry("x", kind="2", link=target)
+        for front in entry("f", JUNK + link, link="t"), long("n.txt") + entry("d/", link, "\0"):
+            assert ("x", target) in links(join(A, front, B))
+    for more, target in (long("two", "K"), "two"), (pax({"linkpath": "two"}), "two"), (pax({"linkpath": "two"}, "g"), "two"):
+        for front in entry("f", JUNK + more + link, link="t"), long("n.txt") + entry("d/", more + link, "\0"):
+            assert ("x", target) in links(join(A, front, B))
+
+
 # ---------------------------------------------------------------- limits
 
 def test_limits():
@@ -1588,6 +1674,9 @@ def test_limits():
     assert notes(data, max_total_bytes=5010) == ["b.txt: archive size budget used up, skipped"]
     data = join(long("y.bat") + pax({"path": "y.txt"}) + entry("y", bytes(5000)), B)        # what isn't read costs nothing
     assert read(data, max_member_bytes=4000, max_total_bytes=4500) == [BOTH[1]]
+    data = join(*(entry(f"{n}", kind="2", link="a") for n in range(5)))
+    assert links(data, max_members=3) == {(n, "a") for n in "012"} and notes(data, max_members=5) == []
+    assert notes(data, max_members=3) == ["only the first 3 of 5 links followed"]
 
 
 def test_what_counts_against_the_limits():
@@ -1615,6 +1704,18 @@ def test_too_many_headers(monkeypatch):
     monkeypatch.setattr(tar, "WORK", 5000)
     data = join(*(entry(f"{n}.txt", TEXT) for n in range(9)))
     assert notes(data) == ["too many headers: the rest is not read"] and 0 < len(read(data)) < 9
+
+
+@pytest.mark.parametrize("key, reader, longest", [
+    ("linkpath", npm, 100_000), ("linkpath", pytar, pytar.MAX_NAME), ("path", pytar, pytar.MAX_NAME)])
+def test_the_work_for_long_names_of_links(key, reader, longest):
+    """What is said once for all files counts for each of them."""
+    data = pax({key: "n" * 100_000}, "g") + entry("a", kind="2", link="b") * 10
+    spent = []
+    found = reader.files(data, lambda n: spent.append(n) or True)[1]
+    assert len(found) == 10 and max(map(len, found[0][:2])) == longest and sum(spent) > 16 * 100_000 + 4 * 10 * longest
+    spent.clear()
+    assert len(reader.files(data, lambda n: spent.append(n) or sum(spent) < 3_000_000)[1]) < 10
 
 
 def timed(data: bytes, seconds: float = 6.0) -> list:
@@ -1653,6 +1754,9 @@ def test_hostile_archives_take_no_longer():
     for more in ({"path": "n" * (200 << 10)}, {"size": "1" * 1000000}, {"GNU.sparse.map": "x" + ",1" * (500 << 10)},
                  {"GNU.sparse.map": ",".join("1" * 20000)}, {"path": "/" * 1000000}):
         assert sum(len(m.name) for m in timed(pax(more, "g") + files, 4.0)) < 40 << 20
+    for more in {"linkpath": "n" * (200 << 10)}, {"path": "n" * (200 << 10)}, {"linkpath": "../" * (60 << 10)}:
+        out = timed(pax(more, "g") + entry("a", kind="2", link="b") * 3000, 4.0)
+        assert sum(len(m.link.name + m.link.target) for m in out if m.link) < 80 << 20
 
 
 def test_random_damage_never_fails():

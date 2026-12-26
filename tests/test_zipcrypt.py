@@ -9,6 +9,7 @@ import pytest
 
 from zscan import zipcrypt
 from zscan.archives import Budget, Limits, iter_members
+from zscan.links import Link
 
 import zip_samples
 from samples import encrypt_zip
@@ -78,6 +79,18 @@ def test_classic_content_must_match_its_crc():
     data = bytearray(encrypt_zip({"a.txt": b"hello there " * 20}, "pw1", "classic", zipfile.ZIP_STORED))
     data[30 + 5 + 12 + 3] ^= 1                          # header, name, the 12 bytes, then content
     assert open_all(bytes(data), budget("pw1"))["a.txt"] is None
+
+
+@pytest.mark.parametrize("method", ["classic", "aes256"])
+def test_a_link(method):
+    """Its contents are the target, and so they are locked."""
+    data = bytearray(encrypt_zip({"a": b"../b"}, "pw1", method))
+    at = data.index(b"PK\x01\x02")
+    data[at + 5], data[at + 38:at + 42] = 3, struct.pack("<I", 0o120777 << 16)      # made on Unix, and marked as a link
+    assert [(m.data, m.link, m.note) for m in iter_members(bytes(data), "zip", budget("pw1"))] == [
+        (b"../b", Link("a", "../b"), None)]
+    assert [(m.data, m.link, m.note) for m in iter_members(bytes(data), "zip", budget("pw2"))] == [
+        (None, None, "password-protected")]
 
 
 @pytest.mark.parametrize("method", ["classic", "aes256"])

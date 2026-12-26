@@ -27,8 +27,8 @@ from heapq import heappop, heappush
 from itertools import count
 from typing import Iterator, NamedTuple
 
-from . import analysis, libarchive
-from .archives import Budget, Member, gib, too_large
+from . import analysis, libarchive, links
+from .archives import Budget, Member, Work, gib, too_large
 from .names import short
 from .zips import PARTLY, WRONG
 
@@ -81,6 +81,7 @@ class File:
     folder: bool = False
     older: bool = field(default=False, compare=False)       # an older version, which WinRAR only unpacks if asked for
     link: bool = False          # it only leads to another file
+    links: tuple[links.Link, ...] = ()      # what it is then: by the first target its header has, and by the last one
     stream: str = ""            # ":notes"
     why: str = ""               # why it can't be read
     sound: bool = field(default=True, compare=False)        # its header's checksum is right
@@ -112,20 +113,6 @@ def _blake2(body: bytes) -> bytes:
         part = hashlib.blake2s(b"".join(map(body.__getitem__, blocks)), node_offset=n, last_node=n == 7, **tree)
         parts.append(part.digest())
     return hashlib.blake2s(b"".join(parts), node_depth=1, last_node=True, **tree).digest()
-
-
-class _Work:
-    """What may still be done, in bytes."""
-
-    def __init__(self, left: int):
-        self.left, self.over = left, False
-
-    def spend(self, n: int) -> bool:
-        if n > self.left:
-            self.over = True
-            return False
-        self.left -= n
-        return True
 
 
 class _Fields:
@@ -180,7 +167,7 @@ class _Walk:
     one those in its own list. None: only the headers count. When WinRAR unpacks an archive (unpacking), it goes into
     the data of folders."""
 
-    def __init__(self, data: memoryview, at: int, work: _Work, begin: int | None = None, unpacking: bool = False):
+    def __init__(self, data: memoryview, at: int, work: Work, begin: int | None = None, unpacking: bool = False):
         self.data, self.work, self.begin, self.unpacking = data, work, begin, unpacking
         self.five = data[at:at + len(FIVE)] == FIVE
         self.start = at + len(FIVE if self.five else OLD)
@@ -368,8 +355,14 @@ class _Walk:
                 f.older = c.number() & 0xFFFFFFFF > 0
             elif kind == 5:
                 how, _, length = c.number() & 0xFFFFFFFF, c.number(), c.number()        # length: of the target's name
-                if 0 < length < 0x10000:
+                long = length >= 0x10000                            # WinRAR passes over it, 7-Zip reads up to a NUL
+                if length and not long:
                     f.link, f.folder = how > 0, folder and how in (0, 5)                # 5: a copy, not a link
+                if length and 0 < how < 6 and b.kind == FILE and not (long and f.links):
+                    target = self._utf8(c.take(length))             # WinRAR takes the last one, 7-Zip the first
+                    target = target.replace("/", "\\") if how in (2, 3) else target
+                    link = links.Link(f.name, target, how > 3, how == 5, long or bool(b.size))
+                    f.links = *(first for first in f.links[:1] if first != link), link
             elif kind == 7:
                 # RAR 5.21 and older wrote a size that is 1 too small; this is then the last record.
                 f.stream = self._utf8(b.head[c.at:end + (len(b.head) - end == 1)])
@@ -464,6 +457,10 @@ class _Walk:
                 .decode("utf-16-le", "replace").partition("\0")[0]
         else:
             f.link = system == 3 and mode & 0xF000 == 0xA000
+            if system in (3, 4, 5) and mode & 0xF000 == 0xA000 and not f.locked:
+                target = links.target(bytes(packed[:links.ENOUGH]))
+                # Those of a Mac or BeOS (4 and 5) are links only for libarchive.
+                f.links = (links.Link(f.name, target, file=system > 3),) if target else ()
             f.folder = not f.link and (b.flags & 0xE0 == 0xE0 or version < 20 and bool(mode & 0x10))
             f.older = bool(b.flags & 0x800)
         f.why = _BEGINS if b.flags & 1 else _GOES_ON if b.flags & 2 else \
@@ -534,15 +531,15 @@ class Rar:
 
     def __init__(self, data: bytes):
         self.start = start = 0 if data.startswith((FIVE, OLD)) else lead(data)
-        walks, rest = {}, _Work(WORK)           # rest: for all ways but the first
+        walks, rest = {}, Work(WORK)           # rest: for all ways but the first
 
         def walk(*how) -> _Walk:
             if how not in walks:
-                walks[how] = _Walk(memoryview(data), start, rest if how else _Work(WORK), *how).go()
+                walks[how] = _Walk(memoryview(data), start, rest if how else Work(WORK), *how).go()
             return walks[how]
 
         headers = walk()
-        headers.work = _Work(WORK)
+        headers.work = Work(WORK)
         views = [headers]                       # what WinRAR may show
         copies = (copy for at in headers.lists if at for copy in headers.copies(at))
         self.swapped = self.unlisted = ""
@@ -627,7 +624,7 @@ def lead(data: bytes) -> int:
         if at < 0:
             break
         if data.startswith((FIVE, OLD), at):
-            walk = _Walk(memoryview(data), at, _Work(WORK))
+            walk = _Walk(memoryview(data), at, Work(WORK))
             here = walk.start
             for _ in range(16):
                 b = walk._block(here)
@@ -679,7 +676,7 @@ class _Run:
         """What comes behind the nth file (None: the last one) may miss something."""
         self._gap = min(self._gap, len(self.files) if n is None else n + 1)
 
-    def read(self, f: File, cap: int, work: _Work) -> bytes:
+    def read(self, f: File, cap: int, work: Work) -> bytes:
         """The contents of one of the files, but at most cap + 1 bytes of them. An ArchiveError says why
         there are none."""
         def unsure() -> bool:
@@ -705,14 +702,14 @@ class _Run:
             raise libarchive.ArchiveError(_ORPHAN if gap else f"unreadable: {error or 'its data makes no sense'}")
         return body
 
-    def _others(self, f: File, work: _Work) -> Iterator[tuple[int, bytes | memoryview]]:
+    def _others(self, f: File, work: Work) -> Iterator[tuple[int, bytes | memoryview]]:
         """Other ways to unpack a file: with any size, as WinRAR doesn't go by the one that the header says, and with
         some zeros behind its data. If those lack their end, WinRAR reads on a little, and may be right."""
         size, packed = self.sizes[f.nth], f.packed
         ways = [(HUGE, _complete(packed, work))] if self.five else [(HUGE, packed), (size, bytes(packed) + bytes(16))]
         yield from (way for way in ways if way != (size, packed))
 
-    def _unpack(self, n: int, cap: int, work: _Work) -> tuple[bytes, str]:
+    def _unpack(self, n: int, cap: int, work: Work) -> tuple[bytes, str]:
         """The contents of the nth file, as far as they can be unpacked, and what went wrong then."""
         if self._over:
             raise self._over.with_traceback(None)
@@ -743,7 +740,7 @@ class _Run:
         most = sum(size for size in self.sizes if size is not None)
         return min(max(1, *(f.window for f in self.files)), MAX_WINDOW, (most - 1 >> 17).bit_length())
 
-    def _go_to(self, n: int, work: _Work) -> None:
+    def _go_to(self, n: int, work: Work) -> None:
         if self._reader is None or self._at >= n:
             self.close()
             self._spend(work, sum(len(f.packed) + 1024 for f, size in zip(self.files, self.sizes) if size is not None))
@@ -756,7 +753,7 @@ class _Run:
             self._at = int(self._entry.name)
             self._left = self.sizes[self._at]
 
-    def _spend(self, work: _Work, n: int) -> None:
+    def _spend(self, work: Work, n: int) -> None:
         if not work.spend(n):
             self._over = _TooMuch()             # what comes after this file takes even more
             raise self._over
@@ -767,7 +764,7 @@ class _Run:
         self._reader, self._at, self._left = None, -1, 0
 
 
-def _complete(packed: memoryview, work: _Work) -> bytes | memoryview:
+def _complete(packed: memoryview, work: Work) -> bytes | memoryview:
     """Compressed data that lack a few bytes at their end get zeros in their place, as in WinRAR. They consist of
     blocks: flags, a checksum, the block's size in 1 to 3 bytes, and that many more bytes."""
     at = 0
@@ -840,7 +837,7 @@ def members(data: bytes, budget: Budget) -> Iterator[Member]:
 def _contents(files: list[File], archive_size: int, budget: Budget) -> Iterator[Member]:
     lim, unpacks = budget.limits, libarchive.available("rar")
     # tries: for files that are larger than the limits allow, going by a size that may be wrong.
-    work, tries, total, waiting = _Work(lim.max_work_bytes), _Work(lim.max_work_bytes // 4), 0, 0
+    work, tries, total, waiting = Work(lim.max_work_bytes), Work(lim.max_work_bytes // 4), 0, 0
     for f in files:
         member, size = Member(f.name, stream=f.stream), f.size or 0
         cap = min(lim.max_member_bytes, lim.max_total_bytes - budget.used)
@@ -872,7 +869,10 @@ def _contents(files: list[File], archive_size: int, budget: Budget) -> Iterator[
             f.run.close()
         if f.barred and (member.data is None or member.damage):
             member = Member(f.name, stream=f.stream, encrypted=True, note="password-protected")
+        member.link, *others = f.links or (None,)
         yield member
+        for link in others:
+            yield Member(f.name, link=link)
     if waiting:
         yield Member("", note=f"RAR archive: {waiting} compressed member(s) not scanned "
                              f"({libarchive.why_not()})")
@@ -881,7 +881,7 @@ def _contents(files: list[File], archive_size: int, budget: Budget) -> Iterator[
                                       "what fits the limits is read")
 
 
-def _read(f: File, cap: int, work: _Work, tries: _Work) -> bytes | None:
+def _read(f: File, cap: int, work: Work, tries: Work) -> bytes | None:
     """A file's contents, or None if there are more than cap bytes of them."""
     if f.stored or not f.packed:
         body = f.packed if f.size is None else f.packed[:f.size]

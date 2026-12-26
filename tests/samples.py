@@ -1080,22 +1080,32 @@ def build_fat(parts, wide=False) -> bytes:
 # ---------------------------------------------------------------- Mac installer packages
 
 
-def build_cpio(files, fmt="odc") -> bytes:
-    """A cpio archive ("odc": the portable octal form Apple's Payload uses, or "newc"). `files`
-    holds (name, data) pairs; data None makes a directory."""
-    out, ino = b"", 1
-    for name, data in list(files) + [("TRAILER!!!", b"")]:
-        mode = 0o040755 if data is None else (0o100755 if name != "TRAILER!!!" else 0)
-        body = data or b""
-        raw = name.encode() + b"\0"
-        if fmt == "odc":
-            out += b"070707" + b"".join(b"%06o" % v for v in (0, ino, mode, 0, 0, 1, 0)) + b"%011o" % 0
+def build_cpio(files, fmt="odc", end=True) -> bytes:
+    """A cpio archive of one of the five kinds: "odc" (the portable octal one, which Apple's Payload uses), "newc", "afio"
+    (for large files), or the old binary one with the lower or higher byte first ("<" and ">"). `files` holds (name, data)
+    pairs; data None makes a folder. After that can come the mode, a number, and how many names the file has. Files with
+    the same number are the same file."""
+    out, number = b"", 1000
+    for name, data, *more in list(files) + [("TRAILER!!!", b"", 0)] * end:
+        number += 1
+        mode, ino, names = [*more, None, None, None][:3]
+        mode = (0o040755 if data is None else 0o100755) if mode is None else mode
+        ino, names, body = number if ino is None else ino, 1 if names is None else names, data or b""
+        raw = (name if isinstance(name, bytes) else name.encode()) + b"\0"
+        if fmt in ("<", ">"):
+            head = struct.pack(fmt + "13H", 0o070707, 0, ino, mode, 0, 0, names, 0, 0, 0, len(raw), len(body) >> 16,
+                               len(body) & 0xFFFF)
+            out += b"".join(part + bytes(len(part) % 2) for part in (head, raw, body))
+        elif fmt == "odc":
+            out += b"070707" + b"".join(b"%06o" % v for v in (0, ino, mode, 0, 0, names, 0)) + b"%011o" % 0
             out += b"%06o" % len(raw) + b"%011o" % len(body) + raw + body
+        elif fmt == "afio":
+            out += b"070727%08x%016xm%06o" % (0, ino, mode) + b"".join(b"%08x" % v for v in (0, 0, names, 0))
+            out += b"%016xn%04x%04x%04xs%016x:" % (0, len(raw), 0, 0, len(body)) + raw + body
         else:
-            fields = (ino, mode, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(raw), 0)
+            fields = (ino, mode, 0, 0, names, 0, len(body), 0, 0, 0, 0, len(raw), 0)
             head = b"070701" + b"".join(b"%08x" % v for v in fields) + raw
             out += head + b"\0" * (-len(head) % 4) + body + b"\0" * (-len(body) % 4)
-        ino += 1
     return out
 
 
@@ -1129,11 +1139,11 @@ def _xar_encode(data: bytes, encoding: str) -> bytes:
 
 
 def build_xar(files: dict, encoding="gzip", certificates=None, encodings=None, doctype=b"",
-              sizes=None) -> bytes:
-    """A xar archive. `files` maps path -> bytes (folders come from the paths). `certificates` adds a
-    signature with those DER certificates (the signature bytes themselves are zeros); `encodings`
-    overrides the encoding per path; `sizes` overrides the size the table of contents claims;
-    `doctype` goes right after the XML declaration."""
+              sizes=None, types=None) -> bytes:
+    """A xar archive. `files` maps path -> bytes, or the target of a link as text (folders come from the paths), or None.
+    `certificates` adds a signature with those DER certificates (the signature bytes themselves are zeros);
+    `encodings` overrides the encoding per path; `sizes` overrides the size the table of contents claims; `types`
+    gives a path another type than "file"; `doctype` goes right after the XML declaration."""
     import base64
     heap_parts: list = [b"\0" * 20]         # the table of contents' SHA-1 goes first
     tree: dict = {}
@@ -1141,17 +1151,24 @@ def build_xar(files: dict, encoding="gzip", certificates=None, encodings=None, d
         node = tree
         for part in path.split("/")[:-1]:
             node = node.setdefault(part, {})
-        node[path.split("/")[-1]] = path
+        node[(path.split("/")[-1],)] = path         # there can be a folder of the same name
     ids = [0]
 
     def xml(node, indent):
         out = ""
         for name, value in node.items():
+            name = "".join(name)
             ids[0] += 1
             pad = " " * indent
             if isinstance(value, dict):
                 out += (f'{pad}<file id="{ids[0]}">\n{pad} <name>{name}</name>\n{pad} <type>directory</type>\n'
                         + xml(value, indent + 1) + f"{pad}</file>\n")
+                continue
+            kind = (types or {}).get(value, "symlink" if isinstance(files[value], str) else "file")
+            if not isinstance(files[value], bytes):
+                link = f'{pad} <link type="broken">{files[value]}</link>\n' if files[value] is not None else ""
+                out += f'{pad}<file id="{ids[0]}">\n{link}{pad} <name>{name}</name>\n'
+                out += f'{pad} <type>{kind}</type>\n{pad}</file>\n'
                 continue
             enc = (encodings or {}).get(value, encoding)
             stored = _xar_encode(files[value], enc)
@@ -1162,7 +1179,7 @@ def build_xar(files: dict, encoding="gzip", certificates=None, encodings=None, d
                     f"{pad}  <offset>{offset}</offset>\n{pad}  <size>{size}</size>\n"
                     f'{pad}  <encoding style="{XAR_ENCODINGS.get(enc, enc)}"/>\n'
                     f'{pad}  <extracted-checksum style="sha1">{hashlib.sha1(files[value]).hexdigest()}'
-                    f"</extracted-checksum>\n{pad} </data>\n{pad} <name>{name}</name>\n{pad} <type>file</type>\n"
+                    f"</extracted-checksum>\n{pad} </data>\n{pad} <name>{name}</name>\n{pad} <type>{kind}</type>\n"
                     f"{pad}</file>\n")
         return out
     signature = ""

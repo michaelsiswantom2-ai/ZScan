@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import re
 import stat
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Iterable, Iterator
 from . import (analysis, apk, chm, dde, documents, elf, excel, fields, launchd, lnk, macho, macpkg, mail, media, motw,
                msc, msi, obfuscation, officecrypt, oleobjects, packages, pdf, phishing, pyinstaller, rar, regfile,
                scriptlet, shellfiles, signature, smuggling, tar, wmi, zips)
+from . import links as file_links
 from . import names as file_names
 from .analysis import NSIS
 from .analysis import PACKING, FileReport, Finding
@@ -368,21 +370,24 @@ class Scanner:
         # page or other archive may stand there, so that is scanned like one of the archive's files,
         # and the checks for what the whole file looks like run as well.
         archive = members = None
+        packed = ""                 # its kind, if it can be read
         locked = 3                  # how much it counts that it needs a password
         loose = rep.file_type in ("text", "script", "data")
         front = data[:zips.lead(data)] if loose else b""
         if rep.file_type == "zip" or front:
             try:
-                archive = zips.open(data)
-                members = iter_members(archive, "zip", budget)
+                archive, packed = zips.open(data), "zip"
+                members = iter_members(archive, packed, budget)
             except Exception as e:  # noqa: BLE001 - nothing in it can be read
                 members = iter([Member("", note=f"unreadable zip: {type(e).__name__}: {e}")])
         elif loose and (front := data[:rar.lead(data)]):
-            members = iter_members(data, "rar", budget)
+            packed = "rar"
+            members = iter_members(data, packed, budget)
             # Disk images, caches and git's pack files have archives somewhere inside, locked ones too.
             locked = 3 if file_names.for_winrar(display) else 1
         elif loose and not tar.starts(data) and (front := data[:tar.lead(data)]):
-            members = iter_members(data, "tar", budget)
+            packed = "tar"
+            members = iter_members(data, packed, budget)
         if front.strip() and (analysis.detect_type(front) in ("text", "script") or rar.lead(front) or tar.lead(front)):
             members = itertools.chain([Member(FRONT, front)], members)
             locked = 3              # a script can open it
@@ -473,7 +478,7 @@ class Scanner:
 
         if self.unpack:
             if members is not None:
-                self._unpack(rep, data, budget, depth, members=members, locked=locked)
+                self._unpack(rep, data if archive is None else archive, budget, depth, packed, members, locked)
             elif rep.file_type in ARCHIVE_TYPES:
                 if rep.file_type in mail.TYPES:
                     self._mail(rep, data, budget, depth, rep.file_type)
@@ -678,20 +683,23 @@ class Scanner:
         title = "ML model: resembles known malware" if sev > 1 else f"ML model score {result.score:.3f}"
         rep.findings.append(Finding("ml", title, sev, f"score {result.score:.3f}, EMBER2024 {label} model"))
 
-    def _unpack(self, rep: FileReport, data: bytes, budget: Budget, depth: int, kind: str = "",
+    def _unpack(self, rep: FileReport, data: bytes | zips.Zip, budget: Budget, depth: int, kind: str = "",
                 members: Iterator[Member] | None = None, locked: int = 3) -> None:
+        """`members` is given if there are others than what is in an archive of that kind, or besides these."""
         if depth >= self.limits.max_depth:
             rep.findings.append(Finding("archive", "Archive nested too deep, not unpacked", 2,
                                         f"more than {self.limits.max_depth} levels"))
             rep.unscanned.append(f"contents not scanned: nested more than {self.limits.max_depth} levels deep")
             return
-        encrypted, opened, skipped, names, streams, damaged = [], [], [], [], [], []
+        encrypted, opened, skipped, names, streams, damaged, links = [], [], [], [], [], [], []
         for m in members if members is not None else iter_members(data, kind or rep.file_type, budget):
             if m.finding is not None:
                 rep.findings.append(m.finding)
                 continue
             label = f"{m.name}: {m.note}" if m.name else (m.note or "")
-            if m.stream:
+            if m.link is not None:
+                links.append(m.link)
+            elif m.stream:
                 streams.append([m.name, m.stream, False])
             elif m.name:
                 names.append(m.name)
@@ -732,11 +740,41 @@ class Scanner:
         if opened:
             rep.findings.append(Finding("archive", UNLOCKED, 1, f"{len(opened)} member(s), e.g. {opened[0][0]}, "
                                                                 f'with the password "{opened[0][1]}", and scanned'))
-        for severity, title, detail in file_names.tricks(names, streams):
+        others = {link.name: None for link in links}
+        for name in names if others else ():
+            others.pop(name, None)
+        judged = file_links.Links(links, names)
+        for severity, title, detail in file_names.tricks([*names, *others], streams) + judged.tricks():
             rep.findings.append(Finding("archive", title, severity, detail))
+        if links:
+            count = Counter([*names, *(link.name for link in links if link.file), *(name for name, *_ in streams)])
+            skipped += self._aliases(rep, iter_members(data, kind or rep.file_type, budget), budget, depth,
+                                     {name: (count[name], others) for name, others in judged.aliases().items()})
         rep.unscanned += skipped[:10]
         if len(skipped) > 10:
             rep.unscanned.append(f"... and {len(skipped) - 10} more archive members not scanned")
+
+    def _aliases(self, rep: FileReport, members: Iterator[Member], budget: Budget, depth: int,
+                 aliases: dict[str, tuple[int, list[str]]]) -> list[str]:
+        """Scan these files of an archive once more, under the names of the links to them. It is also known how many
+        have each name, as a link can lead to any of them. Gives notes on what isn't scanned."""
+        left, room = {}, self.limits.max_members
+        for m in members if aliases else ():
+            if m.name not in aliases or m.link and not m.link.file:
+                continue
+            many, names = aliases.pop(m.name)
+            for n, name in enumerate(names):
+                # The first time, reading it has counted already.
+                if m.data is None or not room or n and not budget.take(len(m.data)):
+                    left[m.name] = None
+                    break
+                room -= 1
+                rep.children.append(self.analyze_bytes(m.data, f"{rep.path}{ARCHIVE_SEP}{name}", budget, depth + 1))
+            if many > 1:
+                aliases[m.name] = many - 1, names
+            elif not aliases:
+                break
+        return [f"{name}: not scanned under all names of the links to it" for name in {**left, **aliases}]
 
     # ------------------------------------------------------------ phase 2: finalize
 

@@ -26,7 +26,8 @@ OLD, MENDED, NEW = range(3)             # as it was in 2024, with the slash's bu
 MORE, EMPTY = (b"L", b"K", b"x", b"X", b"g"), (b"1", b"2", b"3", b"4", b"5", b"6")
 NUMBERS = ((148, 156), (100, 108), (108, 116), (116, 124), (136, 148), (329, 337), (337, 345), (124, 136))
 NAMES, SIZES = (b"path", b"GNU.sparse.name"), (b"size", b"GNU.sparse.size", b"GNU.sparse.realsize")
-KEYS = {*NAMES, *SIZES, *(b"GNU.sparse." + key for key in (b"major", b"minor", b"map", b"offset", b"numbytes"))}
+TARGET = b"linkpath"
+KEYS = {*NAMES, *SIZES, TARGET, *(b"GNU.sparse." + key for key in (b"major", b"minor", b"map", b"offset", b"numbytes"))}
 
 _RECORD = re.compile(rb"(\d+) ")
 _ASCII = bytes(range(128))
@@ -41,16 +42,20 @@ class _More(NamedTuple):
     lengths: list[bytes]
 
 
-def files(data: bytes, spend: Callable[[int], bool]) -> list[tuple[str, int, int, tuple]]:
+def files(data: bytes, spend: Callable[[int], bool]) -> tuple[list[tuple[str, int, int, tuple]], list[tuple]]:
     """Each file that one of its versions finds: its name, where its contents are, how long they should be, and where
-    they belong if it has holes, as (place, length). `spend` counts the work, and says when it is too much."""
-    found, differ = _read(data, OLD, spend)
-    return found + [file for version in (MENDED, NEW) if differ for file in _read(data, version, spend)[0]]
+    they belong if it has holes, as (place, length). And each link: its name, its target, and whether it is a hard link.
+    `spend` counts the work, and says when it is too much."""
+    found, links, differ = _read(data, OLD, spend)
+    for version in (MENDED, NEW) if differ else ():
+        more = _read(data, version, spend)
+        found, links = found + more[0], links + more[1]
+    return found, links
 
 
-def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list, bool]:
-    """The files that this version finds, and whether others may find more."""
-    found, differ, shared, changes, at, seen = [], False, {}, 0, 0, set()
+def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list, list, bool]:
+    """The files and links that this version finds, and whether others may find more."""
+    found, links, differ, shared, changes, at, seen = [], [], False, {}, 0, 0, set()
     try:
         while at >= 0 and (at, changes) not in seen:    # it goes round in circles if it is led back
             seen.add((at, changes))
@@ -63,9 +68,9 @@ def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list
                     raise ValueError
                 more = _More(start, kind, shared if kind == b"g" else dict(shared) if kind in b"xX" else {}, [], [])
                 before = list(shared.items())
-                if kind == b"L":
-                    more.says[b"path"] = _text(body[:MAX_NAME])
-                elif kind != b"K":
+                if kind in b"KL":
+                    more.says[TARGET if kind == b"K" else b"path"] = _text(body[:MAX_NAME])
+                else:
                     _pax(body, version, more)
                 changes += before != list(shared.items())
                 chain.append(more)
@@ -73,6 +78,7 @@ def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list
             empty = kind in EMPTY or slash and (version == OLD or not chain)
             differ = differ or bool(chain) and (slash or any(b"size" in more.says for more in chain))
             head, start, stored, parts = at, at + BLOCK, size, None
+            target = shared.get(TARGET, _text(data[at + 157:at + 257]))
             if kind == b"S":
                 start, size, parts = _old_map(data, at, spend)
             else:
@@ -82,6 +88,7 @@ def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list
                 parts, start = _map(data, more, start, parts, spend)
                 if more.kind != b"g":
                     name, size = _applied(name, size, more.says)
+                    target = more.says.get(TARGET, target)
                     if b"size" in more.says:
                         stored = more.says[b"size"] if version == NEW else size
                         at = (head + BLOCK if version == NEW else start) + (0 if empty else _blocks(stored, version))
@@ -91,11 +98,15 @@ def _read(data: bytes, version: int, spend: Callable[[int], bool]) -> tuple[list
             elif size < 0:                              # it copies so much then, or nothing if there is less
                 size %= COPY
                 empty = empty or start + size > len(data)
-            if not empty and "\0" not in name:             # a slash at the end doesn't matter for a file
+            if "\0" in name:
+                continue
+            if not empty:                               # a slash at the end doesn't matter for a file
                 found.append((name, start, size, parts or ()))
+            if kind in (b"1", b"2") and target and "\0" not in target and spend(4 * len(name + target)):
+                links.append((name, target, kind == b"1"))
     except ValueError:                                  # it stops there
         pass
-    return found, differ
+    return found, links, differ
 
 
 def _head(data: bytes, at: int, spend: Callable[[int], bool]) -> tuple[bytes, str, bool, int]:
@@ -172,7 +183,7 @@ def _meaning(key: bytes, raw: bytes):
     """What a line of a pax header says: a name, a number or the parts of a file with holes. None if it makes no sense,
     which Python only minds if there is a file that this is about."""
     text = raw.decode("utf-8", "replace")
-    if key in NAMES:
+    if key in NAMES or key == TARGET:
         return text[:MAX_NAME].rstrip("/") if key == b"path" else text[:MAX_NAME]
     try:
         if key == b"GNU.sparse.map":

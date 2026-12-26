@@ -26,14 +26,13 @@ from dataclasses import dataclass, field
 from typing import Iterator
 from xml.parsers import expat
 
+from . import cpio, links
 from .analysis import Finding
 from .archives import Budget, Member, gib
 
 MAX_TOC = 16 << 20           # bytes of table of contents, uncompressed
 MAX_NODES = 2_000_000        # XML elements in it
-CPIO_ODC, CPIO_NEWC = b"070707", (b"070701", b"070702")
 PBZX = b"pbzx"
-_CHUNK = 1 << 20
 
 
 class XarError(Exception):
@@ -48,6 +47,7 @@ class Entry:
     length: int = 0          # stored bytes
     size: int = 0            # bytes once decoded
     encoding: str = ""
+    target: str = ""         # of a symlink
 
 
 @dataclass
@@ -165,6 +165,8 @@ def _files(node: _Node, prefix: str, out: list, depth: int) -> None:
         name = f.value("name").replace("\\", "/").strip("/")
         path = f"{prefix}/{name}" if prefix else name
         e = Entry(path=path, kind=f.value("type") or "file")
+        if e.kind == "symlink":
+            e.target = f.value("link")
         data = f.find("data")
         if data is not None:
             try:
@@ -208,13 +210,17 @@ def members(data: bytes, budget: Budget) -> Iterator[Member]:
         yield Member("", note=f"unreadable xar archive: {e}")
         return
     lim = budget.limits
-    files = [e for e in toc.entries if e.kind == "file"]
+    # 7-Zip makes a file of whatever has contents, but for a folder, and so also of a link that has some.
+    files = [e for e in toc.entries if e.kind == "file" or e.kind != "directory" and (e.offset >= 0 or e.target)]
     if len(files) > lim.max_members:
         yield Member("", note=f"only the first {lim.max_members} of {len(files)} files scanned")
         files = files[:lim.max_members]
     for e in files:
+        if e.target:
+            yield Member(e.path, link=links.Link(e.path, e.target))
         if e.offset < 0:
-            yield Member(e.path, data=b"")       # an empty file
+            if not e.target:
+                yield Member(e.path, b"")
             continue
         start = toc.heap + e.offset
         if start + e.length > len(data):
@@ -292,7 +298,7 @@ class _Pbzx(io.RawIOBase):
 def _stream(body: bytes):
     """A file-like reader of the cpio archive in Payload or Scripts, or None if it isn't one."""
     head = body[:6]
-    if head == CPIO_ODC or head in CPIO_NEWC:
+    if cpio.starts(body):
         return io.BytesIO(body)
     if head[:3] == b"\x1f\x8b\x08":
         return gzip.GzipFile(fileobj=io.BytesIO(body))
@@ -305,87 +311,12 @@ def _stream(body: bytes):
     return None
 
 
-def is_cpio(data: bytes) -> bool:
-    return data[:6] == CPIO_ODC or data[:6] in CPIO_NEWC
-
-
 def cpio_members(body: bytes, prefix: str, budget: Budget) -> Iterator[Member]:
-    """The regular files of a (possibly compressed) cpio archive, named prefix/path."""
-    lim = budget.limits
-    stream = _stream(body)
-    if stream is None:
+    """The files and links in a (possibly compressed) cpio archive, named prefix/path."""
+    if _stream(body) is None:
         yield Member(prefix, note="not a cpio archive, not unpacked")
-        return
-    work, count = 0, 0
-    label = prefix + "/" if prefix else ""
-    try:
-        with stream:
-            while True:
-                magic = _read(stream, 6)
-                if not magic:
-                    break
-                if magic == CPIO_ODC:
-                    head = _read(stream, 70)
-                    mode, namesize, size = int(head[12:18], 8), int(head[53:59], 8), int(head[59:70], 8)
-                    pad = 0
-                elif magic in CPIO_NEWC:
-                    head = _read(stream, 104)
-                    mode, size, namesize = int(head[8:16], 16), int(head[48:56], 16), int(head[88:96], 16)
-                    pad = 4
-                else:
-                    yield Member(label, note="damaged cpio header, the rest is not unpacked")
-                    return
-                if namesize > 4096:
-                    yield Member(label, note="damaged cpio header, the rest is not unpacked")
-                    return
-                name = _read(stream, namesize).rstrip(b"\0").decode("utf-8", "replace")
-                if pad:
-                    _read(stream, -(6 + 104 + namesize) % 4)
-                if name == "TRAILER!!!":
-                    break
-                path = name[2:] if name.startswith("./") else name.lstrip("/")
-                regular = mode & 0o170000 == 0o100000
-                count += 1
-                if regular and count > lim.max_members:
-                    yield Member("", note=f"only the first {lim.max_members} files of {prefix} scanned")
-                    return
-                work += size + namesize + 110      # header bytes count too: a stream of empty entries is work
-                if work > lim.max_work_bytes:
-                    yield Member("", note=f"{prefix}: stopped after unpacking {gib(work)}; the rest is not scanned")
-                    return
-                if regular and path and size <= lim.max_member_bytes and budget.take(size):
-                    blob = _read(stream, size)
-                    if len(blob) < size:
-                        yield Member(label + path, note="cut off")
-                        return
-                    yield Member(label + path, data=blob)
-                else:
-                    _skip(stream, size)
-                    if regular and path:
-                        yield Member(label + path, note="too large or archive size budget used up, skipped")
-                if pad:
-                    _skip(stream, -size % 4)
-    except (ValueError, EOFError, OSError, lzma.LZMAError, zlib.error) as e:
-        yield Member("", note=f"{prefix or 'cpio'}: unreadable from here on ({type(e).__name__}: {e})")
-
-
-def _read(stream, n: int) -> bytes:
-    parts, got = [], 0
-    while got < n:
-        b = stream.read(min(n - got, _CHUNK))
-        if not b:
-            break
-        parts.append(b)
-        got += len(b)
-    return b"".join(parts)
-
-
-def _skip(stream, n: int) -> None:
-    while n > 0:
-        b = stream.read(min(n, _CHUNK))
-        if not b:
-            return
-        n -= len(b)
+    else:
+        yield from cpio.members(lambda: _stream(body), prefix, budget)
 
 
 # ---------------------------------------------------------------- warning signs
